@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest";
 import http from "node:http";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "../src/long-request-fetch.js";
@@ -8,6 +8,7 @@ import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "../src/long-request-fet
 describe("a request allowed 300 s or more", () => {
   let server: http.Server;
   let baseUrl: string;
+  afterEach(() => { vi.unstubAllEnvs(); });
   const seen: Array<{ method?: string; path?: string; session?: string; body: string }> = [];
 
   beforeAll(async () => {
@@ -55,7 +56,8 @@ describe("a request allowed 300 s or more", () => {
   it("carries the method, the seat and the body, and returns the daemon's answer as it came", async () => {
     const client = new DaemonClient(baseUrl, { sessionName: "dev-impl@my-rig" });
     const res = await client.post("/api/transport/send", { session: "qa@my-rig", waitForIdleMs: 400_000 }, { timeoutMs: 405_000 });
-    expect(res).toEqual({ status: 409, data: { ok: false, reason: "wait_for_idle_timeout", sent: false } });
+    expect(res).toEqual({ status: 409, data: { ok: false, reason: "wait_for_idle_timeout", sent: false }, headers: expect.any(Headers) });
+    expect(res.headers?.get("content-type")).toBe("application/json");
     expect(seen.at(-1)).toEqual({ method: "POST", path: "/api/transport/send", session: "dev-impl@my-rig",
       body: JSON.stringify({ session: "qa@my-rig", waitForIdleMs: 400_000 }) });
   });
@@ -97,6 +99,8 @@ describe("a request allowed 300 s or more", () => {
   });
 
   it("a refused connection keeps its code, so it reads as not connected", async () => {
+    // One attempt: this checks the error's code, not the retry's jittered waits against a real refused port.
+    vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
     const closed = http.createServer();
     await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
     const port = (closed.address() as { port: number }).port;

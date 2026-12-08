@@ -1,10 +1,54 @@
 import { describe, expect, it } from "vitest";
 import { RunnerCore, parseRunnerArgs, resolveRuntimeExecutable, type ExecutableResolverOps, type RunnerIo } from "../src/adapters/pi-runner.js";
 import { buildPiChildArgs, buildPiChildEnv, buildPiRunnerCommand, OMP_PROVIDER_ENV_VARS, OMP_PROVIDER_EXTRA_ENV_VARS, type PiRunnerState } from "../src/adapters/pi-runner-protocol.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 import { collectAllowlistedProviderAuthEnv } from "../src/startup.js";
 
 const sessionName = "omp-worker@rig";
 const sessionFile = "/openrig/state/omp/omp-worker@rig/sessions/2026_0197.jsonl";
+
+describe("input-only managed RPC consumers", () => {
+  it.each(["omp", "arbitrary-rpc"])("%s accepts correlated input without inheriting Pi wake or epoch ownership", async runtime => {
+    const rpc: Record<string, unknown>[] = [], posts: Record<string, unknown>[] = [];
+    const core = new RunnerCore({ sendRpc: command => { rpc.push(command); }, mirrorLine: () => {}, writeSidecar: () => {},
+      postActivity: () => {}, sessionFileExists: () => true, now: () => "2026-09-24T12:00:00Z",
+      postRunner: async body => { posts.push(body); return true; } }, { sessionName, runId: "actual-run" }, { runtime });
+    expect(core.nativeChannelCapabilities()).toEqual({ input: false, wake: false, cancel: false });
+    core.start();
+    core.handlePiLine(JSON.stringify({ type: "response", id: "pi-runner-get-state", success: true,
+      data: { sessionFile, isStreaming: false, pendingMessageCount: 0 } }));
+    expect(core.nativeChannelCapabilities()).toEqual({ input: true, wake: false, cancel: false });
+    const frame = (id: string, sequence: number) => ({ version: 1 as const, runId: "actual-run", requestId: id, sequence, kind: "input" as const, payload: { text: id } });
+    const beforeStale = rpc.length;
+    await core.acceptRunnerRequest({ ...frame("stale", 1), runId: "old-run" });
+    expect(rpc).toHaveLength(beforeStale);
+    for (const [id, sequence, data] of [["local", 1, { agentInvoked: false }], ["start", 2, { disposition: "started" }], ["busy", 3, {}]] as const) {
+      if (id === "busy") core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+      await core.acceptRunnerRequest(frame(id, sequence));
+      expect(rpc.at(-1)).toMatchObject({ id: `openrig-native-${id}`, type: "prompt", message: id, streamingBehavior: "steer" });
+      core.handlePiLine(JSON.stringify({ type: "response", id: `openrig-native-${id}`, command: "prompt", success: true, data }));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(posts).toContainEqual(expect.objectContaining({ type: "result", requestId: id, result: { kind: "input", accepted: true } }));
+    }
+    await core.acceptRunnerRequest(frame("busy", 3));
+    expect(rpc.filter(command => command.message === "busy")).toHaveLength(1);
+    await expect(core.acceptRunnerRequest(frame("other", 3))).rejects.toThrow(/sequence/);
+    await core.acceptRunnerRequest(frame("refused", 4));
+    core.handlePiLine(JSON.stringify({ type: "response", id: "openrig-native-refused", success: false, error: "native refused" }));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(posts).toContainEqual(expect.objectContaining({ type: "rejected", requestId: "refused" }));
+    expect(posts.some(post => post.type === "turn" || post.nativeTurnId !== undefined || post.acceptedTurnId !== undefined)).toBe(false);
+    const before = rpc.length;
+    await core.acceptRunnerRequest({ version: 1, runId: "actual-run", requestId: "wake", sequence: 5, kind: "wake", payload: { question: "no native mapping" } });
+    await core.acceptRunnerRequest({ version: 1, runId: "actual-run", requestId: "cancel", sequence: 6, kind: "cancel", payload: { target: { runId: "actual-run", nativeTurnId: "invented" } } });
+    expect(rpc).toHaveLength(before);
+    core.handlePiExit(1);
+    expect(core.nativeChannelCapabilities()).toEqual({ input: false, wake: false, cancel: false });
+    const afterExit = rpc.length;
+    await core.acceptRunnerRequest(frame("after-exit", 7));
+    expect(rpc).toHaveLength(afterExit);
+  });
+});
 
 function runner() {
   const rpc: Record<string, unknown>[] = [];
@@ -55,13 +99,15 @@ describe("OMP runner command and child isolation", () => {
   });
 
   it("passes only declared provider key and managed identity, not daemon activity credentials", () => {
-    const env = buildPiChildEnv({ PATH: "/usr/bin", HOME: "/operator", ANTHROPIC_API_KEY: "seat-key", OPENAI_API_KEY: "other-key", OPENRIG_ACTIVITY_HOOK_TOKEN: "private-token", OPENRIG_OCCUPANT_GENERATION: "occupant-42", AWS_SECRET_ACCESS_KEY: "other-secret" }, { runtime: "omp", agentDir: "/openrig/state/omp/seat/agent", sessionsDir: "/openrig/state/omp/seat/sessions", model: "anthropic/claude-sonnet", sessionName, nodeId: "node-1", openrigHome: "/openrig", openrigUrl: "http://127.0.0.1:3000" });
+    const env = buildPiChildEnv({ PATH: "/usr/bin", HOME: "/operator", ANTHROPIC_API_KEY: "seat-key", OPENAI_API_KEY: "other-key", OPENRIG_ACTIVITY_HOOK_TOKEN: "private-token", OPENRIG_RUN_ID: "omp-actual-run", OPENRIG_RUN_GRANT_PRIVATE: "private-token", OPENRIG_OCCUPANT_GENERATION: "occupant-42", AWS_SECRET_ACCESS_KEY: "other-secret" }, { runtime: "omp", agentDir: "/openrig/state/omp/seat/agent", sessionsDir: "/openrig/state/omp/seat/sessions", model: "anthropic/claude-sonnet", sessionName, nodeId: "node-1", openrigHome: "/openrig", openrigUrl: "http://127.0.0.1:3000" });
     // OMP children get the same accepted identity allowlist as Pi (including
     // the occupant generation), plus the seat HOME and pinned identity.
     expect(env).toMatchObject({ HOME: "/openrig/state/omp/seat", PI_CODING_AGENT_DIR: "/openrig/state/omp/seat/agent", PI_CODING_AGENT_SESSION_DIR: "/openrig/state/omp/seat/sessions", ANTHROPIC_API_KEY: "seat-key", OPENRIG_SESSION_NAME: sessionName, OPENRIG_NODE_ID: "node-1", OPENRIG_RUNTIME: "omp", OPENRIG_HOME: "/openrig", OPENRIG_URL: "http://127.0.0.1:3000", OPENRIG_OCCUPANT_GENERATION: "occupant-42" });
     expect(env).not.toHaveProperty("OPENAI_API_KEY");
     expect(env).not.toHaveProperty("AWS_SECRET_ACCESS_KEY");
     expect(env).not.toHaveProperty("OPENRIG_ACTIVITY_HOOK_TOKEN");
+    expect(env).not.toHaveProperty("OPENRIG_RUN_ID");
+    expect(env).not.toHaveProperty("OPENRIG_RUN_GRANT_PRIVATE");
   });
 
   it("forwards the accepted OPENRIG_* identity to Pi children without OMP's seat HOME", () => {
@@ -168,6 +214,28 @@ describe("OMP runner command and child isolation", () => {
     const nonOmp = collectAllowlistedProviderAuthEnv(names.join(","), env);
     expect(Object.keys(nonOmp).sort()).toEqual(["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"]);
   });
+
+  it("forwards proxy/CA vars and declared seat env keys for OMP while keeping per-seat HOME pinned", () => {
+    const proxyCaEnv = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map((name, i) => [name, `omp-net-${i}`]));
+    const env = buildPiChildEnv({
+      PATH: "/usr/bin", HOME: "/operator",
+      ...proxyCaEnv,
+      [SEAT_ENV_KEYS_VAR]: "LAB_FLAG,HOME,PI_CODING_AGENT_DIR,OPENRIG_ACTIVITY_HOOK_TOKEN",
+      LAB_FLAG: "enabled",
+      PI_CODING_AGENT_DIR: "/override/agent",
+      OPENRIG_ACTIVITY_HOOK_TOKEN: "private-token",
+      UNDECLARED_SECRET: "private",
+    }, { runtime: "omp", agentDir: "/openrig/state/omp/seat/agent", sessionsDir: "/openrig/state/omp/seat/sessions", sessionName });
+    expect(env).toMatchObject({
+      ...proxyCaEnv,
+      LAB_FLAG: "enabled",
+      HOME: "/openrig/state/omp/seat",
+      PI_CODING_AGENT_DIR: "/openrig/state/omp/seat/agent",
+    });
+    for (const absent of ["OPENRIG_ACTIVITY_HOOK_TOKEN", "UNDECLARED_SECRET", SEAT_ENV_KEYS_VAR]) {
+      expect(env).not.toHaveProperty(absent);
+    }
+  });
 });
 
 describe("OMP executable resolution before the seat HOME applies", () => {
@@ -185,32 +253,20 @@ describe("OMP executable resolution before the seat HOME applies", () => {
 
   it("resolves a mise shim to the real binary using the operator HOME", () => {
     const fake = ops({ [shim]: "/home/op/.local/bin/mise", [real]: real });
-    expect(resolveRuntimeExecutable("omp", { PATH: "/usr/bin:/home/op/.local/share/mise/shims", HOME: "/home/op" }, fake, "linux")).toEqual({ ok: true, path: real });
+    expect(resolveRuntimeExecutable("omp", { PATH: "/usr/bin:/home/op/.local/share/mise/shims", HOME: "/home/op" }, fake)).toEqual({ ok: true, path: real });
     expect(fake.runs).toEqual([["/home/op/.local/bin/mise", "which", "omp", "HOME=/home/op"]]);
   });
 
   it("returns a plain binary's real path without running it", () => {
     const fake = ops({ "/opt/bin/omp": "/opt/omp/omp" });
-    expect(resolveRuntimeExecutable("omp", { PATH: "relative:/opt/bin" }, fake, "linux")).toEqual({ ok: true, path: "/opt/omp/omp" });
+    expect(resolveRuntimeExecutable("omp", { PATH: "relative:/opt/bin" }, fake)).toEqual({ ok: true, path: "/opt/omp/omp" });
     expect(fake.runs).toEqual([]);
-  });
-  it("selects the Windows native executable while ignoring relative entries and batch shims", () => {
-    const binary = "C:\\native\\omp.exe";
-    const fake = ops({ "C:\\shims\\omp.cmd": "C:\\shims\\omp.cmd", [binary]: binary });
-    expect(resolveRuntimeExecutable("omp", { PATH: "relative;C:\\shims;C:\\native" }, fake, "win32")).toEqual({ ok: true, path: binary });
-    expect(fake.runs).toEqual([]);
-  });
-  it("resolves a Windows mise shim using the operator environment", () => {
-    const shim = "C:\\shims\\omp.exe", mise = "C:\\tools\\mise.exe", binary = "C:\\installs\\omp.exe";
-    const fake = ops({ [shim]: mise, [binary]: binary }, binary);
-    expect(resolveRuntimeExecutable("omp", { PATH: "C:\\shims", HOME: "C:\\operator" }, fake, "win32")).toEqual({ ok: true, path: binary });
-    expect(fake.runs).toEqual([[mise, "which", "omp", "HOME=C:\\operator"]]);
   });
 
   it("fails as a launch error when omp is missing or the shim maps nowhere", () => {
-    expect(resolveRuntimeExecutable("omp", { PATH: "/usr/bin" }, ops({}), "linux")).toMatchObject({ ok: false, error: expect.stringMatching(/not found on PATH/) });
+    expect(resolveRuntimeExecutable("omp", { PATH: "/usr/bin" }, ops({}))).toMatchObject({ ok: false, error: expect.stringMatching(/not found on PATH/) });
     const broken = ops({ [shim]: "/home/op/.local/bin/mise" }, "");
-    expect(resolveRuntimeExecutable("omp", { PATH: "/home/op/.local/share/mise/shims" }, broken, "linux")).toMatchObject({ ok: false, error: expect.stringMatching(/mise which omp/) });
+    expect(resolveRuntimeExecutable("omp", { PATH: "/home/op/.local/share/mise/shims" }, broken)).toMatchObject({ ok: false, error: expect.stringMatching(/mise which omp/) });
   });
 
   it("returns a launch failure if the mise target disappears during resolution", () => {
@@ -219,7 +275,25 @@ describe("OMP executable resolution before the seat HOME applies", () => {
       if (p === real) throw new Error("ENOENT: target removed");
       return "/home/op/.local/bin/mise";
     };
-    expect(resolveRuntimeExecutable("omp", { PATH: "/home/op/.local/share/mise/shims" }, fake, "linux")).toMatchObject({ ok: false, error: expect.stringContaining("ENOENT") });
+    expect(resolveRuntimeExecutable("omp", { PATH: "/home/op/.local/share/mise/shims" }, fake)).toMatchObject({ ok: false, error: expect.stringContaining("ENOENT") });
+  });
+
+  it("resolves an absolute executable path directly", () => {
+    const fake = ops({ "/usr/local/bin/omo": "/usr/local/bin/omo" });
+    expect(resolveRuntimeExecutable("/usr/local/bin/omo", {}, fake)).toEqual({ ok: true, path: "/usr/local/bin/omo" });
+  });
+
+  it("parses --command flag in runner arguments", () => {
+    const parsed = parseRunnerArgs([
+      "--session-name", "omo-seat@rig",
+      "--state-root", "/state/pi",
+      "--cwd", "/work",
+      "--launch-id", "launch-1",
+      "--command", "omo",
+      "--no-approve",
+    ]);
+    expect(parsed.command).toBe("omo");
+    expect(parsed.sessionName).toBe("omo-seat@rig");
   });
 });
 

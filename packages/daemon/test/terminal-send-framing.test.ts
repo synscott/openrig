@@ -121,7 +121,11 @@ describe("terminal-runtime send framing", () => {
     expect(f.executions[0]!.stderr).toBe("");
     expect(f.executions[0]!.status).toBe(0);
     expect(f.pasted).toEqual([BODY]); // No guessing at user-authored From:/---/reply bytes.
-    if (route === "ssh") expect(f.sshArgv[0]!.slice(0, 4)).toEqual(["rig", "send", f.name, BODY]);
+    // Over ssh: options first, then `--`, the session and the body, so a body that starts with `--` stays the body.
+    if (route === "ssh") {
+      expect(f.sshArgv[0]!.slice(0, 2)).toEqual(["rig", "send"]);
+      expect(f.sshArgv[0]!.slice(-3)).toEqual(["--", f.name, BODY]);
+    }
   });
 
   it("keeps deliberate raw terminal input byte-exact", async () => {
@@ -129,6 +133,16 @@ describe("terminal-runtime send framing", () => {
     expect(await run(f, [f.name, BODY, "--raw"])).toBe(0);
     expect(f.pasted).toEqual([BODY]);
     expect(f.executions).toEqual([{ status: 0, stdout: OUTPUT, stderr: "" }]);
+  });
+
+  it("sends exact text to a terminal whose physical session has a different name", async () => {
+    const f = fixture("terminal", false);
+    f.registry.updateBinding(f.node.id, { tmuxSession: "shell-physical" });
+    db.prepare("UPDATE sessions SET session_name = ? WHERE id = ?").run("shell-physical", f.session.id);
+    const original = wrapSendBody("operator@framing", f.name, BODY);
+    const result = await f.transport.send(f.name, original, { exactText: BODY });
+    expect(result).toMatchObject({ ok: true, envelopeOmitted: true });
+    expect(f.pasted).toEqual([BODY]);
   });
 
   it("direct HTTP explicit interaction keeps text when exactText is also supplied", async () => {

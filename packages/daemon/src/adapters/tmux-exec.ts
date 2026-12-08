@@ -2,19 +2,32 @@ import { exec, execFile, spawn, type ChildProcessWithoutNullStreams } from "node
 import { accessSync, constants, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
+import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import type { ArgvExecFn, ExecFn } from "./tmux.js";
+import { mayStartTmuxServer, reportTmuxServerLimit, startsServerOnly, TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS,
+  tmuxServerStartCommand } from "../tmux-server-start.js";
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 // exec's 1 MiB default holds about a dozen 1000-line panes; a batched capture chains 24 (#161). A bound, not an allocation.
 export const TMUX_MAX_BUFFER = 64 * 1024 * 1024;
 export const TMUX_EXEC_TIMEOUT_MS = 30_000;
+// Read at each call, so a test can end a stalled client in a fraction of a second instead of waiting out the real deadline.
+let execTimeoutMs = TMUX_EXEC_TIMEOUT_MS;
+/** Test seam: replace the execution deadline, or restore the default with no argument. */
+export function setTmuxExecTimeoutMs(ms: number = TMUX_EXEC_TIMEOUT_MS): void { execTimeoutMs = ms; }
 
-const tmuxExecOptions = { windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: TMUX_EXEC_TIMEOUT_MS, killSignal: "SIGKILL" as const };
+// The first client seeds tmux's global environment. Seat credentials still arrive through
+// the explicit per-session config channel, never through the daemon's ambient credentials.
+function tmuxClientEnvironment(): NodeJS.ProcessEnv {
+  return withoutTmuxCredentialEnv(process.env);
+}
+
+const tmuxExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: execTimeoutMs, killSignal: "SIGKILL" as const });
 
 function warnTmuxDeadline(err: unknown, started: number, argv: string[]): void {
   const failure = err as { killed?: boolean; signal?: string } | null;
-  if (!failure?.killed || failure.signal !== "SIGKILL" || performance.now() - started < TMUX_EXEC_TIMEOUT_MS) return;
+  if (!failure?.killed || failure.signal !== "SIGKILL" || performance.now() - started < execTimeoutMs) return;
   let command = 1;
   while (argv[command]?.startsWith("-")) command += ["-L", "-S", "-f", "-c", "-T"].includes(argv[command]!) ? 2 : 1;
   const paneTarget = argv.indexOf("-t", command + 1);
@@ -22,9 +35,9 @@ function warnTmuxDeadline(err: unknown, started: number, argv: string[]): void {
   const target = paneTarget >= 0 ? paneTarget : sessionTarget;
   // Name the operation and target, never payloads, environment values or whole command lines.
   console.warn("[tmux] execution deadline exceeded; client killed", {
-    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: TMUX_EXEC_TIMEOUT_MS,
+    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: execTimeoutMs,
   });
-  if (err instanceof Error) err.message = "tmux did not answer within 30 s and its client was ended; the write may still have happened. Check with rig capture before resending.\n" + err.message;
+  if (err instanceof Error) err.message = `tmux did not answer within ${execTimeoutMs / 1000} s and its client was ended; the write may still have happened. Check with rig capture before resending.\n` + err.message;
 }
 
 /**
@@ -84,19 +97,33 @@ function withExecOutput(err: unknown): unknown {
  */
 export const execCommand: ExecFn = async (cmd: string): Promise<string> => {
   try {
-    const { stdout } = await execAsync(cmd);
+    const { stdout, stderr } = await execAsync(tmuxStartShell(cmd), { env: /^tmux(?:\s|$)/.test(cmd) ? tmuxClientEnvironment() : process.env });
+    reportTmuxServerLimit(stderr);
     return stdout;
   } catch (err) {
+    reportTmuxServerLimit((err as { stderr?: unknown }).stderr);
     throw withExecOutput(err);
   }
 };
+
+function tmuxStartShell(cmd: string, replaceShell = false): string {
+  const creating = process.platform !== "win32" && /^tmux\s/.test(cmd)
+    && /(?:^|\s)(?:new-session|start-server|attach-session|-D)(?:\s|$)/.test(cmd.replaceAll("'", ""))
+    ? TMUX_SERVER_LIMIT_PREFIX : "";
+  // #3253: the server a bare `tmux -D` start makes gets no session bus (Linux, where tmux may be built with systemd).
+  const noBus = process.platform === "linux" && replaceShell && startsServerOnly(cmd) ? TMUX_SERVER_NO_SESSION_BUS : "";
+  return creating + noBus + (replaceShell && /^tmux\s/.test(cmd) ? `exec ${cmd}` : cmd);
+}
 
 /** Replace the shell only for tmux clients; other adapter commands keep shell builtins such as kill. */
 export const execTmuxCommand: ExecFn = async (cmd: string): Promise<string> => {
   const started = performance.now();
   try {
-    return (await execFileAsync("/bin/sh", ["-c", /^tmux\s/.test(cmd) ? `exec ${cmd}` : cmd], tmuxExecOptions)).stdout;
+    const result = await execFileAsync("/bin/sh", ["-c", tmuxStartShell(cmd, true)], { ...tmuxExecOptions(), env: tmuxClientEnvironment() });
+    reportTmuxServerLimit(result.stderr);
+    return result.stdout;
   } catch (err) {
+    reportTmuxServerLimit((err as { stderr?: unknown }).stderr);
     // Tokens are diagnostic labels only; the command is executed by the shell without rewriting its arguments.
     const labels = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map(word => word.replace(/^(['"])(.*)\1$/, "$2"));
     warnTmuxDeadline(err, started, labels);
@@ -106,32 +133,26 @@ export const execTmuxCommand: ExecFn = async (cmd: string): Promise<string> => {
 
 /**
  * Production ArgvExecFn for TmuxAdapter.
- * Runs argv[0] directly via execFile: no shell, no quoting layer. On POSIX
- * argv[0] is started by its resolved path: with a bare name, libuv tries each
- * PATH entry with a spawn on the event loop. psmux ships a `tmux` alias on
- * PATH, so Windows passes the bare name to the spawn.
+ * Ordinary commands run directly via execFile. Server-creating POSIX commands
+ * use a child shell to raise only their inherited soft file limit, then exec the
+ * unchanged argv. Other POSIX commands use a resolved path to avoid libuv's
+ * repeated PATH spawns on the event loop. Windows keeps the psmux alias on PATH.
  */
-export const execArgvCommand: ArgvExecFn = async (argv, options): Promise<string> => {
+export const execArgvCommand: ArgvExecFn = async (argv: string[]): Promise<string> => {
   const [bin, ...args] = argv;
   if (!bin) throw new Error("execArgvCommand: empty argv");
   const started = performance.now();
   // Nothing ran when no file was found: a shell also finds tmux through an entry the lookup skips, such as a literal
   // `~/bin`, and reports a missing one as the shell transport does.
-  const checkedCreate = argv.length === 4 && bin === "tmux" && args[0] === "checked-create" && args[1] === "--file" && isAbsolute(args[2]!);
-  const checkedStop = argv.length === 6 && bin === "tmux" && args[0] === "kill-session" && args[1] === "-t"
-    && /^\$\d+$/.test(args[2]!) && args[3] === "-G" && /^\d+:\d+$/.test(args[4]!);
-  if (options && ((!checkedCreate && !checkedStop) || !options.psmuxDataDir || !isAbsolute(options.psmuxDataDir)
-    || (options.timeoutMs !== undefined && (!checkedCreate || !Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)))) {
-    throw new Error("Native transport overrides require a standalone checked creation or receipt-bound stop");
-  }
-  const fixedRootEnv = options?.psmuxDataDir
-    ? Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PSMUX_DATA_DIR").concat([["PSMUX_DATA_DIR", options.psmuxDataDir]]))
-    : undefined;
-  const opts = { ...tmuxExecOptions,
-    ...(options?.psmuxDataDir ? { env: fixedRootEnv } : {}),
-    ...(options?.timeoutMs ? { timeout: Math.min(Math.floor(options.timeoutMs), 35000) } : {}) };
-
-  const run = (file: string | null) => file ? execFileAsync(file, args, opts) : execFileAsync("/bin/sh", ["-c", 'exec "$0" "$@"', bin, ...args], opts);
+  const opts = { ...tmuxExecOptions(), env: tmuxClientEnvironment() };
+  const run = async (file: string | null) => {
+    const command = tmuxServerStartCommand(mayStartTmuxServer(args) ? bin : file ?? bin, args);
+    const result = command.file !== "/bin/sh" && !file
+      ? await execFileAsync("/bin/sh", ["-c", 'exec "$0" "$@"', bin, ...args], opts)
+      : await execFileAsync(command.file, command.args, opts);
+    reportTmuxServerLimit(result.stderr);
+    return result;
+  };
   try {
     if (process.platform === "win32") return (await execFileAsync(bin, args, opts)).stdout;
     const file = resolvedOnPath(bin);
@@ -145,9 +166,7 @@ export const execArgvCommand: ArgvExecFn = async (argv, options): Promise<string
       return (await run(null)).stdout;
     }
   } catch (err) {
-    // Checked-create needs the original exit2/3 stdout/code; the caller never
-    // prints request/environment data and treats missing evidence as unknown.
-    if (checkedCreate) throw err;
+    reportTmuxServerLimit((err as { stderr?: unknown }).stderr);
     warnTmuxDeadline(err, started, argv);
     throw withExecOutput(err);
   }
@@ -159,9 +178,18 @@ export const execArgvCommand: ArgvExecFn = async (argv, options): Promise<string
  * and rejects with the spawn error when even the shell could not start. POSIX only, as control mode is.
  */
 export async function spawnTmuxClient(args: string[]): Promise<ChildProcessWithoutNullStreams> {
-  const opts = { stdio: "pipe" as const, windowsHide: true };
+  const opts = { stdio: "pipe" as const, windowsHide: true, env: tmuxClientEnvironment() };
   const started = (file: string | null) => new Promise<ChildProcessWithoutNullStreams>((resolve, reject) => {
-    const child = file ? spawn(file, args, opts) : spawn("/bin/sh", ["-c", 'exec "$0" "$@"', "tmux", ...args], opts);
+    const command = tmuxServerStartCommand(mayStartTmuxServer(args) ? "tmux" : file ?? "tmux", args);
+    const child = command.file !== "/bin/sh" && !file
+      ? spawn("/bin/sh", ["-c", 'exec "$0" "$@"', "tmux", ...args], opts) : spawn(command.file, command.args, opts);
+    if (mayStartTmuxServer(args)) {
+      let notice = "";
+      child.stderr.on("data", data => {
+        notice = (notice + String(data)).slice(-512);
+        reportTmuxServerLimit(notice);
+      });
+    }
     child.once("error", reject);
     child.once("spawn", () => {
       child.off("error", reject);

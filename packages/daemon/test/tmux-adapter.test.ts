@@ -1,16 +1,24 @@
 import { describe, it, expect, vi } from "vitest";
-import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { TmuxAdapter, defaultTmuxFileOps, escapeTmuxCommandSeparator, isStagedSendScriptPath, tmuxStagingDir } from "../src/adapters/tmux.js";
 import type { ExecFn, TmuxResult, TmuxFileOps, ArgvExecFn } from "../src/adapters/tmux.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
+import { signalChecked } from "../src/domain/runtime-exit.js";
 
 // These existing tests assert logical tmux commands. Model source-file consumption here;
 // tmux-credential-environment tests observe the raw process boundary and real tmux instead.
 function adapterFor(exec: ExecFn, files: TmuxFileOps = defaultTmuxFileOps(), argv?: ArgvExecFn): TmuxAdapter {
   const content = new Map<string, string>();
-  return new TmuxAdapter(async command => {
+  const adapter = new TmuxAdapter(async command => {
     const file = [...content.keys()].find(p => command.endsWith(p) || command.endsWith("'" + p + "'"));
     return exec(command.includes("source-file ") && file ? "tmux " + content.get(file)!.trimEnd() : command);
   }, { ...files, writeFile: async (p, body, opts) => { await files.writeFile(p, body, opts); content.set(p, body); } }, argv);
+  // #3253: the calls pinned here are a daemon's that has already checked its server's bus once (on Linux, a daemon's
+  // first launch runs startServer first; tmux-server-systemd-scope.test.ts covers that).
+  (adapter as unknown as { sessionBusRestorePending: boolean }).sessionBusRestorePending = false;
+  return adapter;
 }
 
 const NO_SERVER_ERROR = new Error("no server running on /tmp/tmux-1000/default");
@@ -28,6 +36,69 @@ function mockExec(responses: Record<string, { stdout?: string; error?: Error }>)
     return Promise.resolve("");
   };
 }
+
+describe("TmuxAdapter.listSessionClientTerminals", () => {
+  it("lists each attached client's terminal and its reported type", async () => {
+    const adapter = adapterFor(mockExec({ "list-clients": { stdout: "/dev/ttys011|rex 0.0.1793890641-gaf0c20\n/dev/ttys012|\n" } }));
+    expect(await adapter.listSessionClientTerminals("op@kernel")).toEqual([
+      { tty: "/dev/ttys011", termtype: "rex 0.0.1793890641-gaf0c20" },
+      { tty: "/dev/ttys012", termtype: "" },
+    ]);
+  });
+
+  it("is empty when the session or the server is gone, so the caller can stop looking", async () => {
+    for (const error of [new Error("can't find session: op@kernel"), NO_SERVER_ERROR,
+      new Error("error connecting to /private/tmp/tmux-501/x (No such file or directory)")]) {
+      expect(await adapterFor(mockExec({ "list-clients": { error } })).listSessionClientTerminals("op@kernel")).toEqual([]);
+    }
+  });
+
+  it("is null when tmux fails for another reason", async () => {
+    const adapter = adapterFor(mockExec({ "list-clients": { error: new Error("command timed out") } }));
+    expect(await adapter.listSessionClientTerminals("op@kernel")).toBeNull();
+  });
+});
+
+describe("TmuxAdapter.lastClientActivity (#3076)", () => {
+  const activity = (stdout: string) => adapterFor(mockExec({ "list-clients": { stdout } })).lastClientActivity("op@kernel");
+
+  it("is the latest activity of a writable client, in milliseconds", async () => {
+    expect(await activity("0|1790000100\n0|1790000105\n")).toBe(1790000105000);
+  });
+
+  it("does not count a read-only client (a viewer tile)", async () => {
+    expect(await activity("1|1790000200\n0|1790000100\n")).toBe(1790000100000);
+    expect(await activity("1|1790000200\n")).toBeNull();
+  });
+
+  it("counts an attach as recent activity: a key in the same second as the attach can't be told apart from it", async () => {
+    // tmux would report client_created == client_activity for both an attach alone and an attach plus a key that second.
+    expect(await activity("0|1790000300\n")).toBe(1790000300000);
+  });
+
+  it("is null with no client", async () => {
+    expect(await activity("")).toBeNull();
+    expect(await activity("\n")).toBeNull();
+  });
+
+  it("throws on a row it can't read, alone or next to a readable one, so the guard holds", async () => {
+    for (const stdout of ["0|abc\n", "0|0\n", "0\n", "2|1790000100\n", "0|1790000000|1790000100\n", "0|1790000100\n0|abc\n"]) {
+      await expect(activity(stdout)).rejects.toThrow();
+    }
+  });
+
+  it("throws when tmux can't say", async () => {
+    for (const error of [new Error("can't find session: op@kernel"), NO_SERVER_ERROR, new Error("command timed out")]) {
+      await expect(adapterFor(mockExec({ "list-clients": { error } })).lastClientActivity("op@kernel")).rejects.toThrow();
+    }
+  });
+
+  it("asks tmux for the read-only flag and the activity of each client of the session", async () => {
+    const commands: string[] = [];
+    await adapterFor(async command => { commands.push(command); return ""; }).lastClientActivity("op@kernel");
+    expect(commands.some(c => c.includes("list-clients") && c.includes("#{client_readonly}|#{client_activity}"))).toBe(true);
+  });
+});
 
 describe("TmuxAdapter", () => {
   it("starts only an empty terminal server and reconciles repeated requests", async () => {
@@ -94,7 +165,7 @@ describe("TmuxAdapter", () => {
 
       expect(exec).toHaveBeenCalledOnce();
       expect(exec.mock.calls[0]![0]).toBe(
-        'tmux list-windows -t \'my-session\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
+        'tmux list-windows -t \'my-session:\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
       );
     });
 
@@ -106,7 +177,7 @@ describe("TmuxAdapter", () => {
 
       expect(exec).toHaveBeenCalledOnce();
       expect(exec.mock.calls[0]![0]).toBe(
-        'tmux list-windows -t \'my session\'\"\'\"\'s name\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
+        'tmux list-windows -t \'my session\'\"\'\"\'s name:\' -F "#{window_index}|#{window_name}|#{window_panes}|#{window_active}"'
       );
     });
 
@@ -142,6 +213,16 @@ describe("TmuxAdapter", () => {
       const adapter = new TmuxAdapter(mockExec({ "list-windows": { error: NO_SERVER_ERROR } }));
       const windows = await adapter.listWindows("my-session");
       expect(windows).toEqual([]);
+    });
+  });
+
+  describe("serverStartTime", () => {
+    it("reads the server's start time through the exact session, and null when it can't be read", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("1792810800\n");
+      expect(await new TmuxAdapter(exec).serverStartTime("my-session")).toBe(1792810800);
+      expect(exec.mock.calls[0]![0]).toBe("tmux display-message -p -t '=my-session:' '#{start_time}'");
+      expect(await new TmuxAdapter(mockExec({ "display-message": { error: NO_SERVER_ERROR } })).serverStartTime("my-session")).toBeNull();
+      expect(await new TmuxAdapter(mockExec({ "display-message": { stdout: "\n" } })).serverStartTime("my-session")).toBeNull();
     });
   });
 
@@ -298,7 +379,7 @@ describe("TmuxAdapter", () => {
       expect(await adapter.hasSessionEnv("seat@rig", "OPENRIG_ACTIVITY_HOOK_TOKEN")).toBe(false);
       expect(await adapter.hasSessionEnv("seat@rig", "RIGGED_URL")).toBe(false);
       expect(await adapter.hasSessionEnv("seat@rig", "RIGGED_ACTIVITY_HOOK_TOKEN")).toBe(false);
-      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig'");
+      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig:'");
     });
 
     it("returns unknown when the session environment cannot be inspected", async () => {
@@ -324,7 +405,7 @@ describe("TmuxAdapter", () => {
       const names = ["OPENRIG_URL", "RIGGED_URL", "OPENRIG_PORT", "RIGGED_PORT", "OPENRIG_ACTIVITY_HOOK_TOKEN", "RIGGED_ACTIVITY_HOOK_TOKEN", "OPENRIG_RUNTIME", "RIGGED_RUNTIME"];
       const presence = await adapter.hasSessionEnvBatch("seat@rig", names);
       expect(exec).toHaveBeenCalledTimes(1);
-      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig'");
+      expect(exec).toHaveBeenCalledWith("tmux show-environment -t '=seat@rig:'");
       expect(presence).toEqual({ OPENRIG_URL: true, RIGGED_URL: false, OPENRIG_PORT: false, RIGGED_PORT: false,
         OPENRIG_ACTIVITY_HOOK_TOKEN: false, RIGGED_ACTIVITY_HOOK_TOKEN: false, OPENRIG_RUNTIME: true, RIGGED_RUNTIME: false });
       expect(JSON.stringify(presence)).not.toMatch(/sk-private|127\.0\.0\.1|claude-code|SECRET|EXTRA/);
@@ -332,6 +413,17 @@ describe("TmuxAdapter", () => {
       exec.mockResolvedValueOnce("RIGGED_PORT=7433");
       expect(await adapter.hasSessionEnvBatch("seat@rig", ["OPENRIG_URL", "RIGGED_PORT"])).toEqual({ OPENRIG_URL: false, RIGGED_PORT: true });
       expect(exec).toHaveBeenCalledTimes(2);
+    });
+
+    it("compares launch variables once and returns differing names without their values", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("MATCH=kept\nNPM_TOKEN=pane-value\nCLAUDE_CONFIG_DIR=/pane\n");
+      const adapter = new TmuxAdapter(exec);
+      const names = await adapter.differingSessionEnv("seat@rig", { MATCH: "kept", NPM_TOKEN: "synthetic-unrelated-secret-2853", MISSING: "also-private", CLAUDE_CONFIG_DIR: "/running" });
+      expect(names).toEqual(["MISSING", "NPM_TOKEN"]);
+      expect(JSON.stringify(names)).not.toMatch(/pane-value|synthetic-unrelated-secret|also-private/);
+      expect(exec).toHaveBeenCalledTimes(1);
+      exec.mockRejectedValueOnce(new Error("private failure"));
+      expect(await adapter.differingSessionEnv("seat@rig", { NPM_TOKEN: "private" })).toBeNull();
     });
 
     it("makes every requested name unknown when the one listing fails, and lets no error text through", async () => {
@@ -519,6 +611,53 @@ describe("TmuxAdapter", () => {
       );
     });
 
+    // tmux ends its command at an argument ending in an unescaped `;` (commandsOf in
+    // adapters/tmux-control.ts, pinned against real tmux in test/tmux-control-native.test.ts). Quoting
+    // protects the shell, not tmux, so a trailing `;` is escaped rather than the key being refused.
+    it("escapes a key that ends in a semicolon, so tmux keeps it as one argument", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = new TmuxAdapter(exec);
+
+      await adapter.sendKeys("r01-dev1-impl", ["x;", "run-shell", "C-c"]);
+
+      expect(exec).toHaveBeenCalledOnce();
+      expect(exec.mock.calls[0]![0]).toBe(
+        "tmux send-keys -t 'r01-dev1-impl' 'x\\;' 'run-shell' 'C-c'"
+      );
+    });
+
+    it("escapes every trailing semicolon unconditionally, so each key arrives byte for byte", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = new TmuxAdapter(exec);
+
+      // tmux checks only the character before a final `;`: backslash means it drops the `;` and turns
+      // that backslash into `;`, anything else ends the command. One backslash added either way, so
+      // `x\;` arrives as `x\;` rather than losing its backslash. Raw strings here so the backslashes
+      // in this expectation are the ones the transport carries.
+      await adapter.sendKeys("r01-dev1-impl", [String.raw`x\;`, String.raw`x\\;`]);
+
+      expect(exec.mock.calls[0]![0]).toBe(String.raw`tmux send-keys -t 'r01-dev1-impl' 'x\\;' 'x\\\;'`);
+
+      // And the property that matters: what tmux's own parser makes of each escaped argument is the
+      // key that was sent. tmux drops the final `;` and turns the one backslash before it into `;`.
+      const asTmuxReads = (arg: string) => (arg.endsWith("\\;") ? `${arg.slice(0, -2)};` : arg);
+      for (const key of ["x;", String.raw`x\;`, String.raw`x\\;`, ";", "Enter"]) {
+        expect(asTmuxReads(escapeTmuxCommandSeparator(key)), key).toBe(key);
+      }
+    });
+
+    it("keeps the vocabulary a caller may send, punctuation included", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = new TmuxAdapter(exec);
+
+      const result = await adapter.sendKeys("r01-dev1-impl", ["/", "?", ":", "M-Left", "F12", "a-b"]);
+
+      expect(result).toEqual({ ok: true });
+      expect(exec.mock.calls[0]![0]).toBe(
+        "tmux send-keys -t 'r01-dev1-impl' '/' '?' ':' 'M-Left' 'F12' 'a-b'"
+      );
+    });
+
     it("returns { ok: true } on success", async () => {
       const adapter = new TmuxAdapter(mockExec({ "send-keys": { stdout: "" } }));
       const result: TmuxResult = await adapter.sendKeys("r01-dev1-impl", ["Enter"]);
@@ -621,6 +760,47 @@ describe("TmuxAdapter", () => {
       expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
       expect(seat.noteSubmitted).not.toHaveBeenCalled();
     });
+
+    it("input typed while the carriage return's re-check awaits the caller's checks stops it (#3076)", async () => {
+      const tmux = readOnlyTmux();
+      const adapter = new TmuxAdapter(tmux.exec, tmux.files);
+      let composer = "notice";
+      const seat = guard(async () => {
+        if (composer !== "notice") throw new DeliveryGuardError("draft_input_changed", "The input changed; Enter was not sent.");
+      });
+      adapter.deliveryGuard = seat as unknown as SeatDeliveryGuard;
+      let calls = 0;
+      const beforeKeys = vi.fn(async () => { calls += 1; if (calls === 2) composer = "notice PERSONDRAFT-k7"; });
+      expect(await adapter.sendKeys("dev@rig", ["Enter"], undefined, { beforeKeys }))
+        .toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent." });
+      expect(tmux.cmds().some(cmd => cmd.startsWith("tmux paste-buffer"))).toBe(false);
+      expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
+      expect(seat.noteSubmitted).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("sendKeys reads the input after the caller's waiting checks (#3076)", () => {
+    const TARGET = { nodeId: "n1", session: "dev@rig", occupant: "o1", pane: "%1" };
+
+    it("a draft typed while beforeKeys awaits stops the Enter, and nothing reaches the pane", async () => {
+      const exec = vi.fn<ExecFn>(async (cmd: string) => cmd.startsWith("tmux list-panes") ? "%1|0|/w|80|24|1\n" : "");
+      const adapter = new TmuxAdapter(exec);
+      let composer = "notice";
+      const seat = {
+        maybeTarget: () => TARGET, target: () => TARGET, ownsLifecycle: () => false,
+        checkInput: vi.fn(), noteSubmitted: vi.fn(), notePasted: async () => {}, attachInputInspection: () => {},
+        input: (_name: string, fn: () => Promise<unknown>) => fn(), humanInput: (_name: string, fn: () => Promise<unknown>) => fn(),
+        needsInputCheck: () => true,
+        beforeInput: vi.fn(async () => {
+          if (composer !== "notice") throw new DeliveryGuardError("draft_input_changed", "The input changed; Enter was not sent.");
+        }),
+      };
+      adapter.deliveryGuard = seat as unknown as SeatDeliveryGuard;
+      const result = await adapter.sendKeys("dev@rig", ["Enter"], undefined, { beforeKeys: async () => { composer = "notice PERSONDRAFT-k7"; } });
+      expect(result).toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent." });
+      expect(exec.mock.calls.map(([cmd]) => cmd).some(cmd => cmd.startsWith("tmux send-keys"))).toBe(false);
+      expect(seat.noteSubmitted).not.toHaveBeenCalled();
+    });
   });
 
   describe("killSession", () => {
@@ -631,8 +811,8 @@ describe("TmuxAdapter", () => {
       await adapter.killSession("r01-dev1-impl");
 
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev1-impl'",
-        "tmux kill-session -t '=r01-dev1-impl'",
+        "tmux detach-client -s '=r01-dev1-impl:'",
+        "tmux kill-session -t '=r01-dev1-impl:'",
       ]);
     });
 
@@ -647,8 +827,8 @@ describe("TmuxAdapter", () => {
 
       expect(result).toEqual({ ok: true });
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev1-impl'",
-        "tmux kill-session -t '=r01-dev1-impl'",
+        "tmux detach-client -s '=r01-dev1-impl:'",
+        "tmux kill-session -t '=r01-dev1-impl:'",
       ]);
     });
 
@@ -661,9 +841,11 @@ describe("TmuxAdapter", () => {
 
       const result = await adapter.killSession("r01-dev1-impl");
 
-      expect(result).toEqual({ ok: false, code: "unknown", message: "permission denied" });
+      // The unguarded stop reports how far it got, so a caller can tell a
+      // no-effect failure from an uncertain one (#2940).
+      expect(result).toEqual({ ok: false, code: "unknown", message: "permission denied", stopPhase: "detach_attempted" });
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev1-impl'",
+        "tmux detach-client -s '=r01-dev1-impl:'",
       ]);
     });
 
@@ -690,8 +872,8 @@ describe("TmuxAdapter", () => {
       await adapter.killSession("r01-dev's session");
 
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
-        "tmux detach-client -s '=r01-dev'\"'\"'s session'",
-        "tmux kill-session -t '=r01-dev'\"'\"'s session'",
+        "tmux detach-client -s '=r01-dev'\"'\"'s session:'",
+        "tmux kill-session -t '=r01-dev'\"'\"'s session:'",
       ]);
     });
   });
@@ -1431,9 +1613,9 @@ describe("TmuxAdapter", () => {
       expect(await adapterFor(exec).createSession("dev-impl@rig", "/w", { HERDR_PANE_ID: "explicit", HC_SESSION: "seat-core" })).toEqual({ ok: true });
       expect(exec.mock.calls.map((c) => c[0]).slice(1)).toEqual([
         "tmux show-environment -g",
-        "tmux set-environment -t =dev-impl@rig -r CLAUDECODE",
-        "tmux set-environment -t =dev-impl@rig -r HC_SCOPE",
-        "tmux set-environment -t =dev-impl@rig -r CLAUDE_EFFORT",
+        "tmux set-environment -t =dev-impl@rig: -r CLAUDECODE",
+        "tmux set-environment -t =dev-impl@rig: -r HC_SCOPE",
+        "tmux set-environment -t =dev-impl@rig: -r CLAUDE_EFFORT",
         "tmux respawn-pane -k -t %9 -c /w",
       ]);
     });
@@ -1442,7 +1624,7 @@ describe("TmuxAdapter", () => {
       const exec = execWithGlobal("CLAUDE_EFFORT=high\nHERDR_ENV=1\n");
       await adapterFor(exec).createSession("s", undefined);
       expect(exec.mock.calls.map((c) => c[0]).slice(2)).toEqual([
-        "tmux set-environment -t =s -r HERDR_ENV",
+        "tmux set-environment -t =s: -r HERDR_ENV",
         "tmux respawn-pane -k -t %9",
       ]);
     });
@@ -1515,6 +1697,54 @@ describe("TmuxAdapter", () => {
   });
 
   describe("respawnPane", () => {
+    it("refuses all later writes and respawn if the managed target changes during environment lookup", async () => {
+      let targetChanged = false;
+      const exec = vi.fn<ExecFn>(async command => {
+        if (command === "tmux show-environment -g") targetChanged = true;
+        return "";
+      });
+      const adapter = adapterFor(exec);
+      vi.spyOn(adapter, "listPanes").mockResolvedValue([{ id: "%3", index: 0, cwd: "/w", width: 80, height: 24, active: true }]);
+      const target = { nodeId: "n1", session: "dev@rig", pane: "%3" };
+      adapter.deliveryGuard = {
+        maybeTarget: () => target, target: () => target, ownsLifecycle: () => true,
+        needsInputCheck: () => false, input: (_identity: string, run: () => Promise<TmuxResult>) => run(),
+        attachInputInspection: () => {},
+        checkInput: () => {
+          if (targetChanged) throw new DeliveryGuardError("guard_target_changed", "The managed target changed.");
+        },
+      } as unknown as SeatDeliveryGuard;
+      const result = await adapter.respawnPane("n1", "sh", {
+        seatEnvironment: { set: { OPENRIG_SEAT_ENV_KEYS: "" }, remove: ["OLD"] },
+      });
+
+      expect(result).toMatchObject({ ok: false, code: "guard_target_changed" });
+      expect(exec.mock.calls).toEqual([["tmux show-environment -g"]]);
+    });
+
+    it("retains ownership of new session values if the final seat environment marker write fails", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = adapterFor(exec);
+      const sessionEnv = new Map([["OPENRIG_SEAT_ENV_KEYS", "OLD"]]);
+      vi.spyOn(adapter, "setSessionEnv").mockImplementation(async (_target, key, value) => {
+        if (key === "OPENRIG_SEAT_ENV_KEYS" && value === "ADDED") throw new Error("marker write failed");
+        sessionEnv.set(key, value);
+      });
+
+      const result = await adapter.respawnPane("%3", "sh", {
+        seatEnvironment: {
+          pendingKeys: "OLD,ADDED",
+          set: { ADDED: "new", OPENRIG_SEAT_ENV_KEYS: "ADDED" },
+          remove: [],
+        },
+      });
+
+      expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("OPENRIG_SEAT_ENV_KEYS")] });
+      expect(sessionEnv.get("ADDED")).toBe("new");
+      expect(sessionEnv.get("OPENRIG_SEAT_ENV_KEYS")).toBe("OLD,ADDED");
+      expect(exec.mock.calls.some(([command]) => command.includes("respawn-pane"))).toBe(true);
+    });
+
     it("respawns the pane in place WITHOUT -k (retiree already exited; -k would CLEAR scrollback)", async () => {
       // Empirically (tmux 3.6a): respawn-pane -k CLEARS the pane's scrollback, defeating the money-proof.
       // The cutover terminates the retiree FIRST (graceful exit + remain-on-exit), then respawns the
@@ -1608,6 +1838,53 @@ describe("TmuxAdapter", () => {
   });
 
   describe("signalPaneProcess", () => {
+    const witness = { target: { session: "worker@test", pane: "%3", nodeId: "a" }, identity: "$1|42|100|%3",
+      processes: { pid: 4242, startedAt: "fixture", group: 4300, rootGroup: 4242, members: new Map([[4300, "fixture"]]) } };
+    /** The real adapter's standby witness reads, with only the pane pid and foreground group controlled. */
+    const witnessExec = (calls: string[], identity = "$1|42|100|%3|0|worker@test|1|1") => vi.fn<ExecFn>(async cmd => {
+      calls.push(cmd);
+      if (cmd.includes("#{session_windows}")) return identity + "\n";
+      if (cmd.includes("show-environment")) return "OPENRIG_NODE_ID=a\n";
+      if (cmd.includes("#{pane_pid}")) return "4242\n";
+      return "";
+    });
+
+    it.each(["TERM", "KILL"] as const)("signals the runner's own process group with standby %s, then the pane pid", async signal => {
+      const calls: string[] = [];
+      const adapter = new TmuxAdapter(witnessExec(calls));
+      adapter.observeStandbyProcesses = async () => witness.processes;
+
+      const result = await adapter.signalPaneProcess("%3", signal, witness);
+
+      expect(result.ok).toBe(true);
+      const groupIndex = calls.indexOf(`kill -${signal} -4300`);
+      const pidIndex = calls.indexOf(`kill -${signal} 4242`);
+      expect(groupIndex).toBeGreaterThanOrEqual(0);
+      expect(groupIndex).toBeLessThan(pidIndex);
+    });
+
+    it("does not signal only the pane pid when the foreground group is unproven", async () => {
+      const calls: string[] = [];
+      const adapter = new TmuxAdapter(witnessExec(calls));
+      adapter.standbyProcessCensus = async () => ({ permissionHiddenPids: [], rows: [
+        { pid: 4242, ppid: 1, pgid: 4242, tpgid: -1, executableName: "sh", startedAt: "fixture", command: "sh" },
+      ] });
+
+      expect(await adapter.signalPaneProcess("%3", "TERM", witness)).toMatchObject({ ok: false, code: "standby_process_unconfirmed" });
+      expect(calls.some(cmd => cmd.startsWith("kill "))).toBe(false);
+    });
+
+    it.each(["TERM", "KILL"] as const)("refuses standby %s when the pane changed before the signal", async signal => {
+      const exec = witnessExec([], "$1|43|101|%3|0|worker@test|1|1");
+      const adapter = new TmuxAdapter(exec);
+      adapter.observeStandbyProcesses = async () => witness.processes;
+
+      const result = await adapter.signalPaneProcess("%3", signal, witness);
+
+      expect(result).toMatchObject({ ok: false, code: "guard_target_changed" });
+      expect(exec.mock.calls.some(([cmd]) => cmd.startsWith("kill "))).toBe(false);
+    });
+
     it("sends the given signal to the pane's foreground pid (graceful TERM / fallback KILL)", async () => {
       const calls: string[] = [];
       const exec = vi.fn<ExecFn>(async (cmd: string) => { calls.push(cmd); return cmd.includes("pane_pid") ? "4242\n" : ""; });
@@ -1645,5 +1922,130 @@ describe("TmuxAdapter pane-local options (in-place restart)", () => {
       "tmux set-option -p -u -t %1 remain-on-exit",
       "tmux set-option -p -t %1 remain-on-exit on",
     ]);
+  });
+});
+
+describe("staged files", () => {
+  // Every file the adapter stages (launch scripts, environment files, the scope marker, private configs, paste buffers)
+  // takes its name from tmpName.
+  it("are staged in the OpenRig home's runtime folder, created owner-only, and keep their mode and cleanup", async () => {
+    const home = mkdtempSync(join(tmpdir(), "tmux-staging-home-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    try {
+      const files = defaultTmuxFileOps();
+      const file = files.tmpName();
+      expect(dirname(file)).toBe(join(home, "run", "tmux-staging"));
+      expect(tmuxStagingDir()).toBe(dirname(file));
+      expect(isStagedSendScriptPath(file)).toBe(true);
+      // The folder is made by the write, inside the caller's error handling.
+      expect(existsSync(dirname(file))).toBe(false);
+      await files.writeFile(file, "exec true\n", { mode: 0o600, flag: "wx" });
+      expect(statSync(dirname(file)).mode & 0o777).toBe(0o700);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      await files.unlink(file);
+      expect(existsSync(file)).toBe(false);
+      expect(files.tmpName()).not.toBe(file);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("are staged at an absolute path when the OpenRig home is given relative, as run/seat-bin resolves it", async () => {
+    const home = mkdtempSync(join(tmpdir(), "tmux-staging-relative-"));
+    vi.stubEnv("OPENRIG_HOME", relative(process.cwd(), home));
+    try {
+      const files = defaultTmuxFileOps();
+      const file = files.tmpName();
+      expect(dirname(file)).toBe(resolve(home, "run", "tmux-staging"));
+      expect(isStagedSendScriptPath(file)).toBe(true);
+      await files.writeFile(file, "exec true\n", { mode: 0o600, flag: "wx" });
+      expect(existsSync(file)).toBe(true);
+      await files.unlink(file);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+// #4258 (the maintainer's round 2, item 1): signalPaneRuntime says when it actually attempts the kill, past every check,
+// so a failed kill (which may have reached the process) is told apart from a refusal (nothing sent). signalChecked rests
+// on this; these run the real adapter, with only its exec and seat guard faked.
+describe("TmuxAdapter.signalPaneRuntime: when the signal is attempted", () => {
+  const TARGET = { nodeId: "n1", session: "dev@rig", occupant: "o1", pane: "%1" };
+  function guarded(opts: { killFails?: boolean; guardRefuses?: boolean }) {
+    const exec = vi.fn<ExecFn>(async (cmd: string) => {
+      if (cmd.startsWith("tmux list-panes")) return "%1|0|/w|80|24|1\n";
+      if (cmd.startsWith("kill ") && opts.killFails) throw new Error(`Command failed: ${cmd}\nkill: injected failure`);
+      return "";
+    });
+    const checkInput = vi.fn(() => { if (opts.guardRefuses) throw new DeliveryGuardError("guard_target_changed", "The seat's target changed; no input written."); });
+    const adapter = new TmuxAdapter(exec);
+    adapter.deliveryGuard = {
+      maybeTarget: () => TARGET, target: () => TARGET, ownsLifecycle: () => false, needsInputCheck: () => false, checkInput,
+      input: (_name: string, fn: () => Promise<unknown>) => fn(), attachInputInspection: () => {},
+    } as unknown as SeatDeliveryGuard;
+    const kills = () => exec.mock.calls.map(([cmd]) => cmd).filter((cmd) => cmd.startsWith("kill "));
+    return { adapter, checkInput, kills };
+  }
+
+  it("a kill that fails after every check was attempted: onAttempt fires, and signalChecked reports signal_unknown", async () => {
+    const g = guarded({ killFails: true });
+    const attempt = vi.fn();
+    expect((await g.adapter.signalPaneRuntime("dev@rig", 4242, "TERM", async () => true, attempt)).ok).toBe(false);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(g.kills()).toEqual(["kill -TERM 4242"]);
+    expect(await signalChecked(guarded({ killFails: true }).adapter, "dev@rig", 4242, "TERM", undefined, async () => true))
+      .toMatchObject({ ok: false, why: "signal_unknown", message: expect.stringContaining("was attempted after its check held") });
+  });
+
+  it("the guard's last check refusing after ours held sends nothing: onAttempt doesn't fire, and it's a refusal", async () => {
+    const g = guarded({ guardRefuses: true });
+    const attempt = vi.fn();
+    expect(await g.adapter.signalPaneRuntime("dev@rig", 4242, "TERM", async () => true, attempt)).toMatchObject({ ok: false, code: "guard_target_changed" });
+    expect(g.checkInput).toHaveBeenCalled();
+    expect(attempt).not.toHaveBeenCalled();
+    expect(g.kills()).toEqual([]);
+    const refused = await signalChecked(guarded({ guardRefuses: true }).adapter, "dev@rig", 4242, "TERM", undefined, async () => true);
+    expect(refused).toMatchObject({ ok: false, why: "guard", message: expect.stringContaining("nothing was sent") });
+  });
+
+  // The maintainer's round 4, item 1: the adapter can refuse before it calls our check at all.
+  it("the adapter refusing before our check (another pane now) is the guard's result, with its message, not another process", async () => {
+    const exec = vi.fn<ExecFn>(async (cmd: string) => cmd.startsWith("tmux list-panes") ? "%2|0|/w|80|24|1\n" : "");
+    const adapter = new TmuxAdapter(exec);
+    adapter.deliveryGuard = {
+      maybeTarget: () => TARGET, target: () => TARGET, ownsLifecycle: () => false, needsInputCheck: () => false, checkInput: vi.fn(),
+      input: (_name: string, fn: () => Promise<unknown>) => fn(), attachInputInspection: () => {},
+    } as unknown as SeatDeliveryGuard;
+    const still = vi.fn(async () => true);
+    const result = await signalChecked(adapter, "dev@rig", 4242, "TERM", undefined, still);
+    expect(result).toMatchObject({ ok: false, why: "guard", message: expect.stringContaining("Managed pane identity unavailable or changed") });
+    expect(result).toMatchObject({ message: expect.stringContaining("before its check") });
+    expect(still).not.toHaveBeenCalled();
+    expect(exec.mock.calls.map(([cmd]) => cmd).filter((cmd) => cmd.startsWith("kill "))).toEqual([]);
+  });
+
+  it("our check finding another process: why process, nothing sent", async () => {
+    const g = guarded({});
+    expect(await signalChecked(g.adapter, "dev@rig", 4242, "TERM", undefined, async () => false)).toMatchObject({ ok: false, why: "process" });
+    expect(g.kills()).toEqual([]);
+  });
+
+  it("our own check refusing sends nothing and attempts nothing", async () => {
+    const g = guarded({});
+    const attempt = vi.fn();
+    expect(await g.adapter.signalPaneRuntime("dev@rig", 4242, "TERM", async () => false, attempt)).toMatchObject({ ok: false, code: "process_changed" });
+    expect(attempt).not.toHaveBeenCalled();
+    expect(g.kills()).toEqual([]);
+  });
+
+  it("a kill that goes: onAttempt fired once, before it", async () => {
+    const g = guarded({});
+    const attempt = vi.fn();
+    expect(await g.adapter.signalPaneRuntime("dev@rig", 4242, "KILL", async () => true, attempt)).toEqual({ ok: true });
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(g.kills()).toEqual(["kill -KILL 4242"]);
   });
 });

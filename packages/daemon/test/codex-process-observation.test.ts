@@ -91,7 +91,8 @@ it("reads foreground identity through the real /proc reader and parser path", as
   vi.stubEnv("PATH", scratch);
   vi.mocked(readNativeProcessArguments).mockClear();
   const rows = await defaultListProcesses();
-  expect(rows.sort((a, b) => a.pid - b.pid)).toEqual(listed.map(({ name, ...row }) => ({ ...row, executableName: name })));
+  // The fake /proc writes every stat line in state S.
+  expect(rows.sort((a, b) => a.pid - b.pid)).toEqual(listed.map(({ name, ...row }) => ({ ...row, executableName: name, state: "S" })));
   expect(readNativeProcessArguments).not.toHaveBeenCalled();
   serveProcRoot(path.join(root, "gone"));
   expect(await defaultListProcesses()).toEqual([]);
@@ -126,15 +127,9 @@ it("reads this test process with the installed ps columns, without starting a pr
   const self = rows.find((r) => r.pid === process.pid);
   expect(self).toBeDefined();
   expect(self!.ppid).toBe(process.ppid);
-  if (process.platform === "win32") {
-    expect(self!.platform).toBe("win32");
-    expect(self!.pgid).toBeUndefined();
-    expect(Number.isFinite(Date.parse(self!.startedAt!))).toBe(true);
-  } else {
-    expect(self!.pgid).toBeGreaterThan(0);
-    expect(Number.isInteger(self!.tpgid)).toBe(true);
-    expect(self!.startedAt).toMatch(/\d{2}:\d{2}:\d{2}.*\d{4}/);
-  }
+  expect(self!.pgid).toBeGreaterThan(0);
+  expect(Number.isInteger(self!.tpgid)).toBe(true);
   expect(self!.executableName).toBeTruthy();
   expect(self!.command).toBeTruthy();
+  expect(self!.startedAt).toMatch(/\d{2}:\d{2}:\d{2}.*\d{4}/);
 });

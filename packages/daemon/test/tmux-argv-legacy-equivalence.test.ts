@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import { TmuxAdapter, type TmuxFileOps } from "../src/adapters/tmux.js";
 import type { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
+import { TMUX_SERVER_SESSION_BUS } from "../src/tmux-server-start.js";
 
 // The daemon runs every `run(argv, legacy)` call as argv on POSIX. A legacy string that a shell would split
 // differently from its argv means the shell path and the argv path hand tmux different arguments. A real
@@ -31,7 +32,7 @@ function runSites(): number[] {
     .flatMap((line, i) => /this\.run\(/.test(line) ? [i + 1] : []);
 }
 
-interface RunCall { site: number; argv: string[]; legacy?: string }
+interface RunCall { site: number; argv: string[]; legacy: string }
 
 const SESSION = "seat'q a";
 const TARGET = { nodeId: "node-1", session: SESSION, occupant: "occupant-1", pane: "%1" };
@@ -47,16 +48,21 @@ function respond(cmd: string, failing: string[], composer = false): string {
     case "list-sessions": return `${SESSION}\nalpha\n`;
     case "list-panes": return "%1|0|/w|80|24|1\n";
     case "display-message":
-      return cmd.includes("session_id") ? "$7\n" : cmd.includes("pane_pid") ? "4242\n" : "1\n";
-    case "show-environment": return "OPENRIG_NODE_ID=n1\nCLAUDECODE=1\nHERDR_PANE_ID=p1\n";
+      if (cmd.includes("#{window_panes}")) return `$7|4242|1700000000|%1|0|${SESSION}|1|1\n`;
+      return cmd.includes("#{pid}") ? "$7|4242|1700000000\n" : cmd.includes("session_id") ? "$7\n" : cmd.includes("pane_pid") ? "4242\n" : "1\n";
+    // tmux prints just the variable asked for, or every one when none is named.
+    case "show-environment": return cmd.endsWith(" OPENRIG_NODE_ID") ? "OPENRIG_NODE_ID=n1\n" : "OPENRIG_NODE_ID=n1\nCLAUDECODE=1\nHERDR_PANE_ID=p1\n";
     case "new-session": case "source-file": case "start-server": return "%1\n";
     default: return "";
   }
 }
 
 /** A shell-path adapter whose every run() call records its caller line, its argv and the string exec received. */
-function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: boolean; psmux?: boolean; composer?: boolean } = {}): TmuxAdapter {
+function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: boolean; composer?: boolean; nodeId?: string;
+  freshServer?: boolean } = {}): TmuxAdapter {
   const execs: string[] = [];
+  // #3253: no server until `tmux -D` starts one, whose global environment holds the unusable bus address it was given.
+  let serverUp = !opts.freshServer;
   const fileOps: TmuxFileOps = {
     writeFile: async () => {},
     unlink: async () => {},
@@ -65,16 +71,17 @@ function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: 
   };
   const adapter = new TmuxAdapter(async (cmd) => {
     execs.push(cmd);
+    if (!serverUp) {
+      if (/ -D /.test(cmd)) { serverUp = true; return ""; }
+      throw new Error(`Command failed: ${cmd}\nno server running on /tmp/tmux-1000/default`);
+    }
+    if (opts.freshServer && cmd === "tmux show-environment -g") return `DBUS_SESSION_BUS_ADDRESS=${TMUX_SERVER_SESSION_BUS}\nHOME=/h\n`;
     return respond(cmd, opts.failing ?? [], opts.composer);
-  }, fileOps, opts.psmux ? async argv => {
-    if (argv.includes("list-panes")) return `${SESSION}|$7|10|11|%1|0|/w|80|24|1\n`;
-    if (argv.includes("kill-session")) return "CHECKED-STOP COMPLETE\n";
-    return "";
-  } : undefined, opts.psmux ? "psmux" : "tmux");
+  }, fileOps);
   if (opts.guard) {
     adapter.deliveryGuard = {
-      maybeTarget: () => TARGET,
-      target: () => TARGET,
+      maybeTarget: () => ({ ...TARGET, nodeId: opts.nodeId ?? TARGET.nodeId }),
+      target: () => ({ ...TARGET, nodeId: opts.nodeId ?? TARGET.nodeId }),
       ownsLifecycle: () => false,
       checkInput: () => {},
       input: (_name: string, fn: () => Promise<unknown>) => fn(),
@@ -87,13 +94,13 @@ function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: 
       notePasted: async () => {},
     } as unknown as SeatDeliveryGuard;
   }
-  const self = adapter as unknown as { run: (argv: string[], legacy?: string, scope?: string) => Promise<string> };
+  const self = adapter as unknown as { run: (argv: string[], legacy?: string) => Promise<string> };
   const original = self.run.bind(adapter);
-  self.run = async (argv, legacy, scope) => {
+  self.run = async (argv, legacy) => {
     const frame = /src\/adapters\/tmux\.ts:(\d+):\d+/.exec(new Error().stack ?? "");
     const before = execs.length;
     try {
-      return await original(argv, legacy, scope);
+      return await original(argv, legacy);
     } finally {
       calls.push({ site: Number(frame?.[1]), argv, legacy: execs[before]! });
     }
@@ -105,12 +112,26 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   const calls: RunCall[] = [];
   const a = recordingAdapter(calls);
   await a.startServer();
+  // #3253: a start that made the server gives its panes the daemon's session bus back (Linux only).
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const saved = { bus: process.env.DBUS_SESSION_BUS_ADDRESS, manager: process.env.MANAGERPID };
+  Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1 0/it's bus";
+  delete process.env.MANAGERPID;  // the start in the daemon's cgroup, whatever host runs the test
+  try { await recordingAdapter(calls, { freshServer: true }).startServer(); } finally {
+    Object.defineProperty(process, "platform", platform);
+    if (saved.bus === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS; else process.env.DBUS_SESSION_BUS_ADDRESS = saved.bus;
+    if (saved.manager === undefined) delete process.env.MANAGERPID; else process.env.MANAGERPID = saved.manager;
+  }
   await a.listSessions();
   await a.listWindows(SESSION);
   await a.listPanes(SESSION);
   await a.listPanes("=seat:1");
+  await a.serverStartTime(SESSION);
   await a.probeSession(SESSION);
   await a.hasSession(SESSION);
+  await a.probeTarget("%1");
+  await a.probeTarget("%1", { pid: "4242", start: "1700000000" }); // a pane's probe held to its server (if-shell -F)
   await a.createSession(SESSION, "/w x", { PATH: "/a b:$HOME", Q: "it's" });
   await a.sendText(SESSION, "hello");
   await a.sendText(SESSION, "1", undefined, { bracketed: false });
@@ -133,6 +154,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.capturePaneHistoryParts("%1");
   await a.setRemainOnExit("%1", true);
   await a.isPaneDead("%1");
+  expect(await a.standbyPaneIdentity({ ...TARGET, nodeId: "n1" }, false)).toBe("$7|4242|1700000000|%1");
   await a.isPaneInMode("%1");
   await a.cancelPaneMode("%1");
   await a.signalPaneProcess("%1", "TERM");
@@ -146,6 +168,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.hasSessionEnvBatch(SESSION, ["OPENRIG_NODE_ID", "OPENRIG_RUNTIME"]);
   await a.startPipePane(SESSION, "/tmp/out dir/it's.log");
   await a.stopPipePane(SESSION);
+  await a.stopPipePane("%1", { pid: "4242", start: "1700000000" }); // a pane's stop held to its server (if-shell -F)
   await a.capturePanesContent([SESSION, "alpha", "missing"], 50);
   await a.capturePaneContent(SESSION, 30);
   await a.capturePaneContent(SESSION, 30, { escapeSequences: true });
@@ -160,16 +183,16 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.readAllPaneProcesses();
   await a.readPaneLastActivity(SESSION);
   await a.listClients();
+  await a.listSessionClientTerminals(SESSION);
+  await a.lastClientActivity(SESSION);  // #3076: the client activity read right before an automatic paste
   await a.switchClient("/dev/ttys001", SESSION);
   // A runtime switch's exchange: two session-id reads, then the guarded if-shell swap (nested quoting); and its env writes.
   await a.swapRuntimeSwitchPanes({ nodeId: "n1", stagingSession: "staging'q a", canonicalSession: SESSION, canonicalPane: "%1", stagedPane: "%1" });
   await a.setRuntimeSwitchEnvironment(SESSION, "claude-code", "gen 'q 1");
-  // A failed paste deletes the loaded buffer; the guarded kill reads the session id first.
+  // A failed paste deletes the loaded buffer. The guarded kill reads the session id and server, then the seat's marker
+  // (the session's OPENRIG_NODE_ID, n1 here), and runs each effect held to that id and server.
   await recordingAdapter(calls, { failing: ["paste-buffer"] }).sendText(SESSION, "hello");
-  await recordingAdapter(calls, { guard: true }).killSession(SESSION);
-  // Native psmux deliberately has no shell-string path. Drive its two kill
-  // call sites too, retaining complete coverage without unquoting an absent string.
-  expect(await recordingAdapter(calls, { psmux: true }).killSession(SESSION)).toEqual({ ok: true });
+  await recordingAdapter(calls, { guard: true, nodeId: "n1" }).killSession(SESSION);
   await recordingAdapter(calls, { composer: true }).captureComposerSnapshot("%1");
   const scoped = recordingAdapter(calls);
   scoped.launchEnvironment = () => ({ inheritTmuxEnvironment: false, env: { PATH: "/a b:$HOME", PRIVATE_SYNTHETIC: "it's a\nvalue" } });
@@ -188,10 +211,9 @@ describe.skipIf(process.platform === "win32")("tmux argv and legacy shell string
   it("every run() call site hands tmux the same arguments on both paths", async () => {
     const calls = await driveEveryMethod();
     expect([...new Set(calls.map((c) => c.site))].sort((x, y) => x - y)).toEqual(runSites());
-    const shellCalls = calls.filter((c): c is RunCall & { legacy: string } => c.legacy !== undefined);
-    const words = await shellWords(shellCalls.map((c) => c.legacy));
-    expect(words).toHaveLength(shellCalls.length);
-    shellCalls.forEach((c, i) => {
+    const words = await shellWords(calls.map((c) => c.legacy));
+    expect(words).toHaveLength(calls.length);
+    calls.forEach((c, i) => {
       expect(words[i], `tmux.ts:${c.site} ${c.legacy}`).toEqual(c.argv);
     });
   });

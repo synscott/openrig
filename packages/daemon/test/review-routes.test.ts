@@ -13,6 +13,7 @@ import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
+import { rigArchiveSchema } from "../src/db/migrations/042_rig_archive.js";
 import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
@@ -27,14 +28,8 @@ import { ReviewGatherer } from "../src/domain/review/gather.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { reviewRoutes } from "../src/routes/review.js";
-import {
-  makeFixtureWorkspace,
-  writeFixtureSlice,
-  writeFullGateSet,
-  writeProofArtifact,
-  type FixtureWorkspace,
-} from "./review-fixtures.js";
-
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { makeFixtureWorkspace, writeFixtureSlice, writeFullGateSet, writeProofArtifact, type FixtureWorkspace } from "./review-fixtures.js";
 const NOW = "2026-07-04T12:00:00.000Z";
 
 function git(cwd: string, args: string[]): string {
@@ -70,7 +65,7 @@ describe("GET /api/review/*", () => {
     db = createDb(":memory:");
     migrate(db, [
       coreSchema,
-      bindingsSessionsSchema,
+      bindingsSessionsSchema, rigArchiveSchema,
       eventsSchema,
       streamItemsSchema,
       queueItemsSchema,
@@ -335,7 +330,7 @@ describe("GET /api/review/rig (OPR.0.4.4.22)", () => {
     db = createDb(":memory:");
     migrate(db, [
       coreSchema,
-      bindingsSessionsSchema,
+      bindingsSessionsSchema, rigArchiveSchema,
       eventsSchema,
       streamItemsSchema,
       queueItemsSchema,
@@ -451,8 +446,7 @@ describe("GET /api/review/rig (OPR.0.4.4.22)", () => {
 
   it("keeps asks to and parks on a person in NEEDS YOU, and never a shared channel's row", async () => {
     // The production wiring: the queue's own person and shared-channel facts.
-    const queueDb = createDb();
-    migrate(queueDb, ALL_MIGRATIONS);
+    const queueDb = createAllMigrationsTestDb();
     const sarah = { entityId: "sarah", class: "human" as const, displayName: "Sarah", address: "sarah@external",
       connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "USARAH" }],
       prefs: { deliveryClass: "A" as const } };
@@ -668,7 +662,7 @@ describe("qitem-ccf87c0d — composeMission MEMBERSHIP-scan load contract", () =
   it("one composeMission over 40 indexed slices executes <= 4 membership queue scans AND composes all 40 ledger entries", () => {
     const db = createDb();
     migrate(db, [
-      coreSchema, bindingsSessionsSchema, eventsSchema, streamItemsSchema,
+      coreSchema, bindingsSessionsSchema, rigArchiveSchema, eventsSchema, streamItemsSchema,
       queueItemsSchema, queueTransitionsSchema, missionControlActionsSchema,
       queueItemSummarySchema,
     ]);

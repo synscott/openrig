@@ -23,13 +23,6 @@ import type { ViewState, ViewStateStore } from "./types.js";
 /** macOS sun_path caps unix-socket paths at ~104 bytes; guard with margin. */
 export const MAX_SOCKET_PATH_BYTES = 100;
 
-/** Windows IPC has a flat pipe namespace, not filesystem Unix sockets. */
-export function controlEndpoint(socketPath: string, platform: NodeJS.Platform = process.platform): string {
-  if (platform !== "win32" || /^\\\\[.?]\\pipe\\/i.test(socketPath)) return socketPath;
-  const identity = createHash("sha256").update(path.resolve(socketPath).toLowerCase()).digest("hex");
-  return `\\\\.\\pipe\\openrig-tui-${identity}`;
-}
-
 export function describeState(state: ViewState) {
   const named = new Map(state.drill.map((item) => [item.kind, item.name]));
   const mission = state.scopesSelected?.mission ?? state.scopesMission ?? undefined;
@@ -100,16 +93,23 @@ interface ControlSocketOptions {
   fallbackOnCollision?: boolean;
 }
 
+/**
+ * Bind failures an independent path can survive.
+ *
+ * EADDRINUSE is the collision this fallback was written for. The rest are the same decision made for
+ * other reasons: the directory refuses a create (EACCES/EPERM/EROFS), the path is longer than the
+ * platform allows (ENAMETOOLONG), or the path itself is unusable (ENOTDIR). A shorter name in the same
+ * directory fixes the length case and often the permission case; when nothing helps, the caller hears
+ * why rather than losing the socket silently.
+ */
+const RECOVERABLE_BIND_CODES = new Set(["EADDRINUSE", "EACCES", "EPERM", "EROFS", "ENAMETOOLONG", "ENOTDIR", "ENOENT"]);
+
 export async function createControlSocket(options: ControlSocketOptions): Promise<ControlSocket> {
-  const endpoint = controlEndpoint(options.socketPath);
-  options = { ...options, socketPath: endpoint };
   try {
     return await createReservedControlSocket(options);
   } catch (error) {
-    if (!options.fallbackOnCollision || (error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
-    if (process.platform === "win32") {
-      return createReservedControlSocket({ ...options, socketPath: `${endpoint}-${process.pid}-${randomUUID()}` });
-    }
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!options.fallbackOnCollision || !code || !RECOVERABLE_BIND_CODES.has(code)) throw error;
     const directory = path.dirname(options.socketPath);
     const suffix = `-${process.pid}-${randomUUID().slice(0, 8)}.sock`;
     const budget = MAX_SOCKET_PATH_BYTES - Buffer.byteLength(directory + path.sep + suffix);
@@ -120,7 +120,16 @@ export async function createControlSocket(options: ControlSocketOptions): Promis
     while (Buffer.byteLength(stem.join("")) > budget) stem.pop();
     const alternate = path.join(directory, stem.join("") + suffix);
     // Use ordinary exclusive bind/recovery checks for the new path as well.
-    return createReservedControlSocket({ ...options, socketPath: alternate });
+    try {
+      return await createReservedControlSocket({ ...options, socketPath: alternate });
+    } catch (alternateError) {
+      const alternateCode = (alternateError as NodeJS.ErrnoException).code;
+      throw new Error(
+        `could not bind a TUI control socket: ${options.socketPath} failed with ${code}, and the independent ` +
+        `endpoint ${alternate} failed with ${alternateCode ?? "no code"}: ` +
+        `${alternateError instanceof Error ? alternateError.message : String(alternateError)}`,
+      );
+    }
   }
 }
 
@@ -199,12 +208,15 @@ async function createReservedControlSocket(options: ControlSocketOptions): Promi
   const { socketPath, view, onMutation } = options;
   const currentContext = options.currentContext ?? (() => "standard");
   const bytes = Buffer.byteLength(socketPath);
-  if (process.platform !== "win32" && bytes > MAX_SOCKET_PATH_BYTES) {
-    throw new Error(
-      `socket path too long (${bytes} bytes; unix sun_path caps ~104): ${socketPath} — use a short runtime dir (default: $OPENRIG_HOME/run)`,
+  if (bytes > MAX_SOCKET_PATH_BYTES) {
+    // Coded like a bind failure, so createControlSocket can try the shorter independent endpoint
+    // instead of rethrowing: length is exactly what a shorter name in the same directory fixes.
+    throw Object.assign(
+      new Error(`socket path too long (${bytes} bytes; unix sun_path caps ~104): ${socketPath} — use a short runtime dir (default: $OPENRIG_HOME/run)`),
+      { code: "ENAMETOOLONG" },
     );
   }
-  if (process.platform !== "win32") fs.mkdirSync(path.dirname(socketPath), { recursive: true });
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true });
 
   const server = net.createServer((conn) => {
     let buf = "";
@@ -250,9 +262,6 @@ async function createReservedControlSocket(options: ControlSocketOptions): Promi
     await listen();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
-    // A live Windows pipe is owned by its server and disappears on exit.
-    // Never apply filesystem stale-socket unlink/recovery to this namespace.
-    if (process.platform === "win32") throw error;
     // All supported recoverers reserve this path before probing/unlinking.
     const reservation = `${socketPath}.recovery.lock`;
     const releaseReservation = acquireRecoveryReservation(reservation);

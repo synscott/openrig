@@ -11,7 +11,6 @@ import { renderScreen } from "../src/render.js";
 import { resolveEscapeAction } from "../src/input.js";
 import { fileLines, referenceAction } from "../src/reading.js";
 import type { Action, FleetSnapshot, ViewStateStore } from "../src/types.js";
-import { fileSymlinksSupported } from "./file-symlink-capability.js";
 
 let home: string, root: string, snap: FleetSnapshot, view: ViewStateStore, client: DaemonClient;
 let requests: string[], failRead: boolean;
@@ -22,10 +21,8 @@ beforeEach(() => {
   writeFileSync(join(root, "docs/chapter.md"), "# First act\nOriginal disk sentence.\n" + "A manuscript paragraph.\n".repeat(35) + "## Second act\nThe second act is current.\n[Back to outline](../outline.md)\n[External](https://example.org/reading)\n");
   writeFileSync(join(root, "outline.md"), "# Outline\nCurrent outline.\n");
   writeFileSync(join(home, "outside.md"), "not readable through project root\n");
-  if (fileSymlinksSupported) {
-    symlinkSync(join(home, "outside.md"), join(root, "escape.md"), "file");
-    symlinkSync(join(root, "docs/chapter.md"), join(root, "alias.md"), "file");
-  }
+  symlinkSync(join(home, "outside.md"), join(root, "escape.md"));
+  symlinkSync(join(root, "docs/chapter.md"), join(root, "alias.md"));
   const app = new Hono();
   app.use("*", async (c, next) => { c.set("filesAllowlist" as never, [{ name: "project", canonicalPath: root }]); await next(); });
   app.route("/api/files", filesRoutes());
@@ -92,21 +89,49 @@ describe("current-file reading through real routes and TUI state", () => {
     expect(draw().lines.join("\n")).toContain("read_unavailable");
     expect(draw().lines.join("\n")).not.toContain("CHANGED ON DISK");
   });
-  it.runIf(fileSymlinksSupported)("resolves links from an internal symlink's actual source, never an unrelated root", async () => {
+  it("offers a linked spec reference once and still finds a path in the surrounding prose", async () => {
+    writeFileSync(join(root, "story.yaml"), "summary: Read [notes](<meeting notes/docs/minutes.md>) and docs/agenda.md.");
+    view.dispatch({ type: "jump", section: "specs" }); await refresh();
+    view.dispatch({ type: "filter", text: "story" });
+    const index = computeExplorerRows(view.get(), snap).findIndex(row => row.key === "spec:rig:story");
+    view.dispatch({ type: "select", index });
+    view.dispatch({ type: "activate" }); await refresh();
+    const paths = draw(140, 42).contentTargets.flatMap(({ action }) => action.type === "file-open" ? [action.target.path] : []);
+    expect(paths).toEqual(["story.yaml", "meeting notes/docs/minutes.md", "docs/agenda.md"]);
+  });
+
+  it.each([undefined, "guide"])("leaves links in fenced examples as source text (anchor %s)", async anchor => {
+    writeFileSync(join(root, "outline.md"), [
+      "# Guide", "~~~~markdown", "~~~", "[Example](missing.md)", "~~~~", "```inline``` [Chapter](docs/chapter.md)",
+    ].join("\n"));
+    open({ root: "project", path: "outline.md", anchor }); await refresh();
+    const screen = draw(120, 40);
+    expect(screen.lines.join("\n")).toContain("[Example](missing.md)");
+    const paths = screen.contentTargets.flatMap(({ action }) => action.type === "file-open" ? [action.target.path] : []);
+    expect(paths).toContain("docs/chapter.md");
+    expect(paths).not.toContain("missing.md");
+  });
+
+  it("opens a bracketed Markdown destination with spaces and parentheses", async () => {
+    writeFileSync(join(root, "outline.md"), '[Minutes](<docs/Meeting notes (draft).md#decisions> "Read minutes")');
+    writeFileSync(join(root, "docs/Meeting notes (draft).md"), "# Minutes\n## Decisions\nShipped today.\n");
+    open({ root: "project", path: "outline.md" }); await refresh();
+    const link = draw().contentTargets.find(({ action }) => action.type === "file-open" && action.target.anchor === "decisions");
+    expect(link).toBeDefined();
+    view.dispatch(link!.action); await refresh();
+    expect(draw().lines.join("\n")).toContain("Shipped today.");
+  });
+
+  it("resolves links from an internal symlink's actual source, never an unrelated root", async () => {
     open({ root: "project", path: "alias.md", anchor: "second-act" }); await refresh();
     const result = snap.fileRead!.result;
-    expect(result).toHaveProperty("resolvedPath", join("docs", "chapter.md"));
+    expect(result).toHaveProperty("resolvedPath", "docs/chapter.md");
     const link = fileLines(result, view.get().file!, 100).find((line) => line.text.includes("Back to outline") && line.action)?.action;
     expect(link).toEqual({ type: "file-open", target: { root: "project", path: "outline.md" } });
   });
-  it.each([['missing.md', 'stat_failed'], ['../outside.md', 'path_escape']])("shows the actual reader refusal for %s", async (path, error) => {
+  it.each([['missing.md', 'stat_failed'], ['escape.md', 'path_escape'], ['../outside.md', 'path_escape']])("shows the actual reader refusal for %s", async (path, error) => {
     open({ root: "project", path }); await refresh();
     expect(draw().lines.join("\n")).toContain(error);
-    expect(draw().lines.join("\n")).not.toContain("not readable through project root");
-  });
-  it.runIf(fileSymlinksSupported)("refuses a file symlink outside the served root", async () => {
-    open({ root: "project", path: "escape.md" }); await refresh();
-    expect(draw().lines.join("\n")).toContain("path_escape");
     expect(draw().lines.join("\n")).not.toContain("not readable through project root");
   });
   it("labels binary and truncated content without presenting them as complete text", async () => {

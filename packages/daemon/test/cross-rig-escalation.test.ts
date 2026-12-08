@@ -13,6 +13,7 @@ import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ViewProjector } from "../src/domain/view-projector.js";
 import { LegacyRigSpecSchema, RigSpecSchema } from "../src/domain/rigspec-schema.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("same-daemon escalation routes (#605)", () => {
   let db: Database.Database;
@@ -20,8 +21,7 @@ describe("same-daemon escalation routes (#605)", () => {
   let queue: QueueRepository;
   let seq: number;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;
@@ -130,6 +130,7 @@ describe("same-daemon escalation routes (#605)", () => {
     const b = seat("b", "top.lead", "lead@b");
     rigs.addEdge(a.rig.id, a.node.id, "lead@b", "escalates_to");
     const original = await work(a.session); // listed first: routed to lead@b before the pass's first yield
+    seat("lane", "work.other", "other@lane");
     for (let i = 0; i < 60; i++) await work("other@lane");
     setImmediate(() => db.prepare("DELETE FROM edges WHERE kind = 'escalates_to'").run());
     expect((await sweep()).outcome).toBe("findings");
@@ -165,6 +166,24 @@ describe("same-daemon escalation routes (#605)", () => {
     const finding = queue.list({ limit: 100 }).find(r => r.tags?.includes("stuck-sweep-finding"))!;
     expect(finding.destinationSession).toBe(a.session);
     expect(finding.body).toContain("escalates_to unavailable");
+  });
+
+  it("sends a seat's finding to its own fallback, not the newest of several delegates_to parents, and to a declared escalates_to (#2840)", async () => {
+    const qa = seat("lane", "check.qa", "qa@lane");
+    const first = seat("lane", "build.one", "builder-one@lane");
+    const newest = seat("lane", "build.two", "builder-two@lane");
+    rigs.addEdge(qa.rig.id, first.node.id, qa.node.id, "delegates_to");
+    rigs.addEdge(qa.rig.id, newest.node.id, qa.node.id, "delegates_to");
+    const original = await work(qa.session);
+    expect((await sweep()).outcome).toBe("findings");
+    const finding = queue.list({ limit: 100 }).find(r => r.tags?.includes(`stuck-sweep:unclaimed-obligation:${original.qitemId}`))!;
+    expect(finding.destinationSession).toBe(qa.session);
+    expect(finding.body).toContain("delegates_to ambiguous: 2 declared parents");
+    expect(resolve(qa.session)).toMatchObject({ outcome: "ambiguous", owner: null });
+
+    seat("coord", "review.advisor", "advisor@coord");
+    rigs.addEdge(qa.rig.id, qa.node.id, "advisor@coord", "escalates_to");
+    expect(resolve(qa.session)).toMatchObject({ outcome: "routed", owner: "advisor@coord" });
   });
 
   it("the real wake ladder creates the aggregate for the other rig and attempts its delivery", async () => {

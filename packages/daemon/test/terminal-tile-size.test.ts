@@ -16,28 +16,11 @@ const helper = async (shell: string, ...more: string[]) => JSON.parse((await pro
   JSON.stringify(tileAttachArgv("tmux", ["-S", "TILE_SOCKET"], "seat", true, 1, 2)),
   ...more,
 ], { encoding: "utf8", timeout: 150000 })).stdout);
-// tmux 3.4 and later turn paste framing on only when a client starts, so a framing-off write between the first key and
-// the attach leaves a paste in that gap unframed: each of its lines would reach the agent as Enter.
-it("a writable tile turns paste framing off only on the return that doesn't attach", () => {
-  const script = tileAttachArgv("tmux", ["-S", "TILE_SOCKET"], "seat", true, 1, 2).find((arg) => arg.includes("use()")) ?? "";
-  const use = script.slice(script.indexOf("use()"), script.indexOf("take()"));
-  expect(use.length).toBeGreaterThan(0);
-  expect(use.split("\\033[?2004l").length - 1).toBe(1);
-  expect(use).toContain(`then printf "\\033[?2004l"; stty sane 2>/dev/null;`);
-});
-
-describe.skipIf(!available)("a tile views its seat without sizing it, and attaches only while the person types", () => {
-  it.each(shells)("under %s: whole lines, the seat's own size, keys reaching the seat, and back to the view when idle", async (shell) => {
+describe.skipIf(!available)("read-only tiles remain observers beside native sizing clients", () => {
+  it.each(shells)("under %s: whole lines without typing or sizing the seat", async (shell) => {
     expect(await helper(shell)).toEqual({
       readOnlyAlone: { window: "160x20" },
       readOnlyBesideAnother: { window: "160x20" },
-      writable: { used: "40x30" },
-      firstInput: { bytes: 183 },
-      firstInputWindow: { bytes: 3 },
     });
-  }, 180000);
-
-  it("a paste over 256 KiB arrives whole and framed, and the tile still detaches when idle after it", async () => {
-    expect(await helper("/bin/sh", "big-paste")).toEqual({ bigPaste: { bytes: 6 + 16000 * 28 + 6 } });
-  }, 180000);
+  }, 30000);
 });

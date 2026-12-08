@@ -52,6 +52,10 @@ export interface RelayDigestItem {
 export interface RelayOutboundEnvelope {
   v: 1;
   deliveryId: string;
+  /** #3844: the queue row this envelope was composed from, and its opaque notification key. Single-item envelopes
+   *  carry them at the top level; digest items already carry their own. Absent on envelopes frozen before this field. */
+  qitemId?: string;
+  notificationKey?: string;
   recipient: {
     handle: string;
   };
@@ -100,6 +104,8 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const ALLOWED_ENVELOPE_KEYS = new Set([
   "v",
   "deliveryId",
+  "qitemId",
+  "notificationKey",
   "recipient",
   "intent",
   "outcome",
@@ -220,6 +226,12 @@ export function validateRelayOutboundEnvelope(
   if (uk) return { ok: false, error: `relay envelope has unknown key "${uk}"` };
   if (raw.v !== RELAY_PROTOCOL_VERSION) return { ok: false, error: `relay envelope.v must be ${RELAY_PROTOCOL_VERSION}` };
   if (!nonEmptyStr(raw.deliveryId)) return { ok: false, error: "relay envelope.deliveryId must be a non-empty string" };
+  // Additive in protocol v1: a buffered envelope from an older daemon may omit both, so neither is required.
+  for (const key of ["qitemId", "notificationKey"] as const) {
+    if (raw[key] !== undefined && !nonEmptyStr(raw[key])) {
+      return { ok: false, error: `relay envelope.${key} must be a non-empty string when present` };
+    }
+  }
   if (!isObj(raw.recipient)) return { ok: false, error: "relay envelope.recipient must be an object" };
   const ruk = unknownKey(raw.recipient, ALLOWED_RECIPIENT_KEYS);
   if (ruk) return { ok: false, error: `relay envelope.recipient has unknown key "${ruk}"` };
@@ -279,6 +291,8 @@ export function validateRelayOutboundEnvelope(
     envelope: {
       v: RELAY_PROTOCOL_VERSION,
       deliveryId: raw.deliveryId,
+      ...(typeof raw.qitemId === "string" ? { qitemId: raw.qitemId } : {}),
+      ...(typeof raw.notificationKey === "string" ? { notificationKey: raw.notificationKey } : {}),
       recipient: { handle: raw.recipient.handle },
       intent: raw.intent,
       outcome: raw.outcome,
@@ -499,6 +513,8 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
   const envelope: RelayOutboundEnvelope = {
     v: RELAY_PROTOCOL_VERSION,
     deliveryId: decision.decisionId,
+    // #3844: a single-item envelope carries the row link directly; a digest's items[] already carry theirs.
+    ...(items ? {} : { qitemId: p.qitemId, notificationKey: p.notificationKey ?? p.qitemId }),
     recipient: { handle: binding.handle },
     intent,
     outcome,
@@ -653,6 +669,10 @@ export async function postRelayEnvelope(input: PostRelayEnvelopeInput): Promise<
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json; charset=utf-8",
+        // One connection per POST. A pooled keep-alive socket that the bridge closed (a bridge restart) is
+        // reused by Node 22.16's fetch, which then fails this non-idempotent POST with "other side closed"
+        // before it reaches the bridge, leaving the decision unsent until the next replay.
+        connection: "close",
       },
       body: bodyJson,
       redirect: "error",
@@ -719,7 +739,13 @@ export interface RelayAcceptedReceiptInfo {
 }
 
 export type ResolvedRelayOutboundProfile =
-  | { ok: true; connectorRef: string; url: string; outboundToken: string }
+  | {
+      ok: true;
+      connectorRef: string;
+      mode?: "push" | "pull";
+      url?: string | null;
+      outboundToken?: string | null;
+    }
   | { ok: false; reason: string };
 
 export interface RelayOutboundTransportOpts {
@@ -728,7 +754,7 @@ export interface RelayOutboundTransportOpts {
   outboundSeen: SeenStore;
   resolveProfile: (connectorRef: string) => ResolvedRelayOutboundProfile;
   onAccepted: (info: RelayAcceptedReceiptInfo) => void;
-  hasAcceptedReceipt?: (info: { qitemId: string; notificationKey: string }) => boolean;
+  hasAcceptedReceipt?: (info: { qitemId: string; notificationKey: string; deliveryId?: string }) => boolean;
   onTransportFailed?: (payload: OutboundPostPayload, failureClass: string, detail: string) => void;
   release?: (notificationKey: string) => void;
   fetchImpl?: FetchImpl;
@@ -742,7 +768,12 @@ export interface RelayOutboundTransport {
   wasAttempted: (decision: OutboundDecision) => boolean;
 }
 
-function buildExpectedReceipts(decision: OutboundDecision, p: RelayPayloadCarry, connectorRef: string, envelope: RelayOutboundEnvelope): RelayAcceptedReceiptInfo[] {
+export function buildRelayExpectedReceipts(
+  decision: OutboundDecision,
+  p: RelayPayloadCarry,
+  connectorRef: string,
+  envelope: RelayOutboundEnvelope,
+): RelayAcceptedReceiptInfo[] {
   if (p.deliveryDigestPost && Array.isArray(p.memberReceipts) && p.memberReceipts.length > 0) {
     return p.memberReceipts.map((m) => {
       const itemEntry = envelope.items?.find((it) => it.qitemId === m.qitemId && it.notificationKey === m.notificationKey);
@@ -847,14 +878,36 @@ export function createRelayOutboundTransport(opts: RelayOutboundTransportOpts): 
       return { ok: false, class: "relay-envelope-missing", detail };
     }
 
-    const expectedReceipts = buildExpectedReceipts(decision, p, connectorRef, envelope);
+    const expectedReceipts = buildRelayExpectedReceipts(decision, p, connectorRef, envelope);
     const alreadyReceipted =
       expectedReceipts.length > 0 &&
       opts.hasAcceptedReceipt !== undefined &&
       expectedReceipts.every((r) => opts.hasAcceptedReceipt!({ qitemId: r.qitemId, notificationKey: r.notificationKey }));
+    const anyReceipted =
+      expectedReceipts.length > 0 &&
+      opts.hasAcceptedReceipt !== undefined &&
+      expectedReceipts.some((r) =>
+        opts.hasAcceptedReceipt!({
+          qitemId: r.qitemId,
+          notificationKey: r.notificationKey,
+          deliveryId: r.deliveryId,
+        }),
+      );
 
-    if (deliveredMap.has(decision.decisionId) || alreadyReceipted) {
+    if (deliveredMap.has(decision.decisionId) || alreadyReceipted || anyReceipted) {
       log(`relay delivery: decision ${decision.decisionId} already accepted — reconciling local guards without repost`);
+      try {
+        for (const receipt of expectedReceipts) {
+          if (opts.hasAcceptedReceipt?.({ qitemId: receipt.qitemId, notificationKey: receipt.notificationKey })) {
+            continue;
+          }
+          opts.onAccepted(receipt);
+        }
+      } catch (error) {
+        const detail = (error as Error).message || "relay acceptance receipt write failed";
+        log(`relay acceptance receipt write FAILED for ${p.qitemId ?? decision.decisionId}: ${detail} — retained for replay`);
+        return { ok: false, class: "receipt-failed", detail };
+      }
       return completeLocalGuards(decision, p, outboundSeenMap, deliveredMap);
     }
 
@@ -873,7 +926,8 @@ export function createRelayOutboundTransport(opts: RelayOutboundTransportOpts): 
       return { ok: false, class: "stopped", detail: "relay transport stopped" };
     }
 
-    if (!attemptedMap.has(decision.decisionId)) {
+    const firstAttempt = !attemptedMap.has(decision.decisionId);
+    if (firstAttempt) {
       try {
         opts.attempted.mark(decision.decisionId, `attempted:${connectorRef}:${envelope.outcome}`);
       } catch (error) {
@@ -883,9 +937,20 @@ export function createRelayOutboundTransport(opts: RelayOutboundTransportOpts): 
       }
     }
 
+    if (profile.mode === "pull") {
+      if (firstAttempt) {
+        log(`relay pull decision ${decision.decisionId} staged in dispatch buffer for connector "${connectorRef}"`);
+      }
+      return {
+        ok: false,
+        class: "relay-pull-awaiting-ack",
+        ...(firstAttempt ? { detail: "retained in dispatch buffer for pull outbox ack" } : {}),
+      };
+    }
+
     const res = await postRelayEnvelope({
-      url: profile.url,
-      outboundToken: profile.outboundToken,
+      url: profile.url ?? "",
+      outboundToken: profile.outboundToken ?? "",
       envelope,
       fetchImpl: opts.fetchImpl,
       timeoutMs: opts.timeoutMs,

@@ -78,7 +78,8 @@ describe("rig edge", () => {
     expect(result.out).toHaveLength(1);
     const error = JSON.parse(result.out[0]!).error;
     expect(error).toMatchObject({ fact: expect.any(String), consequence: expect.any(String), action: expect.any(String) });
-    if (causeCode === "ECONNREFUSED") expect(error.fact).toBe("Daemon not running.");
+    // #2860: a refused connection alone isn't proof the daemon is stopped, so rig edge says so only on positive evidence.
+    if (causeCode === "ECONNREFUSED") expect(error.fact).toBe("Daemon did not respond — it may be busy or stopped (state not confirmed).");
     else expect(error).toMatchObject({ causeCode: "EPERM", fact: expect.stringContaining("blocked") });
     expect(client.get).not.toHaveBeenCalled();
     expect(client.post).not.toHaveBeenCalled();
@@ -171,6 +172,13 @@ describe("rig edge", () => {
       "         routing: the rig's representative (where a person's Slack message in the rig's mapped channel goes, unless that channel names an inbound seat) is now none, so such a message goes to Slack's inbound destination, was orch-lead@rig",
       "         capture this topology with `rig snapshot rig-1`; restore uses the selected snapshot",
     ]);
+  });
+
+  it("names the existing fallback when the topology selects no recovery owner", async () => {
+    const post = vi.fn(async () => ({ status: 201, data: { ok: true, rigId: "rig-1", outcome: "added", edge,
+      routing: { orchestrator: { seat: "dev-qa@rig", from: "orch-lead@rig", to: null } } } }));
+    const result = await run({ post } as never, ["add", "rig-1", "orch.lead", "dev.qa", "--kind", "delegates_to"]);
+    expect(result.out).toContain("         routing: dev-qa@rig's orchestrator (its stuck-row findings and recovery) is now the existing fallback (no recovery owner resolved), was orch-lead@rig");
   });
 
   it("sends plan: true and prints the JSON receipt for a plan", async () => {

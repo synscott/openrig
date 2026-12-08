@@ -91,6 +91,8 @@ setInterval(() => {}, 1000);
     const fsOps = { readFile: (p: string) => fs.readFileSync(p, "utf8"),
       writeFile: (p: string, c: string) => fs.writeFileSync(p, c),
       exists: fs.existsSync, mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); } };
+    // As startup wires it: the daemon's PATH reaches the runner, except on the short last-resort command.
+    const launchPath = process.env.PATH;
     try {
       if (routeServer) {
         await new Promise<void>(resolve => routeServer.listen(0, "127.0.0.1", resolve));
@@ -127,13 +129,19 @@ setInterval(() => {}, 1000);
         expect(fs.existsSync(path.join(temp, "rc-ready"))).toBe(true);
       }
       const seatLaunchEnvironment = routing ? new SeatLaunchEnvironment(tmux, sessionEnv, cwd, cli) : undefined;
+      const optionalGrant = routing && longTmp ? {
+        grantId: "fixture-grant", generation: launchMode === "resume" ? "existing-generation" : "reserved-generation",
+        wrap: (command: string) => `/bin/sh -c ${quote(`exec ${command}`)}`,
+        dispatched: vi.fn(), finish: vi.fn(async () => {}),
+      } : undefined;
       if (launchMode === "resume") {
         const adapter = new PiResumeAdapter(tmux, fsOps, { stateRoot, runnerEntryPath: runner },
-          { seatLaunchEnvironment, maxWaitMs: 4000, pollMs: 25, newLaunchId: () => "attempt" });
+          { seatLaunchEnvironment, launchPath, runnerGrant: optionalGrant ? async () => optionalGrant : undefined, maxWaitMs: 4000, pollMs: 25, newLaunchId: () => "attempt" });
         const result = await adapter.resume(session, "pi_session_file", parent, cwd, model);
         expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
       } else {
-        const adapter = new PiRuntimeAdapter({ tmux, fsOps, stateRoot, runnerEntryPath: runner, seatLaunchEnvironment,
+        const adapter = new PiRuntimeAdapter({ tmux, fsOps, stateRoot, runnerEntryPath: runner, seatLaunchEnvironment, launchPath,
+          runnerGrants: optionalGrant ? async () => optionalGrant : undefined,
           // The adapter polls 60 times for readiness; 100 ms each gives a loaded runner ~6 s, like the resume path's 4 s.
           sleep: () => new Promise(resolve => setTimeout(resolve, 100)), newLaunchId: () => "attempt" });
         const result = await adapter.launchHarness({ tmuxSession: session, cwd, model, nodeId: "fixture-node", launchGeneration: "reserved-generation" } as never,
@@ -142,10 +150,13 @@ setInterval(() => {}, 1000);
       }
       const received = JSON.parse(fs.readFileSync(path.join(stateRoot, session, "received.json"), "utf8"));
       if (routing && longTmp) {
-        expect(send).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledTimes(3); // optional wrapper, original environment command, then main's bare fallback
         expect(Buffer.byteLength(send.mock.calls[0]![1])).toBeGreaterThanOrEqual(1024);
         expect(await send.mock.results[0]!.value).toMatchObject({ ok: false, code: "launch_path_too_long" });
-        expect(send.mock.calls[1]![1]).toBe(expected);
+        expect(await send.mock.results[1]!.value).toMatchObject({ ok: false, code: "launch_path_too_long" });
+        expect(send.mock.calls[2]![1]).toBe(expected);
+        expect(optionalGrant!.finish).toHaveBeenCalledWith(false);
+        expect(optionalGrant!.dispatched).not.toHaveBeenCalled();
         // The supported bare fallback launches; routing correction is best-effort here.
         expect(received.route).toMatchObject({ body: { instance: "wrong-cli" }, home: "/wrong", node: "wrong" });
       } else if (routing) {
@@ -168,10 +179,10 @@ setInterval(() => {}, 1000);
       const binding = { tmuxSession: session, cwd } as never;
       expect(await readiness.checkReady(binding)).toEqual({ ready: true });
       await run("tmux", ["-S", socket, "send-keys", "-t", session, "C-c"]);
-      for (let attempt = 0; attempt < 100 && (await tmux.getPaneCommand(session)) === "node"; attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      // Wait for the readiness reader's exit evidence, not a transient tmux command label.
+      await vi.waitFor(async () => {
+        expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      }, { timeout: 4000, interval: 20 });
     } finally {
       await run("tmux", ["-S", socket, "kill-server"]).catch(() => {});
       if (routeServer?.listening) await new Promise<void>(resolve => routeServer.close(() => resolve()));
@@ -403,10 +414,10 @@ await main();
       expect(await readiness.checkReady(binding)).toEqual({ ready: true });
 
       process.kill(received.piPid, "SIGTERM");
-      for (let i = 0; i < 100 && (await tmux.getPaneCommand(session)) === "node"; i++) {
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      // Wait for the readiness reader's exit evidence, not a transient tmux command label.
+      await vi.waitFor(async () => {
+        expect(await readiness.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+      }, { timeout: 4000, interval: 20 });
     } finally {
       await run("tmux", ["-S", socket, "kill-server"]).catch(() => {});
       fs.rmSync(temp, { recursive: true, force: true });

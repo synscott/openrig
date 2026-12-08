@@ -27,6 +27,7 @@ import { runDeliveryDigestFlush } from "../src/domain/policies/delivery-digest-f
 import { buildDeferralFirePayload } from "../src/domain/gateway/operator-delivery-engine.js";
 import { postOpenAsks, rePresentDecisionId } from "../src/domain/gateway/slack/open-asks.js";
 import { gatewayRoutes } from "../src/routes/gateway.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const HUMAN = "human-alex";
 
@@ -48,6 +49,7 @@ describe("rig slack post-open-asks through the gateway", () => {
   let home: string;
   let registry: ReturnType<typeof registryWith>;
   let failPosts: boolean;
+  let unreadablePosts: boolean;
   let historyFails: boolean;
   let historyReads: number;
   let postAttempts: number;
@@ -55,13 +57,13 @@ describe("rig slack post-open-asks through the gateway", () => {
   const stops: Array<() => void> = [];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     registry = registryWith({ deliveryClass: "B", availability: "available" });
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => registry });
     home = mkdtempSync(join(tmpdir(), "post-open-asks-"));
     posts.length = 0;
     failPosts = false;
+    unreadablePosts = false;
     historyFails = false;
     historyReads = 0;
     postAttempts = 0;
@@ -78,6 +80,8 @@ describe("rig slack post-open-asks through the gateway", () => {
         if (String(url).includes("chat.postMessage")) {
           postAttempts += 1;
           if (failPosts) throw new TypeError("fetch failed");
+          // Slack answered 200 and the body read then failed: the post may be in the channel.
+          if (unreadablePosts) return new Response(new ReadableStream({ start(c) { c.error(new Error("timeout after 15000ms")); } }), { status: 200 });
           posts.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
           return new Response(JSON.stringify({ ok: true, ts: `1724.9${posts.length}` }), { status: 200, headers: { "content-type": "application/json" } });
         }
@@ -204,7 +208,34 @@ describe("rig slack post-open-asks through the gateway", () => {
     expect(new DispatchBuffer(home).pending()).toHaveLength(1);
   });
 
-  it("an ask whose delivery policy can't be read posts, and its row and the command say the policy was unconfirmed", async () => {
+  it("an ask Slack answered without a readable reply reads uncertain in every branch, never transport failed", async () => {
+    const row = await park();
+    await enable();
+    unreadablePosts = true;
+    const w = wire();
+    const first = await run(w);
+    expect(notes(row).some((n) => n.startsWith(`slack-owner-notification-transport-failed notification_key=${keyOf(row)} class=possibly-posted `))).toBe(true);
+    expect(resultFor(first, row)).toMatchObject({ outcome: "uncertain", reshown: true, detail: "may already be in Slack (its reply couldn't be read)" });
+    // Its decision is kept, so the gateway's next start checks Slack for the marker before any resend.
+    const kept = await run(w, 0);
+    expect(resultFor(kept, row)).toMatchObject({ outcome: "uncertain", reshown: false,
+      detail: "may already be in Slack (its reply couldn't be read); the gateway checks Slack for its marker before any resend when it next starts" });
+    // A buffer it can't read: the row's own record still says what's known.
+    const bufferPath = dispatchBufferPath(home);
+    const bufferBytes = readFileSync(bufferPath, "utf8");
+    writeFileSync(bufferPath, "{ not json");
+    const unreadableBuffer = await run(w, 0);
+    expect(resultFor(unreadableBuffer, row)).toMatchObject({ outcome: "uncertain", reshown: false, detail: "may already be in Slack (its reply couldn't be read)" });
+    writeFileSync(bufferPath, bufferBytes);
+    // No decision left to resend: it says so.
+    new DispatchBuffer(home).ack(rePresentDecisionId(keyOf(row)));
+    const settled = await run(w, 0);
+    expect(resultFor(settled, row)).toMatchObject({ outcome: "uncertain", reshown: false,
+      detail: "may already be in Slack (its reply couldn't be read); no resend is pending" });
+    for (const r of [first, kept, unreadableBuffer, settled]) expect(r.counts["transport-failed"]).toBeUndefined();
+  });
+
+  it("an ask whose quiet hours can't be read posts, saying so, and its row and the command say the quiet-hours setting was unconfirmed", async () => {
     const row = await park();
     await enable();
     const w = wire();
@@ -212,11 +243,13 @@ describe("rig slack post-open-asks through the gateway", () => {
     const unreadable = vi.spyOn(HumanQuietStore.prototype, "quietStateFor").mockImplementation(() => { throw new Error("database is locked"); });
     try {
       const result = await run(w);
-      expect(resultFor(result, row)).toMatchObject({ outcome: "posted", reshown: true, detail: "posted; the person's delivery policy was unconfirmed" });
+      expect(resultFor(result, row)).toMatchObject({ outcome: "posted", reshown: true, detail: "posted; the person's quiet-hours setting was unconfirmed" });
       expect(posts).toHaveLength(1);
+      expect(String(posts[0]!.text)).toContain("OpenRig couldn't read your quiet hours.");
       expect(new DispatchBuffer(home).pending(), "nothing is left queued").toHaveLength(0);
       expect(notes(row).some((n) => n.startsWith("slack-re-present-state-unavailable "))).toBe(false);
-      expect(notes(row).find((n) => n.startsWith(`slack-re-present-unconfirmed notification_key=${keyOf(row)} what=policy `))).toMatch(/database is locked/);
+      expect(notes(row).some((n) => n.startsWith("slack-re-present-unconfirmed ")), "decided past the quiet read, not the broad catch").toBe(false);
+      expect(notes(row).find((n) => n.startsWith(`slack-quiet-unreadable notification_key=${keyOf(row)} `))).toMatch(/database is locked/);
     } finally { unreadable.mockRestore(); }
     expect((await run(w)).counts, "a later run doesn't post it again").toEqual({ "already-posted": 1 });
   });

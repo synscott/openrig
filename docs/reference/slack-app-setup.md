@@ -18,6 +18,7 @@ create it in.
 rig slack manifest          # the manifest as YAML
 rig slack manifest --url    # Slack's create-app link with the manifest prefilled
 rig slack manifest --json   # the manifest, its scopes and events, and why each scope is requested
+rig slack manifest --private-channel  # opt in to private-channel scopes and message.groups
 ```
 
 The TUI shows the same link on the Connections page while Slack is not configured. Neither the
@@ -32,8 +33,8 @@ not fill in; if so, follow the form.
 1. Open the link from `rig slack manifest --url` in a browser.
    > **Note on Slack's manifest dialog:** If opening the link results in an empty manifest `{}`
    > or Slack reports an error translating the manifest, copy the output of `rig slack manifest`
-   > (run without flags) and paste it directly into the **YAML** tab in Slack's "Create an app from
-   > an app manifest" dialog.
+   > (run without `--url`, and with `--private-channel` if you chose it) and paste it directly into
+   > the **YAML** tab in Slack's "Create an app from an app manifest" dialog.
 2. Sign in to Slack if asked, pick the workspace, review the prefilled manifest, and click
    **Next**, then **Create**. (If **Create** stays disabled, go **Back** and check that a
    development workspace is selected and the manifest step shows no error).
@@ -53,9 +54,10 @@ not fill in; if so, follow the form.
    `rig slack verify` reports NOT ready until the app is a member.
 9. Register yourself as the human the connector delivers to, with a Slack binding that names
    your Slack user ID (`rig gateway human add`; its `--help` shows the binding format).
-   Messages from Slack users who are not registered are not delivered. `rig slack enable`
-   needs a readable human registry: on a fresh install with no registry, or with an invalid
-   one, it is refused.
+   If the shared channel is registered, messages from otherwise unregistered Slack users
+   can be admitted as that channel participant; the envelope preserves the actual Slack
+   sender. `rig slack enable` needs a readable human registry: on a fresh install with no
+   registry, or with an invalid one, it is refused.
 10. Run `rig slack setup --channel <channel-id> --secrets-env-file <path>`, then
     `rig slack verify`, then `rig slack enable`.
 11. Enabling treats the asks already open as seen, so none of them post. To see them in Slack, run
@@ -69,16 +71,16 @@ not fill in; if so, follow the form.
     a possible repeat. An ask OpenRig can't fully check still posts, once per gateway run, through the
     person's delivery rules, so a readable quiet window still holds it. That's an ask whose attempt
     record can't be read, whose state can't be checked, or whose person's quiet hours can't be read.
-    The Slack post can show "Delivery may repeat after an earlier unconfirmed attempt." and "OpenRig
-    couldn't check that this ask is still open." These supplementary notes are omitted if they do not
-    fit. The row and command also report when the person's delivery policy could not be checked. An
-    ask that is no longer open isn't posted. `--wait <seconds>` (default 10) is how long it waits for
+    The Slack post can show "Delivery may repeat after an earlier unconfirmed attempt.", "OpenRig
+    couldn't check that this ask is still open." and "OpenRig couldn't read your quiet hours." These
+    supplementary notes are omitted if they do not fit. The row and command also report when the
+    person's quiet-hours setting couldn't be read. An ask that is no longer open isn't posted. `--wait <seconds>` (default 10) is how long it waits for
     Slack receipts.
 
 ## What the app asks for
 
-Run `rig slack manifest --json` for the exact list and the reason for each scope. There are two
-groups:
+Run `rig slack manifest --json` for the exact list and the reason for each scope. The default
+manifest has two groups:
 
 - **Baseline scopes**: posting messages, reading message history in public channels the app is
   a member of, and reading channel details.
@@ -102,26 +104,42 @@ If a feature scope was not granted, the effect differs by feature:
 - **Named bots** (`users:read`): Slack refuses the bot lookup, so a named bot's posts are not
   delivered, and the daemon log names the refusal. Nothing else changes.
 
-So after installing, compare the granted scopes Slack shows for the app with all eight scopes that
-`rig slack manifest --json` lists.
+So after installing, compare the granted scopes Slack shows for the app with the eight scopes that
+the default manifest lists.
 
 The app subscribes to messages in public channels it is a member of (`message.channels`), to
-mentions of the app (`app_mention`), and to emoji reactions (`reaction_added`). The manifest does
+mentions of the app (`app_mention`), and to emoji reactions (`reaction_added`). The default manifest does
 not request direct-message or private-channel access.
 
 ### Using a private channel
 
-The connector doesn't check whether a channel is public or private, so a private channel can be
-the default channel or a mapped one once the app can read it. OpenRig doesn't test this setup. In
-the app's settings:
+The public-channel manifest is still the default. To create an app that can read private channels,
+use `rig slack manifest --private-channel` (or add `--url` or `--json`). It adds the bot scopes
+`groups:history` and `groups:read` and the `message.groups` event; the default manifest adds none of
+these. Review the private-channel manifest in Slack, reinstall the app, and invite it to each
+private default or mapped channel. This manifest and verify diagnostic do not prove that live
+Slack delivery will work.
 
-1. Under **OAuth & Permissions**, add the bot scopes `groups:history` (read messages in private
-   channels the app is in) and `groups:read` (read a private channel's details; `rig slack verify`
-   needs it to confirm the app is a member).
-2. Under **Event Subscriptions**, subscribe to the bot event `message.groups`.
-3. Reinstall the app to the workspace, then invite it to the private channel.
-4. To have `rig slack verify` require the new scopes too, run
-   `rig slack setup --required-scopes chat:write,channels:history,channels:read,groups:history,groups:read`.
+`groups:read` is also needed for Slack's `conversations.info` lookup to inspect private-channel
+details. Without access, Slack can refuse the lookup, for example with `missing_scope` or
+`channel_not_found`; the exact error depends on the lookup and access conditions. A failed or
+malformed privacy lookup leaves privacy unknown and does not establish that the channel is public
+or private. `rig slack verify` uses its existing lookup. For a channel Slack identifies as private,
+it reports missing private-channel scopes only when the grant header is available and points to
+`rig slack manifest --private-channel`. This is diagnostic only: it does not change existing
+readiness or exit behavior. Human output says `channel privacy unknown` when privacy is unavailable,
+and `private channel grant status unknown` when privacy is known but Slack did not return an
+available scope list. Both are informational lines, not private-scope warnings. With `--json`, each
+`member` includes `isPrivate` (`true`, `false`, or `null` when privacy is unavailable) and
+`privateScopes` with `status` (`not-applicable`, `unknown`, `missing`, or `complete`) and a `missing`
+list. An unavailable grant header leaves the private-scope status unknown.
+
+If you explicitly want `rig slack verify` to include these scopes in its configured baseline, use
+the existing `--required-scopes` option:
+
+```sh
+rig slack setup --required-scopes chat:write,channels:history,channels:read,groups:history,groups:read
+```
 
 Direct messages are not supported.
 
@@ -131,6 +149,16 @@ its first message, a long ask's numbered parts, and an ask posted as a reply in 
 reaction on any other message, including a person's reply in the thread, is ignored. An app created from an older manifest has neither the `reactions:read` scope nor the
 `reaction_added` event: add both under **OAuth & Permissions** and **Event Subscriptions**, then
 reinstall the app to the workspace.
+
+Human-row posts suppress link and media previews by default. Run `rig slack setup --unfurl on` to
+allow Slack previews, or `rig slack setup --unfurl off` to suppress them again. The selection reaches
+the running connector on its next rewire or daemon restart; it does not remove already posted previews.
+
+A local image, video or PDF named as an item's evidence is uploaded into the post's thread. When a connected
+assistant whose grant may read only some shared roots names the file (a non-owner `rig mcp token` or grant-service
+grant), it's uploaded only from inside those roots, checked when the file is read, including where a link in a root
+leads. Otherwise the post says the evidence file isn't attached, and the item keeps its evidence pointer. Files named by
+local seats and owner grants upload as before.
 
 To have reactions ignored instead, run `rig slack setup --reactions off`. The agent that asked
 never hears of a reaction, including one still waiting to be retried, and a person answers an ask by
@@ -212,8 +240,13 @@ channels the bot token can see, with their ids ([Writing a daemon client](daemon
   less, OpenRig waits that long and retries the post once. A longer pause, or a second refusal,
   is left to the retry of retained posts.
 - **Replies and new messages.** A reply in an item's thread reaches that item's seat, in any
-  channel. To answer it in the same thread, the seat sends `rig queue create --human-intent update
-  --summary "<subject>" --reply-to <the inbound reply's row>`.
+  channel. When OpenRig itself posted the thread rather than a seat (a health finding's or a wake
+  escalation's alert, for example), the reply goes where a new message in that channel goes: the
+  channel's `inbound` seat or its rig's representative, else the connector's inbound destination.
+  To answer it in the same thread, the seat sends `rig queue create --human-intent update
+  --summary "<subject>" --reply-to <the inbound reply's row>`. To ask the person to decide something
+  instead, it sends a new `--human-intent decision` item without `--reply-to`, naming the item it
+  follows: a decision keeps its own thread.
   - **A new message a person starts in a rig's channel** goes to that rig's representative, the
     seat the rest of its rig reports to (its one `delegates_to` root). To send it to another seat,
     name it: `rig slack channel-map set my-rig C0EXAMPLE1 --inbound lead@my-rig`. A rig entry on the
@@ -357,8 +390,8 @@ decisions, and posts its own replies.
   their original host and remain visible in `rig slack status`, even after the last entry is
   removed. An enabled connector retries them; disabling it pauses retry without deleting them.
   Let relays finish before removing a forward entry; `rig slack status` shows local in-flight attempts separately from retained records, but zero does not prove global quiescence.
-- **Who answered:** every post starts `From <seat> on <machine>`, using the machine's host id (set
-  it with `host.name`).
+- **Who answered:** every post starts `From <seat> on <machine>`. The machine is named by its
+  `host.name` when set, else its hostname, else the one rig it runs, and only then by its host id.
 - **The hub's own channels** are handled on the hub, as before. A channel can be relayed to one
   machine only, and never the hub's own default channel.
   Messages that match neither forwarding nor an existing thread or channel route fall back locally
@@ -384,17 +417,27 @@ Quiet hours hold a person's routine asks while they're on, and post them once th
   wake-ladder alerts. These reach the person exactly as they would outside quiet. An ask below the posting level is only
   logged, as at any time.
 - **When quiet ends,** each held ask that never started posts once, on its own, with no mention. One that no longer applies
-  isn't posted, and its row says why: it closed, a newer notification replaced it, its recipient changed, or it's now below
-  the posting level.
+  isn't posted, and its row says why: it closed, a newer notification replaced it, its recipient changed, its person has no
+  connector any more (it stays on Steering and the Feed), or it's now below the posting level.
 - **A post that may already be in Slack**, confirmed or only partly sent, isn't held: it finishes as itself, in its own
   thread.
-- **If quiet hours can't be read,** nothing is posted to that person until they can, except an ask re-shown by
-  `rig slack post-open-asks`, which posts and records that the person's delivery policy was unconfirmed.
+- **If quiet hours can't be read,** that isn't a quiet window. An ask that would post goes to its usual destination with
+  no mention, and the post says "OpenRig couldn't read your quiet hours."; the ask's row records it. The person's other
+  delivery settings still decide: an escalation, a digest, an ask below the posting level, and a quiet window that can be
+  read work as before. This covers ordinary posts and digests, and asks already held for quiet hours: while the quiet
+  hours can't be read, the next release check (within about a minute) posts each of them, with no mention and the same
+  line, even if the window may still be on. The line is supplementary: a post at Slack's text or block limit leaves it
+  out, and the ask's row and `rig slack post-open-asks` still say the quiet hours couldn't be read. A person reached
+  through a relay waits until their quiet hours can be read, as before, because that post can't carry the line.
 
 ## Reconnect recovery and status
 
 When a posted ask is answered, closed, canceled or replaced elsewhere, the connector edits its
-original primary message with the status, time, actor and closure note. Buttons become option
+original primary message with the status, time, actor and closure note. An answered ask's status
+names the chosen option (**Answered: Hold**); for a typed reply it says **Answered with a typed
+reply**, and the words stay in the thread's confirmation. When a decision is parked on the person
+again, each park's message names only what that park recorded, so an earlier park's message says
+**Answered**. Buttons become option
 text and the answer hint disappears; the remaining content and reconciliation marker stay as
 posted. Supplemental messages are unchanged. This adds no post or reaction and needs no agent
 turn. Separate resolution notices retain their existing behavior.
@@ -504,6 +547,15 @@ Human-readable coverage and pending bounds use ISO timestamps; JSON keeps Slack 
 The status read calls no Slack API and starts no scan. If the daemon cannot be
 observed, local configuration remains visible and live state is unknown. A
 connected socket or valid configuration alone does not prove end-to-end delivery.
+
+### Origin records for inbound files
+
+The connector saves admitted attachments under `$OPENRIG_HOME/state/slack-inbound-media/`.
+A sibling `<saved-basename>.provenance.json` marks a complete file. Read the record together
+with the matching media file. Version `1` records `channelId`, `messageTs` (Slack's exact
+string), `authorId` (the message author's Slack ID), `fileId` (`null` if absent), and the
+one-based attachment `ordinal`. The same record applies to live, relayed and recovered messages.
+Files saved before this feature and files without a committed record have no recorded origin.
 
 ### Slack rejects a message with `invalid_blocks`
 
