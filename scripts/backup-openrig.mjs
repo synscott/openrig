@@ -20,7 +20,11 @@ import { fileURLToPath } from "node:url";
 
 /** Left out of files.tar.gz. The database goes through the backup API instead of a file copy. */
 export const EXCLUDED = ["openrig.sqlite", "openrig.sqlite-wal", "openrig.sqlite-shm", "openrig.sqlite-journal", "backups", "logs", "run"];
-/** Credentials. Left out unless --include-secrets, because the target may be a disk other accounts can read. */
+/**
+ * Credentials, by name, at any depth (a nested OpenRig home under workspace/ has its own). Left out unless
+ * --include-secrets, because the target may be a disk other accounts can read. A folder anywhere with one of these
+ * names is left out whole, even when it isn't a credential: losing it from a backup is the safe mistake.
+ */
 export const SECRET_PATHS = ["secrets", "private", "authority", "activity-hook-token", "activity-endpoint.json"];
 /** Raw terminal logs: anything pasted into a seat's terminal is in them. Left out unless --include-transcripts. */
 export const TRANSCRIPT_PATHS = ["transcripts"];
@@ -35,14 +39,12 @@ export function stampFor(date) {
   return date.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 }
 
-/** Archive entries that look like credentials: under a SECRET_PATHS entry, or named by a SECRET_PATTERNS glob. */
+/** Archive entries that look like credentials: any path segment named in SECRET_PATHS, or a SECRET_PATTERNS name. */
 export function credentialEntries(entries) {
-  const roots = SECRET_PATHS.map((path) => `./${path}`);
   const names = SECRET_PATTERNS.map((pattern) => new RegExp(`^${pattern.replace(/[.]/g, "\\.").replace(/\*/g, ".*")}$`));
   return entries.filter((entry) => {
-    const clean = entry.replace(/\/$/, "");
-    const base = clean.slice(clean.lastIndexOf("/") + 1);
-    return roots.some((root) => clean === root || clean.startsWith(`${root}/`)) || names.some((name) => name.test(base));
+    const segments = entry.replace(/\/$/, "").split("/");
+    return segments.some((segment) => SECRET_PATHS.includes(segment)) || names.some((name) => name.test(segments.at(-1)));
   });
 }
 
@@ -69,8 +71,9 @@ export async function backupOpenRig({ home, target, includeSecrets = false, incl
   check.close();
   if (Object.values(integrity)[0] !== "ok") throw new Error(`Backup integrity check failed: ${JSON.stringify(integrity)}`);
 
-  const excluded = [...EXCLUDED, ...(includeTranscripts ? [] : TRANSCRIPT_PATHS), ...(includeSecrets ? [] : SECRET_PATHS)];
-  const patterns = includeSecrets ? [] : SECRET_PATTERNS;
+  // Top-level paths are anchored (./backups); credential names are not, so they match at any depth.
+  const excluded = [...EXCLUDED, ...(includeTranscripts ? [] : TRANSCRIPT_PATHS)];
+  const patterns = includeSecrets ? [] : [...SECRET_PATHS, ...SECRET_PATTERNS];
   const tar = spawnSync("tar", ["-czf", join(partial, "files.tar.gz"), "-C", home,
     ...excluded.map((entry) => `--exclude=./${entry}`), ...patterns.map((pattern) => `--exclude=${pattern}`), "."], { encoding: "utf8" });
   // GNU tar exits 1 when a file changed while it was read: expected on a live home, and recorded.
@@ -88,7 +91,7 @@ export async function backupOpenRig({ home, target, includeSecrets = false, incl
     file, bytes: statSync(join(partial, file)).size, sha256: sha256(join(partial, file)),
   }));
   const manifest = {
-    kind: "openrig-home-backup", version: 1, createdAt: now.toISOString(), home, excluded, excludedPatterns: patterns,
+    kind: "openrig-home-backup", version: 1, createdAt: now.toISOString(), home, excluded, excludedAnyDepth: patterns,
     secretsIncluded: includeSecrets, transcriptsIncluded: includeTranscripts, filesChangedWhileReading: tar.status === 1, files,
   };
   writeFileSync(join(partial, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);

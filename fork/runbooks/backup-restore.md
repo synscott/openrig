@@ -19,9 +19,10 @@ node scripts/backup-openrig.mjs --target <target>
 - Safe while the daemon runs: the database is copied with SQLite's online backup API, then integrity-checked.
 - Writes `<target>/openrig-<UTC stamp>/`: `openrig.sqlite`, `files.tar.gz` and `manifest.json` (sizes and SHA-256s).
   It never overwrites an existing backup folder.
-- Leaves out old backups, logs and runtime sockets, and **credentials** (`secrets/`, `private/`, `authority/`,
-  `activity-hook-token`, `activity-endpoint.json`, and `*.token`, `*.key`, `*.pem`, `*token.json` files anywhere, such
-  as `a2a/bearer.token`): the target is a Windows folder outside WSL's permissions. `--include-secrets` keeps them;
+- Leaves out old backups, logs and runtime sockets, and **credentials** at any depth (`secrets/`, `private/`,
+  `authority/`, `activity-hook-token`, `activity-endpoint.json`, and `*.token`, `*.key`, `*.pem`, `*token.json` files,
+  such as `a2a/bearer.token` or a nested home's `workspace/<instance>/secrets/`): the target is a Windows folder
+  outside WSL's permissions. A folder with one of those names is left out whole even when it holds no credential. `--include-secrets` keeps them;
   that is Syn's call. Without them, a restored home needs its credentials set up again.
 - **Fails closed:** if the finished archive still lists an entry under a credential path or named like a credential
   file, it deletes the partial backup and exits 1. It knows credentials by name only: add a new credential file to

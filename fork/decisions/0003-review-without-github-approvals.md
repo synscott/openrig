@@ -14,7 +14,9 @@ the author looked. There is no AI-reviewer app on the repository and none is wan
   closes the row; it scrutinizes any changed test expectation.
 - The ship loop counts the review through the check `reviewer-seat`, and never treats a GitHub approval as a person's
   (`approvedByHuman` is always false). The check follows the review row through hand-offs and passes only a finished
-  review of the current head: the row closed `done` / `no-follow-on` and tagged `reviewed:<sha>` with the head SHA.
+  review of the current head: the row closed `done` / `no-follow-on` and tagged `reviewed:<sha>` with the head SHA,
+  where the transition log shows the tag was added before the close by the reviewer who closed it (the row's
+  destination), not by the author.
   Denied, canceled or superseded is a failure; anything else, including a review of an earlier commit, is pending.
   So every new commit on a medium or high pull request needs a fresh review.
 - There is no approval gate on GitHub. High risk also waits for Syn.

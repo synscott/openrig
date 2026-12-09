@@ -54,7 +54,9 @@ The reviewer is not the author, writes findings into the pull request's Review s
 test expectation. A review is bound to the commit it read:
 
 - **Passes:** `rig queue tag <row> --add reviewed:<full head sha>`, then
-  `rig queue update <row> --state done --closure-reason no-follow-on`. Only that counts as a passed review.
+  `rig queue update <row> --state done --closure-reason no-follow-on`. Only that counts as a passed review, and only
+  when the row's transition log shows the reviewer (the row's destination, who closed it) added the tag before
+  closing. A tag the author adds never counts.
 - **Findings to fix:** hand the row back (`rig queue handoff`); the author fixes and hands it back for re-review.
 - Closed `denied`, `canceled` or `superseded`: the review failed.
 

@@ -17,13 +17,17 @@ test("the gate check passes only for a passing, non-smoke verdict on the head", 
 });
 
 // Rows as `rig queue show --full --json` gives them. A finished review is done/no-follow-on, tagged reviewed:<sha>.
-const reviewed = (sha, extra = {}) => ({ qitemId: "r", state: "done", closureReason: "no-follow-on", tags: ["review", `reviewed:${sha}`], ...extra });
+const REVIEWER = "reviewer@rig", AUTHOR = "author@rig";
+const tagged = (sha, actor = REVIEWER, id = 2) => ({ transitionId: id, state: "in-progress", actorSession: actor, transitionNote: `tags added: ["reviewed:${sha}"]` });
+const closed = (actor = REVIEWER, id = 3) => ({ transitionId: id, state: "done", closureReason: "no-follow-on", actorSession: actor, transitionNote: "pass" });
+const reviewed = (sha, extra = {}) => ({ qitemId: "r", state: "done", closureReason: "no-follow-on", destinationSession: REVIEWER,
+  tags: ["review", `reviewed:${sha}`], transitions: [{ transitionId: 1, state: "in-progress", actorSession: REVIEWER }, tagged(sha), closed()], ...extra });
 
 test("the reviewer-seat check passes only a finished review of this head", () => {
   assert.equal(reviewerCheck(reviewed(HEAD), HEAD).status, "success");
   assert.equal(reviewerCheck(reviewed(HEAD.slice(0, 9)), HEAD).status, "success");
   assert.equal(reviewerCheck(reviewed("b".repeat(40)), HEAD).status, "pending", "a review of an earlier head");
-  assert.equal(reviewerCheck(reviewed(HEAD, { tags: ["review"] }), HEAD).status, "pending", "no reviewed:<sha> tag");
+  assert.equal(reviewerCheck(reviewed(HEAD, { transitions: [closed()] }), HEAD).status, "pending", "no reviewed:<sha> tag");
   for (const closureReason of ["denied", "canceled", "superseded"]) {
     assert.equal(reviewerCheck(reviewed(HEAD, { closureReason }), HEAD).status, "failure", closureReason);
   }
@@ -138,4 +142,19 @@ test("the fork's known-failures list is well formed and every entry names its Cl
     assert.match(entry.cleanupRow, /^qitem-/);
     assert.ok(["fails-alone", "load-only"].includes(entry.kind));
   }
+});
+
+test("a reviewed:<sha> tag counts only when the reviewer who closed the row added it, before closing", () => {
+  const row = (transitions, extra = {}) => reviewed(HEAD, { transitions, ...extra });
+  assert.equal(reviewerCheck(row([tagged(HEAD), closed()]), HEAD, AUTHOR).status, "success");
+  assert.equal(reviewerCheck(row([tagged("b".repeat(40)), closed(), tagged(HEAD, AUTHOR, 4)]), HEAD, AUTHOR).status, "pending",
+    "the author tags an old, finished review with the new head");
+  assert.equal(reviewerCheck(row([closed(), tagged(HEAD, REVIEWER, 4)]), HEAD, AUTHOR).status, "pending", "tagged after the close");
+  assert.equal(reviewerCheck(row([tagged(HEAD, "other@rig"), closed()]), HEAD, AUTHOR).status, "pending", "tagged by someone else");
+  assert.equal(reviewerCheck(row([tagged(HEAD, AUTHOR), closed(AUTHOR)], { destinationSession: AUTHOR }), HEAD, AUTHOR).status, "pending",
+    "the author reviewing their own pull request");
+  assert.equal(reviewerCheck(row([tagged(HEAD), closed()], { destinationSession: "lead@rig" }), HEAD, AUTHOR).status, "pending",
+    "closed by someone other than the row's destination");
+  assert.equal(reviewerCheck(row(undefined), HEAD, AUTHOR).status, "pending", "no transition log");
+  assert.equal(reviewerCheck(row([{ ...tagged(HEAD), transitionNote: "tags added: [not json" }, closed()]), HEAD, AUTHOR).status, "pending");
 });

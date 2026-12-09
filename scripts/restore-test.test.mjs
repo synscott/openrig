@@ -29,6 +29,15 @@ function fixture(t, applied = []) {
   for (const dir of ["private", "authority"]) { mkdirSync(join(home, dir)); writeFileSync(join(home, dir, "x"), "synthetic\n"); }
   writeFileSync(join(home, "topology", "tls.key"), "synthetic\n");
   writeFileSync(join(home, "topology", "cert.pem"), "synthetic\n");
+  // A nested OpenRig home (for example a test instance under workspace/) has its own credentials.
+  const nested = join(home, "workspace", "inst");
+  mkdirSync(join(nested, "secrets"), { recursive: true });
+  writeFileSync(join(nested, "secrets", "s"), "synthetic\n");
+  writeFileSync(join(nested, "activity-endpoint.json"), '{"token":"synthetic-nested-token"}\n');
+  writeFileSync(join(nested, "activity-hook-token"), "synthetic\n");
+  mkdirSync(join(nested, "a2a"), { recursive: true });
+  writeFileSync(join(nested, "a2a", "bearer.token"), "synthetic\n");
+  writeFileSync(join(nested, "notes.md"), "kept\n");
   mkdirSync(join(home, "transcripts"));
   writeFileSync(join(home, "transcripts", "seat.log"), "pasted into a terminal\n");
   writeFileSync(join(home, "backups", "old.sqlite"), "old backup\n");
@@ -65,6 +74,8 @@ test("a backup holds the database and files, leaves out credentials and old back
   }
   assert.doesNotMatch(entries, /transcripts/);
   assert.match(entries, /a2a\/peers\.json/);
+  assert.match(entries, /workspace\/inst\/notes\.md/, "the nested home's other files stay");
+  assert.doesNotMatch(entries, /workspace\/inst\/(secrets|activity-endpoint|activity-hook-token|a2a\/bearer)/);
   assert.doesNotMatch(entries, /backups/);
   assert.doesNotMatch(entries, /openrig\.sqlite/);
   assert.equal(manifest.secretsIncluded, false);
@@ -82,8 +93,10 @@ test("--include-transcripts keeps the terminal logs, and still no credentials", 
 
 test("the credential check names entries under credential paths or with credential names, and nothing else", () => {
   assert.deepEqual(credentialEntries(["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
-    "./topology/LEARNED.md", "./a2a/.venv/lib/token.py", "./workspace/author-suite.log"]),
-  ["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem"]);
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s",
+    "./topology/LEARNED.md", "./a2a/.venv/lib/token.py", "./workspace/author-suite.log", "./shared-docs/src/activity-endpoint.ts"]),
+  ["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s"]);
 });
 
 test("--include-secrets keeps the credential paths", async (t) => {
@@ -92,6 +105,7 @@ test("--include-secrets keeps the credential paths", async (t) => {
   assert.match(list(join(folder, "files.tar.gz")), /secrets\/token/);
   assert.match(list(join(folder, "files.tar.gz")), /a2a\/bearer\.token/);
   assert.match(list(join(folder, "files.tar.gz")), /activity-endpoint\.json/);
+  assert.match(list(join(folder, "files.tar.gz")), /workspace\/inst\/secrets\/s/);
 });
 
 test("a good backup restores into a temporary home and takes this checkout's pending migrations", async (t) => {

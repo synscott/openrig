@@ -10,7 +10,8 @@
 //                    A red gate whose every failing test is on fork/gate-known-failures.json (read from the gate log)
 //                    is pending, "known failures only: a human judges" (fork/decisions/0002, temporary), never success.
 //   "reviewer-seat"  the reviewer seat's queue row, followed through hand-offs: success only when the review finished
-//                    (done, no-follow-on) and its row is tagged reviewed:<sha> for the head; failure when it was denied,
+//                    (done, no-follow-on) and the reviewer who closed it tagged it reviewed:<sha> for the head (checked in
+//                    the row's transition log, so a tag the author adds never counts); failure when it was denied,
 //                    canceled or superseded; pending otherwise, including a review of an earlier head
 //   "mergeable"      pending while GitHub hasn't computed mergeability yet (UNKNOWN); absent once it has
 // Always tick ship-pr with --input from this script: its built-in GitHub adapter can't see the gate.
@@ -84,24 +85,42 @@ export function logBelongsTo(verdict, mtimeMs) {
 /** Closures that end a review without passing it. */
 export const REVIEW_REFUSED = ["denied", "canceled", "superseded"];
 
-/** The SHA a review row says it reviewed, from its reviewed:<sha> tag (the last one, if several). */
-export function reviewedSha(row) {
-  const tags = (row?.tags ?? []).filter((tag) => /^reviewed:[0-9a-f]{7,40}$/.test(tag));
-  return tags.length ? tags.at(-1).slice("reviewed:".length) : null;
+/**
+ * The SHA a review row says it reviewed. Anyone can tag a row, even a closed one, so the tag counts only when the
+ * row's transition log (rig queue transitions --json) shows it was added by the reviewer: the row's destination, the
+ * same session that closed it done/no-follow-on, at or before that close, and not `author` (the seat running the
+ * ship loop). The last such tag wins. Without a transition log there is no reviewed SHA.
+ */
+export function reviewedSha(row, author = null) {
+  const transitions = row?.transitions;
+  if (!Array.isArray(transitions)) return null;
+  const closing = transitions.filter((t) => t.state === "done" && t.closureReason === "no-follow-on").at(-1);
+  if (!closing || closing.actorSession !== row.destinationSession || closing.actorSession === author) return null;
+  let sha = null;
+  for (const t of transitions) {
+    if (t.transitionId > closing.transitionId || t.actorSession !== closing.actorSession) continue;
+    const added = /^tags added: (\[.*\])$/.exec(t.transitionNote ?? "");
+    if (!added) continue;
+    let tags;
+    try { tags = JSON.parse(added[1]); } catch { continue; }
+    for (const tag of tags) if (/^reviewed:[0-9a-f]{7,40}$/.test(tag)) sha = tag.slice("reviewed:".length);
+  }
+  return sha;
 }
 
 /**
  * The "reviewer-seat" check from the review row (rig queue show --full --json, after followHandoffs), or none when no
  * review was asked for. Passes only a finished review (done, no-follow-on) of this head.
  */
-export function reviewerCheck(row, headSha) {
+export function reviewerCheck(row, headSha, author = null) {
   if (!row) return null;
   const where = `queue row ${row.qitemId} (${row.state}${row.closureReason ? `, ${row.closureReason}` : ""})`;
   if (row.state === "done" && REVIEW_REFUSED.includes(row.closureReason)) return { name: REVIEWER_CHECK, status: "failure", url: where };
   if (row.state !== "done" || row.closureReason !== "no-follow-on") return { name: REVIEWER_CHECK, status: "pending", url: where };
-  const sha = reviewedSha(row);
+  const sha = reviewedSha(row, author);
   if (!sha || !headSha?.startsWith(sha)) {
-    return { name: REVIEWER_CHECK, status: "pending", url: `${where}: reviewed ${sha ?? "no tagged SHA"}, head is ${headSha}` };
+    return { name: REVIEWER_CHECK, status: "pending",
+      url: `${where}: reviewed ${sha ?? "no reviewed:<sha> tag added by the reviewer who closed it"}, head is ${headSha}` };
   }
   return { name: REVIEWER_CHECK, status: "success", url: `${where}: reviewed ${sha}` };
 }
@@ -119,10 +138,10 @@ export function followHandoffs(qitemId, show, limit = 10) {
 }
 
 /** Builds the ship-pr state from `gh pr view --json` output, review threads, the verdict and the review row. */
-export function buildState({ pr, threads = [], verdict = null, reviewRow = null, log = null, known = null }) {
+export function buildState({ pr, threads = [], verdict = null, reviewRow = null, log = null, known = null, author = null }) {
   const mergeable = ["MERGEABLE", "CONFLICTING"].includes(pr.mergeable) ? null
     : { name: "mergeable", status: "pending", url: `GitHub mergeability is ${pr.mergeable ?? "unknown"}; tick again` };
-  const checks = [gateCheck(verdict, pr.headRefOid, { log, known }), reviewerCheck(reviewRow, pr.headRefOid), mergeable].filter(Boolean);
+  const checks = [gateCheck(verdict, pr.headRefOid, { log, known }), reviewerCheck(reviewRow, pr.headRefOid, author), mergeable].filter(Boolean);
   return {
     number: pr.number,
     url: pr.url,
@@ -176,8 +195,12 @@ function main(argv) {
   const knownPath = argument(argv, "--known", "fork/gate-known-failures.json");
   const known = existsSync(knownPath) ? JSON.parse(readFileSync(knownPath, "utf8")) : null;
   const reviewRowId = argument(argv, "--review-row");
-  const reviewRow = reviewRowId ? followHandoffs(reviewRowId, (id) => JSON.parse(run("rig", ["queue", "show", id, "--full", "--json"]))) : null;
-  process.stdout.write(`${JSON.stringify(buildState({ pr, threads, verdict, reviewRow, log, known }), null, 2)}\n`);
+  const found = reviewRowId ? followHandoffs(reviewRowId, (id) => JSON.parse(run("rig", ["queue", "show", id, "--full", "--json"]))) : null;
+  const reviewRow = found
+    ? { ...found, transitions: JSON.parse(run("rig", ["queue", "transitions", found.qitemId, "--full", "--json"])) } : null;
+  // The seat running the loop is the author; its own tag or close never counts as the review.
+  const author = argument(argv, "--author", process.env.OPENRIG_SESSION_NAME ?? null);
+  process.stdout.write(`${JSON.stringify(buildState({ pr, threads, verdict, reviewRow, log, known, author }), null, 2)}\n`);
   return 0;
 }
 
