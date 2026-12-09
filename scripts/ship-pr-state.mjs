@@ -6,7 +6,8 @@
 // GitHub Actions is off on the fork and every seat shares one GitHub account (fork/decisions/0002, 0003), so the
 // checks ship-pr reads come from here instead:
 //   "gate"           the local `npm run gate` verdict: success only for a passing, non-smoke verdict on the PR's head SHA
-//   "reviewer-seat"  the reviewer seat's queue row: success once it is done, failure if it failed, pending otherwise
+//   "reviewer-seat"  the reviewer seat's queue row, followed through hand-offs: success once it is done, failure if it
+//                    failed, pending otherwise
 // Everything else (state, draft, conflicts, review threads) is read from GitHub with `gh`. Prints the state JSON.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -30,6 +31,15 @@ export function reviewerCheck(row) {
   if (!row) return null;
   const status = row.state === "done" ? "success" : row.state === "failed" ? "failure" : "pending";
   return { name: REVIEWER_CHECK, status, url: `queue row ${row.qitemId} (${row.state})` };
+}
+
+/** Follows a review row through hand-offs (main-lead routing it to a reviewer) to the row that holds the review. */
+export function followHandoffs(qitemId, show, limit = 10) {
+  let row = show(qitemId);
+  for (let hops = 0; row?.state === "handed-off" && row.successors?.[0]?.qitemId && hops < limit; hops += 1) {
+    row = show(row.successors[0].qitemId);
+  }
+  return row;
 }
 
 /** Builds the ship-pr state from `gh pr view --json` output, review threads, the verdict and the review row. */
@@ -83,7 +93,7 @@ function main(argv) {
   const verdictPath = argument(argv, "--verdict", process.env.OPENRIG_GATE_VERDICT ?? ".autopilot/gate-lane-verdict.json");
   const verdict = existsSync(verdictPath) ? JSON.parse(readFileSync(verdictPath, "utf8")) : null;
   const reviewRowId = argument(argv, "--review-row");
-  const reviewRow = reviewRowId ? JSON.parse(run("rig", ["queue", "show", reviewRowId])) : null;
+  const reviewRow = reviewRowId ? followHandoffs(reviewRowId, (id) => JSON.parse(run("rig", ["queue", "show", id, "--full", "--json"]))) : null;
   process.stdout.write(`${JSON.stringify(buildState({ pr, threads, verdict, reviewRow }), null, 2)}\n`);
   return 0;
 }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildState, gateCheck, reviewerCheck } from "./ship-pr-state.mjs";
+import { buildState, followHandoffs, gateCheck, reviewerCheck } from "./ship-pr-state.mjs";
 
 const HEAD = "a".repeat(40);
 const pr = { number: 10, url: "https://github.com/synscott/openrig/pull/10", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
@@ -35,4 +35,17 @@ test("the state never counts a GitHub approval as a person's, and keeps only ope
   assert.deepEqual(state.checks.map(({ name, status }) => [name, status]), [["gate", "success"], ["reviewer-seat", "success"]]);
   assert.deepEqual(state.unresolvedThreads.map(({ id, author }) => [id, author]), [["t1", "synscott"]]);
   assert.equal(buildState({ pr: { ...pr, mergeable: "CONFLICTING", mergeStateStatus: "BEHIND" } }).conflicts, true);
+});
+
+test("a review row handed on to a reviewer is followed to the row that holds the review", () => {
+  const rows = {
+    // As `rig queue show --full --json` gives them: handedOffTo names a seat; successors name the new row.
+    asked: { qitemId: "asked", state: "handed-off", handedOffTo: "lead@rig", successors: [{ qitemId: "routed" }] },
+    routed: { qitemId: "routed", state: "handed-off", handedOffTo: "reviewer@rig", successors: [{ qitemId: "reviewing" }] },
+    reviewing: { qitemId: "reviewing", state: "done", handedOffTo: null },
+  };
+  assert.equal(followHandoffs("asked", (id) => rows[id]).qitemId, "reviewing");
+  assert.equal(reviewerCheck(followHandoffs("asked", (id) => rows[id])).status, "success");
+  const loop = { a: { qitemId: "a", state: "handed-off", successors: [{ qitemId: "a" }] } };
+  assert.equal(reviewerCheck(followHandoffs("a", (id) => loop[id])).status, "pending");
 });
