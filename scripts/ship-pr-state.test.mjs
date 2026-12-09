@@ -78,29 +78,35 @@ test("a review row is followed through every hand-off to the row that holds the 
   assert.equal(reviewerCheck(followHandoffs("a", (id) => loop[id]), HEAD).status, "pending");
 });
 
-// A gate log in the shape npm run gate writes: a header per workspace suite, FAIL lines, a "Test Files" summary each.
-const suites = (fails, { tui = true } = {}) => [
-  "> openrig@0.7.1 test:workspaces", "", "> @openrig/daemon@0.7.1 test", "",
-  ...fails.daemon ?? [], " Test Files  1 failed | 10 passed (11)", "", "> @openrig/cli@0.7.30 test", "",
-  ...fails.cli ?? [], " Test Files  0 failed | 5 passed (5)",
-  ...(tui ? ["", "> @openrig/tui@0.1.0 test", "", " Test Files  3 passed (3)"] : []),
-].join("\n");
+// A gate log in the shape scripts/gate-clean-env.sh writes: the HEAD line, then per workspace suite a header, its FAIL
+// lines and its summary (Test Files, Tests with the failed count, optional Errors, Duration), then the gate's trailer.
+const suite = (name, fails = [], { failed = fails.length, errors = false, finished = true } = {}) => [
+  `> @openrig/${name}@0.7.1 test`, "", ...fails,
+  ...(finished ? [` Test Files  ${failed ? 1 : 0} failed | 10 passed (11)`, `      Tests  ${failed ? `${failed} failed | ` : ""}40 passed (40)`,
+    ...(errors ? ["     Errors  1 error"] : []), "   Duration  1.00s"] : []), ""];
+const gateLog = (parts, head = HEAD) => [`gate-clean-env: HEAD ${head}`, "> openrig@0.7.1 test:workspaces", "",
+  ...parts.flat(), "gate: FAIL", "gate: FAIL — verdict → v.json (legs: typecheck=ok, vitest=FAIL)"].join("\n");
 const known = { entries: [
   { package: "daemon", file: "test/startup.test.ts", test: "createDaemon startup composition > the omp/0 launch" },
   { package: "cli", file: "test/doctor.test.ts", test: "runDoctorChecks > settles a held body" },
 ] };
 const red = { gate: "fail", smoke: false, candidateSha: HEAD, legs: [{ name: "typecheck", ok: true }, { name: "vitest", ok: false }] };
-const knownLog = suites({ daemon: [" FAIL  |parallel| test/startup.test.ts > createDaemon startup composition > the omp/0 launch"],
-  cli: [" FAIL  test/doctor.test.ts > runDoctorChecks > settles a held body"] });
+const STARTUP = " FAIL  |parallel| test/startup.test.ts > createDaemon startup composition > the omp/0 launch";
+const DOCTOR = " FAIL  test/doctor.test.ts > runDoctorChecks > settles a held body";
+const knownLog = gateLog([suite("daemon", [STARTUP]), suite("cli", [DOCTOR]), suite("tui")]);
 
-test("a gate log is read per suite: which finished, and each failing test with its package", () => {
+test("a gate log is read per suite: its HEAD, each suite's summary, and each failing test with its package", () => {
   const log = parseGateLog(knownLog);
+  assert.equal(log.head, HEAD);
   assert.deepEqual(log.finished, ["daemon", "cli", "tui"]);
+  assert.deepEqual(log.suites.daemon, { finished: true, failed: 1, errors: false });
   assert.deepEqual(log.failures, [
     { package: "daemon", file: "test/startup.test.ts", test: "createDaemon startup composition > the omp/0 launch" },
     { package: "cli", file: "test/doctor.test.ts", test: "runDoctorChecks > settles a held body" },
   ]);
-  assert.deepEqual(parseGateLog(" FAIL  test/broken.test.ts [ test/broken.test.ts ]").failures, [{ package: null, file: "test/broken.test.ts", test: null }]);
+  const broken = parseGateLog(gateLog([suite("daemon", [" FAIL  test/broken.test.ts [ test/broken.test.ts ]"])]));
+  assert.deepEqual(broken.failures, [{ package: "daemon", file: "test/broken.test.ts", test: null }]);
+  assert.equal(parseGateLog(gateLog([suite("tui")])).failures.length, 0, "the gate's own trailer after the last suite isn't a failure");
 });
 
 test("a red gate with only known failures is pending for a human, never green; anything else stays a failure", () => {
@@ -108,15 +114,26 @@ test("a red gate with only known failures is pending for a human, never green; a
   assert.equal(only.status, "pending");
   assert.match(only.url, /known failures only \(2 tests.*a human judges/);
   const cases = {
-    "an unlisted failure": suites({ daemon: [" FAIL  test/startup.test.ts > createDaemon startup composition > the omp/0 launch", " FAIL  test/new.test.ts > a new failure"] }),
-    "the same file and title in another package": suites({ daemon: [" FAIL  test/doctor.test.ts > runDoctorChecks > settles a held body"] }),
-    "a file that failed to load": suites({ daemon: [" FAIL  test/startup.test.ts [ test/startup.test.ts ]"] }),
-    "a suite that never finished": suites({ daemon: [" FAIL  test/startup.test.ts > createDaemon startup composition > the omp/0 launch"] }, { tui: false }),
-    "red with no failing test in the log": suites({}),
+    "an unlisted failure": gateLog([suite("daemon", [STARTUP, " FAIL  test/new.test.ts > a new failure"]), suite("cli", [DOCTOR]), suite("tui")]),
+    "the same file and title in another package": gateLog([suite("daemon", [STARTUP]), suite("cli", [DOCTOR]), suite("tui", [DOCTOR])]),
+    "a file that failed to load": gateLog([suite("daemon", [STARTUP, " FAIL  test/startup.test.ts [ test/startup.test.ts ]"], { failed: 2 }), suite("cli", [DOCTOR]), suite("tui")]),
+    "a suite that never finished": gateLog([suite("daemon", [STARTUP]), suite("cli", [DOCTOR]), suite("tui", [], { finished: false })]),
+    "a suite missing altogether": gateLog([suite("daemon", [STARTUP]), suite("cli", [DOCTOR])]),
+    "red with no failing test in the log": gateLog([suite("daemon"), suite("cli"), suite("tui")]),
+    // K1: failures vitest reports without a listed FAIL line.
+    "an unhandled error (no FAIL line)": gateLog([suite("daemon", [STARTUP], { errors: true }), suite("cli", [DOCTOR]), suite("tui")]),
+    "an Unhandled Rejection banner": gateLog([suite("daemon", [STARTUP, "⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯"]), suite("cli", [DOCTOR]), suite("tui")]),
+    "more failures counted than FAIL lines": gateLog([suite("daemon", [STARTUP], { failed: 5 }), suite("cli", [DOCTOR]), suite("tui")]),
+    "an ANSI-coloured unlisted FAIL line": gateLog([suite("daemon", [STARTUP, "\u001b[41m FAIL \u001b[49m test/new.test.ts > a new failure"]), suite("cli", [DOCTOR]), suite("tui")]),
+    // K3: the log must be of the verdict's commit.
+    "a log of another commit": gateLog([suite("daemon", [STARTUP]), suite("cli", [DOCTOR]), suite("tui")], "b".repeat(40)),
+    "a log with no HEAD line": knownLog.split("\n").slice(1).join("\n"),
   };
   for (const [label, text] of Object.entries(cases)) {
     assert.equal(gateCheck(red, HEAD, { log: parseGateLog(text), known }).status, "failure", label);
   }
+  const coloured = gateLog([suite("daemon", ["\u001b[41m FAIL \u001b[49m |parallel| test/startup.test.ts > createDaemon startup composition > the omp/0 launch"]), suite("cli", [DOCTOR]), suite("tui")]);
+  assert.equal(gateCheck(red, HEAD, { log: parseGateLog(coloured), known }).status, "pending", "colour codes are removed, not misread");
   assert.equal(gateCheck({ ...red, legs: [{ name: "typecheck", ok: false }] }, HEAD, { log: parseGateLog(knownLog), known }).status, "failure", "typecheck red");
   assert.equal(gateCheck(red, HEAD, { log: null, known }).status, "failure", "no log for this run");
   assert.equal(gateCheck(red, HEAD, { log: parseGateLog(knownLog), known: null }).status, "failure", "no known list");

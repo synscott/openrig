@@ -9,4 +9,6 @@ for name in $(env | sed -n 's/^\(OPENRIG_[A-Za-z0-9_]*\|RIGGED_[A-Za-z0-9_]*\|TM
 done
 OPENRIG_GATE_VERDICT="$verdict"
 export OPENRIG_GATE_VERDICT
+# The first line binds the log to a commit: scripts/ship-pr-state.mjs reads a log only for its verdict's candidateSha.
+echo "gate-clean-env: HEAD $(git rev-parse HEAD)"
 exec npm run gate

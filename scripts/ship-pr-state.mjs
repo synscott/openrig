@@ -29,30 +29,51 @@ export const REVIEWER_CHECK = "reviewer-seat";
 export const GATE_PACKAGES = ["daemon", "cli", "tui"];
 
 /**
- * Reads a gate log: which packages' suites finished and which tests failed. A FAIL line that doesn't name a test (a
- * file that failed to load) is kept with test null, so it can never match the known list.
+ * Reads a gate log written by scripts/gate-clean-env.sh. Per workspace suite: whether it reached its summary, how many
+ * tests its summary says failed, whether it reported errors outside tests, and each FAIL line. ANSI colour codes are
+ * removed first. A FAIL line not in the "file > test" shape (a file that failed to load, an unknown format) is kept
+ * with test null, so it can never match the known list.
  */
 export function parseGateLog(text) {
+  const lines = String(text).replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").split("\n");
+  const head = /^gate-clean-env: HEAD ([0-9a-f]{40})$/.exec(lines[0] ?? "")?.[1] ?? null;
   let current = null;
-  const finished = new Set();
+  const suites = {};
   const failures = [];
-  for (const line of String(text).split("\n")) {
+  for (const line of lines) {
     const header = /^> @openrig\/([a-z-]+)@\S+ test$/.exec(line);
-    if (header) { current = header[1]; continue; }
-    if (/^\s*Test Files\s/.test(line) && current) { finished.add(current); continue; }
-    if (!/^ FAIL /.test(line)) continue;
-    // Any FAIL line not in the "file > test" shape (a file that failed to load, an unknown format) stays unmatched.
-    const fail = /^ FAIL {1,2}(?:\|[^|]+\| )?(\S+\.test\.[cm]?[jt]sx?) > (.+)$/.exec(line);
-    failures.push(fail ? { package: current, file: fail[1], test: fail[2] } : { package: current, file: line.trim().split(/\s+/).find((part) => /\.test\./.test(part)) ?? null, test: null });
+    if (header) { current = header[1]; suites[current] = { finished: false, failed: 0, errors: false }; continue; }
+    if (!current) continue;
+    const suite = suites[current];
+    if (/^\s*Test Files\s/.test(line)) { suite.finished = true; continue; }
+    // Duration is the last line of a suite's summary; what follows (the next suite, the gate's own trailer) isn't its.
+    if (suite.finished && /^\s*Duration\s/.test(line)) { current = null; continue; }
+    const counted = /^\s*Tests\s+(\d+) failed/.exec(line);
+    if (counted) { suite.failed = Number(counted[1]); continue; }
+    if (/^\s*Errors\s+\d+ errors?/.test(line) || /Unhandled (Errors?|Rejection)/.test(line)) { suite.errors = true; continue; }
+    if (!/(^|\s)FAIL(\s|$)/.test(line)) continue;
+    const fail = /^\s*FAIL {1,2}(?:\|[^|]+\| )?(\S+\.test\.[cm]?[jt]sx?) > (.+)$/.exec(line);
+    failures.push(fail ? { package: current, file: fail[1], test: fail[2] }
+      : { package: current, file: line.trim().split(/\s+/).find((part) => /\.test\./.test(part)) ?? null, test: null });
   }
-  return { finished: [...finished], failures };
+  const finished = Object.keys(suites).filter((name) => suites[name].finished);
+  return { head, suites, finished, failures };
 }
 
-/** True when a red gate failed only in tests the known list names, and the log shows every suite ran to its end. */
+/**
+ * True when a red gate failed only in tests the known list names. The log must be of this verdict's commit (its
+ * HEAD line), the typecheck green, every suite finished with no errors outside tests, and each suite's own failed
+ * count equal to its FAIL lines, so a failure the log reports without a FAIL line can't hide.
+ */
 export function knownFailuresOnly(verdict, log, known) {
   if (!log || !known?.entries) return false;
+  if (!log.head || log.head !== verdict.candidateSha) return false;
   if (!(verdict.legs ?? []).some((leg) => leg.name === "typecheck" && leg.ok)) return false;
-  if (!GATE_PACKAGES.every((name) => log.finished.includes(name))) return false;
+  for (const name of GATE_PACKAGES) {
+    const suite = log.suites?.[name];
+    if (!suite?.finished || suite.errors) return false;
+    if (suite.failed !== log.failures.filter((failure) => failure.package === name).length) return false;
+  }
   if (log.failures.length === 0) return false;
   return log.failures.every((failure) => failure.test !== null && known.entries.some((entry) =>
     entry.package === failure.package && entry.file === failure.file && entry.test === failure.test));
