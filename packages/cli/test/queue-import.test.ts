@@ -4,21 +4,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { buildQueueTransfer } from "../../daemon/src/domain/queue-transfer-export.js";
 
 let home: string;
 let file: string;
+// Every migration against an on-disk file took seconds under a full-suite load and timed this hook out at 20 s.
+// Migrate once in memory; each test writes that migrated image to its own file (a few ms).
+let migrated: Buffer;
+beforeAll(() => { const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); migrated = db.serialize(); db.close(); });
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "queue-import-"));
   file = join(home, "archive.json");
-  const source = new Database(":memory:");
+  writeFileSync(join(home, "openrig.sqlite"), migrated);
+  const source = new Database(migrated);
   const destination = new Database(join(home, "openrig.sqlite"));
   try {
-    migrate(source, ALL_MIGRATIONS);
-    migrate(destination, ALL_MIGRATIONS);
     source.exec(`INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled');
       INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body)
       VALUES ('qitem-a', '1', '1', 'a@demo', 'b@demo', 'pending', 'archive body');`);
