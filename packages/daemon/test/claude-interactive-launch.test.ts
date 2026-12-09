@@ -28,6 +28,9 @@ describe.skipIf(!hasTmux || process.platform === "win32")("classic Claude intera
   it("checks assignment, subshell/export and sourced-file alias/function effects", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-shell-forms-"));
     const rc = path.join(root, "bashrc"), script = path.join(root, "launch");
+    // HOME is root: without .hushlogin, Debian and Ubuntu's /etc/bash.bashrc (read even with --rcfile) prints a sudo
+    // hint into the stdout these checks compare.
+    fs.writeFileSync(path.join(root, ".hushlogin"), "");
     const effects: Record<string, string> = {};
     try {
       for (const shape of ["alias", "function"]) {

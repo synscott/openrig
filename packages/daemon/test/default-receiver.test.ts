@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,16 +15,19 @@ import { settingsBrowser } from "../src/domain/user-settings/settings-browser.js
 const closes: Array<() => void> = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const close of closes.splice(0)) close(); });
 
+// Every migration against an on-disk file took seconds under a full-suite load and timed tests out at 20 s. Migrate
+// once in memory; each database is its own copy of that (a few ms).
+let migrated: Buffer;
+beforeAll(() => { const d = new Database(":memory:"); migrate(d, ALL_MIGRATIONS); migrated = d.serialize(); d.close(); });
+
 function db(seats: Array<[string, string]> = []): Database.Database {
-  const home = mkdtempSync(join(tmpdir(), "default-receiver-"));
-  const d = new Database(join(home, "q.sqlite"));
-  migrate(d, ALL_MIGRATIONS);
+  const d = new Database(migrated);
   d.prepare("INSERT INTO rigs (id, name) VALUES ('r', 'kernel')").run();
   seats.forEach(([session, status], i) => {
     d.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES (?, 'r', ?)").run(`n${i}`, `pod.m${i}`);
     d.prepare("INSERT INTO sessions (node_id, session_name, status) VALUES (?, ?, ?)").run(`n${i}`, session, status);
   });
-  closes.push(() => { d.close(); rmSync(home, { recursive: true, force: true }); });
+  closes.push(() => d.close());
   return d;
 }
 
