@@ -56,7 +56,11 @@ describe("doctor default executor", () => {
     expect(capture.map(([command]) => command.replace(/openrig-check-\d+/, "openrig-check-N"))).toEqual([
       "tmux -L openrig-check-N -f /dev/null new-session -d -s check", "tmux -L openrig-check-N -f /dev/null kill-server"]);
     expect(capture.every(([,options]) => options.timeout === TMUX_CAPTURE_PROBE_TIMEOUT_MS)).toBe(true);
-    const prior = calls.filter(([command]) => !/^(claude|codex) /.test(command) && !command.includes(" -L openrig-check-"));
+    // rig_login_shell's login shell is a new probe, bounded as the openrig plugin bounds it (10 s).
+    const login = calls.filter(([command]) => command.includes("__OPENRIG_LOGIN_PATH__"));
+    expect(login.map(([, options]) => options.timeout)).toEqual([10_000]);
+    const prior = calls.filter(([command]) => !/^(claude|codex) /.test(command) && !command.includes(" -L openrig-check-")
+      && !command.includes("__OPENRIG_LOGIN_PATH__"));
     expect(prior.some(([command]) => command === "tmux list-sessions")).toBe(true);
     expect(prior.every(([,options]) => !Object.hasOwn(options, "timeout"))).toBe(true);
     const auth = calls.filter(([command]) => /^(claude|codex) /.test(command));
@@ -73,7 +77,7 @@ describe("doctor default executor", () => {
     await new Command().addCommand(doctorCommand()).parseAsync(["node", "rig", "doctor"]);
     const text = vi.mocked(console.log).mock.calls.map(call => call.join(" ")).join("\n");
     expect(text).toContain("[FAIL] codex_auth:");
-    expect(text).toContain("Only the harnesses selected for your project need a login; an unused harness does not.");
+    expect(text).toContain("A harness needs a login only when a seat you start runs on it. A built-in team can use one you didn't select: starter runs its reviewer on Codex.");
     expect(process.exitCode).toBe(1);
   });
 });

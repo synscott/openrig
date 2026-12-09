@@ -1,26 +1,28 @@
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import type { RigEvent } from "./types.js";
-import { publicSeatEnvironment, resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
-import { SEAT_ENV_KEYS_VAR, parseStoredSeatEnv, validateSeatEnvName } from "./seat-env.js";
+import { launchDirEnv, publicSeatEnvironment, resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS, parseStoredSeatEnv, validateSeatEnvName } from "./seat-env.js";
 import { CLAUDE_PLUGIN_DIRS_ENV, SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, seatCorePluginDir } from "./claude-core-plugin-env.js";
 import { seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudeClassicRendererEnvPrefix } from "../adapters/yolo-mode.js";
 import { parseClaudePermissionModes } from "./permission-drift.js";
 import { validateNativePermissionSelection } from "./native-permission-selection.js";
-import { renderWindowsManagedLaunch } from "../adapters/windows-launch.js";
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { NO_SESSION_BUS } from "./seat-runtime-dir.js";
 import { ACCOUNT_HOME_PROVIDER_ENV, seatAccountHome, effectiveRuntimeHome } from "./seat-runtime-home.js";
-import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, claudeSeatTokenOutrankedNotice, claudeSeatTokenStep, readClaudeSeatTokenRef, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
+import { claudeSeatTokenAbortedNotice, claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, claudeSeatTokenOutrankedNotice, claudeSeatTokenStartProblem, claudeSeatTokenStep,
+  claudeSeatTokenUnknownNotice, readClaudeSeatTokenRecord, readClaudeSeatTokenRef, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
+import { launchResultRoot, newLaunchAttempt, type LaunchAttempt } from "./community-harness-launch-result.js";
 import { isolatedClaudeAccountProblem, OUTRANKING_TOKEN_ENV, projectRootForLocalSettings, settingsFileConflicts, type CredentialConflict, type CredentialPrecedence } from "./claude-credential-precedence.js";
 
 export interface ClaudeLaunchTarget {
   /** A running seat's verified executable, carried through its in-place continuation. */
   executable?: string;
+  continuationConfigDir?: string | null;
   nodeId: string;
   cwd?: string;
   session?: string;
@@ -35,6 +37,16 @@ export interface ClaudeLaunchTarget {
   /** Slice 16: a Claude successor staged beside the seat's current occupant on another runtime (from #1214 by
    *  Aschenbath). The seat still records that occupant until the switch commits; it must still be bound exactly. */
   runtimeSwitch?: { fromRuntime: string; session: string; pane: string; generation: string };
+  /** The existing Claude binding, for a staged fork on the seat's unchanged account. */
+  claudeForkFrom?: { session: string; pane: string; generation: string };
+  /** A resume, which waits for Claude to start: its token step records what it did, for the launch to read afterwards. */
+  recordToken?: boolean;
+}
+
+/** A launch's token step, and where it records what it did as Claude started (or why it can't). */
+export interface ClaudeSeatTokenLaunch {
+  ref: ClaudeSeatTokenRef; step: string; warnings: readonly string[];
+  record?: LaunchAttempt; recordProblem?: string;
 }
 
 interface TargetSnapshot {
@@ -92,8 +104,7 @@ export class ClaudeManagedLaunch {
     /** Reads one variable from a seat's tmux session environment (the daemon's tmux adapter). */
     private readonly readSessionEnv?: (session: string, key: string) => Promise<string | undefined>,
     /** Where the daemon vendors its plugins; default is `plugins` under the OpenRig home (tests). */
-    private readonly pluginsDir?: string,
-    private readonly platform: NodeJS.Platform = process.platform) {}
+    private readonly pluginsDir?: string) {}
 
   /** Names the seat's rig and member declare in `env:`, plus any one-off `rig up --env` names the
    *  launch recorded on the tmux session. Their values are already in the pane shell, which is
@@ -137,7 +148,9 @@ export class ClaudeManagedLaunch {
   /** The launch step that gives the seat's Claude its own subscription token (`rig provider switch --seat`), and the
    *  launch's warning when the file won't apply (checked without reading it); null for a seat without a reference.
    *  Launches without an explicit permission mode use it too, through the seat launch environment. */
-  seatTokenLaunch(nodeId: string, opts: { removeOnFailure?: boolean; required?: boolean; ref?: ClaudeSeatTokenRef | null; accountHome?: string | null } = {}): { ref: ClaudeSeatTokenRef; step: string; warnings: readonly string[] } | null {
+  seatTokenLaunch(nodeId: string, opts: { removeOnFailure?: boolean; required?: boolean; ref?: ClaudeSeatTokenRef | null; accountHome?: string | null;
+    /** The seat's session, for a launch that reads its token step's record once Claude has started (a resume). */
+    recordFor?: string } = {}): ClaudeSeatTokenLaunch | null {
     const ref = opts.ref === undefined ? readClaudeSeatTokenRef(this.db, nodeId) : opts.ref;
     const required = opts.required || !!this.accountHome(nodeId);
     if (!ref) return null;
@@ -154,8 +167,32 @@ export class ClaudeManagedLaunch {
         if (found.conflicts.length || found.notChecked) throw new Error("Claude credential settings could override the selected API key or could not be checked; no Claude process started.");
       }
     }
-    return { ref, step: claudeSeatTokenStep(ref, shellQuote, { ...opts, required }), warnings: Object.freeze(problem ? [required ? "The selected account token is unusable; no agent will start."
-      : this.tokenNotApplied(nodeId, ref, problem)] : []) };
+    let record: LaunchAttempt | undefined, recordProblem: string | undefined;
+    // A resume reports what its step actually did. Even a file unavailable now may be repaired before launch.
+    if (opts.recordFor !== undefined && ref.kind !== "api-key") {
+      try { record = newLaunchAttempt(opts.recordFor, this.launchResultRoot ?? launchResultRoot()); }
+      catch (error) { recordProblem = `its launch record couldn't be made (${(error as Error).message})`; }
+    }
+    return { ref, step: claudeSeatTokenStep(ref, shellQuote, { removeOnFailure: opts.removeOnFailure, required, ...(record ? { record } : {}) }),
+      warnings: Object.freeze(problem && opts.recordFor === undefined ? [required ? "The selected account token is unusable; no agent will start."
+        : this.tokenNotApplied(nodeId, ref, problem)] : []), ...(record ? { record } : {}), ...(recordProblem ? { recordProblem } : {}) };
+  }
+
+  /** Where launch records go; default is `state/launch-results` under the OpenRig home (tests). */
+  launchResultRoot?: string;
+
+  /** What a started launch's token step recorded, said as the launch's warnings: nothing when it applied the token, the
+   *  fallback warning (recorded, as at any launch) when it didn't, and an unknown warning when no usable record says
+   *  which. Read once Claude has started, so the step has run; the record is removed after it's read. */
+  tokenLaunchWarnings(nodeId: string, token: ClaudeSeatTokenLaunch): string[] {
+    if (token.ref.kind === "api-key") return [];
+    if (!token.record) return [claudeSeatTokenUnknownNotice(token.ref, token.recordProblem ?? "this launch kept no record of it")];
+    const read = readClaudeSeatTokenRecord(token.record, this.launchResultRoot ?? launchResultRoot());
+    try { if (!("unknown" in read)) unlinkSync(token.record.file); } catch { /* a leftover record is harmless */ }
+    if ("unknown" in read) return [claudeSeatTokenUnknownNotice(token.ref, read.unknown)];
+    // A required token that couldn't be read stopped the launch: no agent started, so nothing started without its token.
+    if ("aborted" in read) return [claudeSeatTokenAbortedNotice(token.ref)];
+    return read.applied ? [] : [this.tokenNotApplied(nodeId, token.ref, claudeSeatTokenStartProblem(token.ref))];
   }
 
   /** The switch's credential-precedence check, said as a launch warning for a seat with its own token reference, such as a
@@ -277,62 +314,85 @@ export class ClaudeManagedLaunch {
     return (accountHome === null ? selected !== undefined : !!selected) ? this.configPaths(cwd, nodeId, accountHome).statePath : undefined;
   }
 
-  private context(cwd: string, nodeId: string, accountHome?: string | null, selectedExecutable?: string) {
+  private context(cwd: string, nodeId: string, accountHome?: string | null, selectedExecutable?: string, continuationConfigDir?: string | null) {
     const { PATH, HOME } = this.sessionEnv;
-    const CLAUDE_CONFIG_DIR = accountHome ?? this.selectedConfigDir(nodeId, accountHome === null);
+    const CLAUDE_CONFIG_DIR = continuationConfigDir !== undefined ? continuationConfigDir ?? undefined : accountHome ?? this.selectedConfigDir(nodeId, accountHome === null);
     if (!PATH || !HOME || !path.isAbsolute(HOME)) throw new Error("Claude managed launch context is unresolved: managed PATH and absolute HOME are required.");
     // Relative/empty PATH entries are interpreted at the intended seat cwd,
     // including for /usr/bin/env shebangs inside the selected executable.
     const search = PATH.split(path.delimiter).map(p => path.resolve(cwd, p));
-    const { configDir } = this.configPaths(cwd, nodeId, accountHome);
+    const configDir = continuationConfigDir !== undefined ? path.resolve(cwd, CLAUDE_CONFIG_DIR ?? path.join(HOME!, ".claude")) : this.configPaths(cwd, nodeId, accountHome).configDir;
     const env: Record<string, string> = { PATH: search.join(path.delimiter), HOME };
-    if (this.platform === "win32") {
-      // Native loaders and Git Bash require Windows OS paths. Keep USERPROFILE
-      // independent of the seat's selected HOME, as in the native Codex/Pi channel.
-      for (const key of ["SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"]) {
-        const entry = Object.entries(process.env).find(([name]) => name.toUpperCase() === key);
-        if (entry?.[1]) env[key] = entry[1];
-      }
-    }
     // Session storage needs a directory, but exporting the default changes
     // Claude's global config selection. Preserve an unset native selection.
     if (CLAUDE_CONFIG_DIR !== undefined) env.CLAUDE_CONFIG_DIR = configDir;
     if (claudeClassicRendererEnvPrefix(this.rendererEnv)) env.CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN = "1";
     let executable: string | undefined;
-    const candidates = selectedExecutable ? [selectedExecutable] : search.map(dir => path.join(dir, this.platform === "win32" ? "claude.exe" : "claude"));
+    let launcher: string | undefined;
+    const candidates = selectedExecutable ? [selectedExecutable] : search.map(dir => path.join(dir, "claude"));
     for (const candidate of candidates) {
       if (!path.isAbsolute(candidate)) continue;
       try { accessSync(candidate, constants.X_OK); if (!statSync(candidate).isFile()) continue; }
       catch { continue; }
-      executable = realpathSync(candidate); break;
+      // #3766: the launcher is the `claude` found on the PATH. A selected executable (a kept pane's running file, already
+      // resolved) is no launcher: its installation's launcher, if known, comes with the launch from elsewhere.
+      executable = realpathSync(candidate); launcher = selectedExecutable ? undefined : candidate; break;
     }
     if (!executable) throw new Error("Claude managed launch executable is unavailable on the intended PATH; no fallback was selected.");
     const identity = (file: string) => {
       const s = statSync(file);
       return [realpathSync(file), s.dev, s.ino, s.mode, s.size, s.mtimeMs, s.ctimeMs];
     };
-    return Object.freeze({ env: Object.freeze(env), configDir, executable, executableIsScript: fileStartsWithShebang(executable),
+    return Object.freeze({ env: Object.freeze(env), configDir, executable, launcher, executableIsScript: fileStartsWithShebang(executable),
       fileIdentity: Object.freeze(identity(executable)), cwdIdentity: Object.freeze(identity(cwd).slice(0, 3)) });
   }
 
+  private async readPermissionModes(cwd: string, context: ReturnType<ClaudeManagedLaunch["context"]>): Promise<string[] | null> {
+    const help = await new Promise<string>((resolve, reject) => {
+      execFile(context.executable, ["--help"], { cwd, env: context.env, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 },
+        (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
+    });
+    return parseClaudePermissionModes(help);
+  }
+
+  /** A switch preview can query the successor's capabilities before a staging pane exists. */
+  async runtimeSwitchPermissionModes(nodeId: string, fromRuntime: string, accountHome?: string | null): Promise<string[] | null> {
+    const before = this.target(nodeId, fromRuntime);
+    const cwd = before.cwd!;
+    const context = () => this.context(cwd, nodeId, accountHome === undefined ? this.accountHome(nodeId) : accountHome);
+    const launch = context();
+    const modes = await this.readPermissionModes(cwd, launch);
+    if (JSON.stringify(this.target(nodeId, fromRuntime)) !== JSON.stringify(before)
+      || JSON.stringify(context()) !== JSON.stringify(launch)) return null;
+    return modes;
+  }
+
   async prepare(request: ClaudeLaunchTarget, mode: string): Promise<{
-    assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; executableIsScript: boolean;
+    assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; launcher?: string; executableIsScript: boolean;
     /** Launch notes for the person, such as a seat token that won't apply. */
     warnings: readonly string[];
+    /** The seat's own token step, when it has a reference: a resume reads its record once Claude has started. */
+    seatToken?: ClaudeSeatTokenLaunch;
   }> {
-    const target = Object.freeze({ ...request, ...(request.runtimeSwitch ? { runtimeSwitch: Object.freeze({ ...request.runtimeSwitch }) } : {}) });
+    const target = Object.freeze({ ...request,
+      ...(request.runtimeSwitch ? { runtimeSwitch: Object.freeze({ ...request.runtimeSwitch }) } : {}),
+      ...(request.claudeForkFrom ? { claudeForkFrom: Object.freeze({ ...request.claudeForkFrom }) } : {}) });
     const switching = target.runtimeSwitch;
+    const forking = target.claudeForkFrom;
     const before = this.target(target.nodeId, switching?.fromRuntime);
     const cwd = before.cwd!;
     if (target.session !== undefined && (!before.pane || !before.generation)) {
       throw new Error("Claude managed launch context is unresolved: a bound pane and current occupant are required.");
     }
-    // A staged switch successor: the seat's current occupant is still bound exactly, and the successor is elsewhere.
-    const staged = !!switching && (switching.fromRuntime !== "claude-code" || target.accountHome !== undefined) && switching.session === before.session
-      && switching.pane === before.pane && switching.generation === before.generation
+    const predecessor = switching ?? forking;
+    const mayStage = switching ? !forking && (switching.fromRuntime !== "claude-code" || target.accountHome !== undefined)
+      : !!forking && target.accountHome === undefined;
+    // The seat's current occupant stays bound exactly, and the successor is elsewhere.
+    const staged = mayStage && !!predecessor && predecessor.session === before.session
+      && predecessor.pane === before.pane && predecessor.generation === before.generation
       && !!target.session && target.session !== before.session && !!target.pane && target.pane !== before.pane
       && !!target.generation && target.generation !== before.generation;
-    if ((target.cwd !== undefined && target.cwd !== cwd) || (switching && !staged)
+    if ((target.cwd !== undefined && target.cwd !== cwd) || (predecessor && !staged)
       || (!staged && target.session !== undefined && target.session !== before.session)
       || (!staged && target.pane != null && target.pane !== before.pane)) {
       throw new Error("Claude managed launch target disagrees with the current binding; no input or selection changed.");
@@ -340,7 +400,7 @@ export class ClaudeManagedLaunch {
     const accountHome = target.accountHome !== undefined ? target.accountHome : seatAccountHome(this.db, target.nodeId, "claude-code");
     if (accountHome) this.assertAccountHome(target.nodeId, accountHome, target.accountHome ? target.accountToken ?? null : undefined);
     const credentialKeys: readonly string[] = accountHome ? ACCOUNT_HOME_PROVIDER_ENV : [];
-    const context = this.context(cwd, target.nodeId, accountHome, target.executable);
+    const context = this.context(cwd, target.nodeId, accountHome, target.executable, target.continuationConfigDir);
     // Resolved as the classic launch and preflight do (daemon PATH and daemon cwd). A missing or invalid wrapper refuses the launch; there is no unwrapped fallback.
     let wrapper: string[] = [];
     if (target.launchWrapper?.length) {
@@ -355,22 +415,21 @@ export class ClaudeManagedLaunch {
     const assertCurrent = () => {
       if (accountHome) this.assertAccountHome(target.nodeId, accountHome, target.accountHome ? target.accountToken ?? null : undefined);
       if (JSON.stringify(this.target(target.nodeId, switching?.fromRuntime)) !== JSON.stringify(before)
-        || JSON.stringify(this.context(cwd, target.nodeId, accountHome, target.executable)) !== JSON.stringify(context)
+        || JSON.stringify(this.context(cwd, target.nodeId, accountHome, target.executable, target.continuationConfigDir)) !== JSON.stringify(context)
         || JSON.stringify(Object.keys(this.sessionEnv).filter(key => this.sessionEnv[key] !== undefined
           && !["PATH", "HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"].includes(key) && !credentialKeys.includes(key))) !== JSON.stringify(inherited)) {
         throw new Error("Claude managed launch context changed during capability discovery/input; retry explicitly.");
       }
     };
-    const help = await new Promise<string>((resolve, reject) => {
-      execFile(context.executable, ["--help"], { cwd, env: context.env, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 },
-        (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
-    });
+    const modes = await this.readPermissionModes(cwd, context);
     assertCurrent();
-    validateNativePermissionSelection("claude-code", mode, parseClaudePermissionModes(help));
+    validateNativePermissionSelection("claude-code", mode, modes);
     const generation = target.generation ?? before.generation;
+    // #3328: the launch dir is the absolute folder this command cds into before Claude starts, whatever the pane holds.
     const identity: Record<string, string> = { OPENRIG_NODE_ID: target.nodeId, OPENRIG_RUNTIME: "claude-code",
       ...(before.session ? { OPENRIG_SESSION_NAME: before.session } : {}),
-      ...(generation ? { OPENRIG_OCCUPANT_GENERATION: generation } : {}) };
+      ...(generation ? { OPENRIG_OCCUPANT_GENERATION: generation } : {}),
+      ...launchDirEnv(cwd) };
     const seatKeys = (await this.seatEnvKeys(target.nodeId, before.session ?? undefined)).filter(key => !credentialKeys.includes(key));
     const publicEnv = publicSeatEnvironment(this.sessionEnv);
     const assignments = Object.entries({ ...context.env, ...publicEnv, ...identity }).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
@@ -389,7 +448,7 @@ export class ClaudeManagedLaunch {
     // inside tmux; without it Claude never asks tmux for extended keys, and Shift+Enter reaches it
     // as a plain Enter. TMUX is left out on purpose: a bare `tmux` follows $TMUX ahead of
     // TMUX_TMPDIR, so tools the seat runs (and any daemon it starts) would follow the seat's own tmux server.
-    const terminalKeys = [...PANE_TERMINAL_KEYS, ...PANE_SESSION_KEYS];
+    const terminalKeys = [...PANE_TERMINAL_KEYS, ...PANE_SESSION_KEYS, ...SEAT_PROXY_CA_ENV_VARS];
     const selectedKeys = [...Object.keys(context.env), ...Object.keys(publicEnv), ...Object.keys(identity), ...inherited,
       ...seatKeys, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])];
     const otherwise = (key: string) => selectedKeys.includes(key) ? "" : ` else unset ${key};`;
@@ -410,18 +469,12 @@ export class ClaudeManagedLaunch {
     // file can't be read, Claude still starts, and a token the reduction would have removed is removed by the step instead.
     const tokenKept = selectedKeys.includes("CLAUDE_CODE_OAUTH_TOKEN");
     const token = this.seatTokenLaunch(target.nodeId, { removeOnFailure: !tokenKept, accountHome: target.accountHome,
+      ...(target.recordToken && target.session ? { recordFor: target.session } : {}),
       ...(target.accountHome !== undefined ? { ref: target.accountHome === null ? target.accountToken : target.accountToken ?? null, required: !!target.accountHome } : {}) });
     const tokenStep = token ? `${token.step} && ` : "";
     const warnings = Object.freeze([...(token?.warnings ?? []), ...(token ? await this.tokenPrecedenceWarnings(target.nodeId, token.ref) : [])]);
-    return Object.freeze({ assertCurrent, warnings, configDir: context.configDir, executable: context.executable, executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
+    return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, ...(context.launcher ? { launcher: context.launcher } : {}), executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
       assertCurrent();
-      if (this.platform === "win32") {
-        const forwardedNames = [...inherited, ...seatKeys.filter(key => !inherited.includes(key))]
-          .filter(key => !(key in identity) && !(key in publicEnv));
-        const terminalNames = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY"];
-        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable,
-          wrapper.length ? [...wrapper.slice(1), context.executable, ...args] : args, cwd, { ...context.env, ...publicEnv, ...identity, ...launchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])]);
-      }
       if (token?.ref.kind === "api-key") this.seatTokenLaunch(target.nodeId, { ref: token.ref, accountHome: target.accountHome });
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
       const keep = [...selectedKeys, ...terminalKeys, "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",

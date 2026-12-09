@@ -3,10 +3,11 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, existsSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { HerdrViewer, type HerdrViewerRun } from "../src/domain/terminal/herdr-viewer.js";
-import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
+import { pinnedTileAttachArgv, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { tileAttachArgv078, tileAttachArgv079, tileAttachArgv0710 } from "../src/domain/terminal/earlier-tile-attach.js";
 import { composeView } from "../src/domain/terminal/view-composer.js";
 import { Hono } from "hono";
+import { shellQuote } from "../src/adapters/shell-quote.js";
 import { HerdrAdapter } from "../src/domain/terminal/herdr-adapter.js";
 import { TerminalService } from "../src/domain/terminal/terminal-service.js";
 import { terminalRoutes } from "../src/routes/terminal.js";
@@ -51,7 +52,7 @@ function fixture() {
       return "";
     }
     if (command === "pane process-info") return JSON.stringify({ result: { process_info: { foreground_processes: [{ argv: running
-      ? foreground ?? ["/usr/bin/tmux", "-S", "/tmp/own-tmux.sock", "attach", ...attachFlags, "-t", "$1"] : ["/bin/bash"] }] } } });
+      ? foreground ?? ["/usr/bin/tmux", "-S", "/tmp/own-tmux.sock", ...(attachFlags.includes("-r") ? [] : ["-u"]), "attach", ...attachFlags, "-t", "$1"] : ["/bin/bash"] }] } } });
     throw new Error(`Unexpected provider operation ${args}`);
   };
   const viewer = (viewerRoot = root, platform: NodeJS.Platform = "linux", status = {}) => new HerdrViewer(socket, async args => args[0] === "status" ? JSON.stringify({ running: true, version: "0.9.5", protocol: 22, socket, ...status }) : run(args), platform, viewerRoot, inspect);
@@ -68,6 +69,15 @@ function fixture() {
 }
 
 describe("owned Herdr viewer", () => {
+  it.each([true, false])("#4220 a pinned foreground client must request UTF-8 (flag: %s)", async utf8 => {
+    const f = fixture();
+    const old = f.target.attachArgv!;
+    const argv = pinnedTileAttachArgv(old[5]!, old.slice(6), old[4]!);
+    const target = { ...f.target, attachArgv: argv, paneCommand: argv.map(shellQuote).join(" ") };
+    f.setForeground([argv[5]!, ...argv.slice(6), ...(utf8 ? ["-u"] : []), "attach", "-t", "$1"]);
+    expect((await f.viewer().ensure(key, target)).ok).toBe(utf8);
+  });
+
   it("uses received creation IDs when the shell changed cwd before the reply", async () => {
     const f = fixture(); f.changeCreateCwd();
     expect(await f.viewer().ensure(key, f.target)).toMatchObject({ ok: true, created: true });
@@ -242,17 +252,11 @@ describe("owned Herdr viewer", () => {
     expect(await new HerdrViewer(socket, async () => { throw new Error("should not run"); }, "win32", f.root).ensure(key, f.target)).toMatchObject({ ok: false, code: "viewer_unsupported" });
     expect(await new HerdrViewer(socket, async () => JSON.stringify({ running: true, version: "0.9.5", protocol: 22, socket: "/other.sock" }), "linux", f.root).ensure(key, f.target)).toMatchObject({ ok: false });
   });
-  it("a writable tile attaches, sizing, only from its one typing path; a read-only tile never attaches; recovery still attaches", () => {
+  it("a writable tile attaches immediately and sizes natively; a read-only tile remains an observer", () => {
     const rw = tileAttachArgv("tmux", [], "a@team", false)[2]!;
-    // Both attaches are the typing path's: a plain one (also after a paste), and one that carries the first keys.
-    expect(rw.match(/attach -t/g)).toEqual(['attach -t', 'attach -t']);
-    expect(rw).toContain('then pz=1; put "$@"; fi;');
-    expect(rw).toContain('then go "$@"; else "$@" attach -t "$t"; fi;');
-    expect(rw).toContain('go() { set -- "$@" attach -t "$t";');
-    // The first input's files are readable by this user alone.
-    expect(rw.startsWith("umask 077;")).toBe(true);
-    expect(rw.match(/open "/g)).toHaveLength(4);
+    expect(rw!.replaceAll('"$@" -u ', '"$@" ')).toBe(tileAttachArgv0710("tmux", [], "a@team", false)[2]);
     expect(rw).not.toContain("ignore-size");
+    expect(rw).not.toContain("use()");
     const ro = tileAttachArgv("tmux", [], "a@team", true)[2]!;
     expect(ro).toContain('open() { t=$1; shift; stty -echo -isig -ixon 2>/dev/null; view "$t" "" "$@"; };');
     expect(ro).not.toMatch(/attach -r|while use/);
@@ -336,14 +340,19 @@ describe("viewers kept from an earlier release", () => {
   }
 
   it.each([["0.7.10", tileAttachArgv0710], ["0.7.9", tileAttachArgv079], ["0.7.8", tileAttachArgv078]] as const)(
-    "keeps a writable viewer recorded by %s and moves it to the current script", async (_, make) => {
-      const f = fixture(); expect((await f.viewer().ensure(key, f.target)).ok).toBe(true);
-      const stored = keepFrom(f, make, false);
-      expect(stored().command).not.toBe(f.target.paneCommand);
-      expect(await f.viewer().lookup(key, f.target)).toMatchObject({ ok: true });
-      expect(await f.viewer().ensure(key, f.target)).toMatchObject({ ok: true, created: false });
-      expect(stored()).toMatchObject({ command: f.target.paneCommand, argv: f.target.attachArgv });
+    "names the close-owned-viewer step for a kept %s writable client, without pretending argv migrated it", async (_, make) => {
+      const f = fixture(); await f.viewer().ensure(key, f.target);
+      const stored = keepFrom(f, make, false), before = stored();
+      const result = await f.viewer().ensure(key, f.target);
+      expect(result).toMatchObject({ ok: false, code: "viewer_unconfirmed" });
+      expect(result.ok ? "" : result.error).toContain("Close only the owned Herdr viewer pane");
+      expect(stored()).toEqual(before);
       expect(f.calls.filter(a => a[1] === "create")).toHaveLength(1);
+      f.lose(false); // the person closed that viewer; complete endpoint enumeration proves absence
+      expect(await f.viewer().ensure(key, f.target)).toMatchObject({ code: "viewer_not_provisioned" });
+      expect(await f.viewer().ensure(key, f.target)).toMatchObject({ ok: true, created: true });
+      expect(stored()).toMatchObject({ command: f.target.paneCommand, argv: f.target.attachArgv });
+      expect(f.calls.filter(a => a[0] === "workspace" && a[1] === "delete")).toHaveLength(0);
     });
 
   it.each([["0.7.10", tileAttachArgv0710], ["0.7.9", tileAttachArgv079], ["0.7.8", tileAttachArgv078]] as const)(

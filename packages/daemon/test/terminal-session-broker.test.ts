@@ -50,6 +50,14 @@ function track(b: TerminalSessionBroker): TerminalSessionBroker {
   liveBrokers.push(b);
   return b;
 }
+it("a default web viewer does not pin or resize the native client's window", async () => {
+  const setWindowOption = vi.fn(async () => ({ ok: true as const }));
+  const resizeWindow = vi.fn(async () => ({ ok: true as const }));
+  const b = track(new TerminalSessionBroker("dev@rig", makeTmux({ setWindowOption, resizeWindow })));
+  await b.attach(makeSub());
+  expect(setWindowOption).not.toHaveBeenCalled();
+  expect(resizeWindow).not.toHaveBeenCalled();
+});
 afterEach(() => {
   for (const b of liveBrokers.splice(0)) b.dispose();
 });
@@ -172,6 +180,7 @@ describe("TerminalSessionBroker", () => {
         firstStarted();
         await new Promise<void>((resolve) => { releaseFirst = resolve; });
       }
+      return { ok: true as const };
     });
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText })));
     await broker.attach(makeSub());
@@ -250,11 +259,11 @@ describe("TerminalSessionBroker", () => {
     expect(resizeWindow).not.toHaveBeenCalled();
   });
 
-  it("test 7b: canonical geometry is set ONCE at open (window-size manual + 120xN, NOT aggressive-resize)", async () => {
+  it("test 7b: explicitly requested fixed geometry is set ONCE at open (window-size manual + 120xN, NOT aggressive-resize)", async () => {
     const setWindowOption = vi.fn(async () => ({ ok: true as const }));
     const resizeWindow = vi.fn(async () => ({ ok: true as const }));
-    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ setWindowOption, resizeWindow }), {
-      pollMs: 10,
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ setWindowOption, resizeWindow, readWindow: async () => ({ id: "@2", userOption: "" }), getWindowLocalOption: async () => null }), {
+      fixedGeometry: true, pollMs: 10,
       cols: 120,
       rows: 40,
     }));
@@ -262,8 +271,8 @@ describe("TerminalSessionBroker", () => {
     await broker.attach(makeSub());
 
     expect(resizeWindow).toHaveBeenCalledOnce();
-    expect(resizeWindow).toHaveBeenCalledWith("dev@rig", 120, 40);
-    expect(setWindowOption).toHaveBeenCalledWith("dev@rig", "window-size", "manual");
+    expect(resizeWindow).toHaveBeenCalledWith("@2", 120, 40);
+    expect(setWindowOption).toHaveBeenCalledWith("@2", "window-size", "manual");
     // aggressive-resize fights fixed geometry (shrinks to smallest client) — must NOT be set.
     expect(setWindowOption).not.toHaveBeenCalledWith("dev@rig", "aggressive-resize", expect.anything());
   });
@@ -747,6 +756,88 @@ describe("TerminalSessionBroker - teardown during seed (honest close)", () => {
   });
 });
 
+describe("TerminalSessionBroker - the last viewer leaves while another attaches", () => {
+  // Two viewers of one seat: A is attached, B opens, A leaves before B has finished attaching. B used to close with
+  // 1011 "terminal broker unavailable" while the seat kept running; an attach in flight now counts as a viewer.
+  it("keeps the broker up for an attach still in its seed, and tears down when that viewer leaves", async () => {
+    let releaseCapture!: () => void;
+    const blocked = new Promise<string | null>((res) => { releaseCapture = () => res("b-screen"); });
+    let captureCalls = 0;
+    let evicted = 0;
+    const stopPipePane = vi.fn(async () => ({ ok: true as const }));
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      stopPipePane,
+      capturePaneScreen: async () => {
+        captureCalls += 1;
+        return captureCalls === 1 ? "a-screen" : blocked;
+      },
+    }), { pollMs: 10, onEmpty: () => { evicted += 1; } }));
+
+    const a = makeSub();
+    await broker.attach(a);
+    const b = makeSub();
+    const bAttach = broker.attach(b); // blocks in its seed
+
+    broker.detach(a); // the last attached viewer leaves while B is still attaching
+    expect(broker.isTorndown).toBe(false);
+    expect(stopPipePane).not.toHaveBeenCalled();
+
+    releaseCapture();
+    await bAttach;
+    expect(b.closed).toEqual([]);
+    expect(broker.subscriberCount).toBe(1);
+    fs.appendFileSync(broker.pipeOutputPath!, "after-a-left");
+    await vi.waitFor(() => { expect(b.received.join("")).toContain("after-a-left"); }, { timeout: 1000 });
+
+    broker.detach(b); // now the last viewer, with no attach in flight
+    await broker.teardownComplete;
+    expect(stopPipePane).toHaveBeenCalledWith("dev@rig");
+    expect(evicted).toBe(1);
+  });
+
+  it("keeps the broker up for an attach that has started but not yet reached its seed", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
+    const a = makeSub();
+    await broker.attach(a);
+    const b = makeSub();
+    const bAttach = broker.attach(b); // still awaiting the (already open) pipe
+    broker.detach(a);
+    await bAttach;
+    expect(b.closed).toEqual([]);
+    expect(broker.subscriberCount).toBe(1);
+    expect(broker.isTorndown).toBe(false);
+  });
+
+  it("registry: B attaching as A leaves gets the same live broker, not a 1011 close", async () => {
+    let releaseCapture!: () => void;
+    const blocked = new Promise<string | null>((res) => { releaseCapture = () => res("b-screen"); });
+    let captureCalls = 0;
+    const startPipePane = vi.fn(async () => ({ ok: true as const }));
+    const registry = new TerminalBrokerRegistry(makeTmux({
+      startPipePane,
+      capturePaneScreen: async () => {
+        captureCalls += 1;
+        return captureCalls === 1 ? "a-screen" : blocked;
+      },
+    }), { pollMs: 10 });
+
+    const a = makeSub();
+    const brokerA = await registry.attach("dev@rig", a);
+    track(brokerA);
+    const b = makeSub();
+    const bAttach = registry.attach("dev@rig", b);
+    await vi.waitFor(() => { expect(captureCalls).toBe(2); }, { timeout: 1000 }); // B is in its seed
+    brokerA.detach(a);
+    releaseCapture();
+    const brokerB = await bAttach;
+
+    expect(b.closed).toEqual([]);
+    expect(brokerB).toBe(brokerA);
+    expect(registry.get("dev@rig")).toBe(brokerA);
+    expect(startPipePane).toHaveBeenCalledTimes(1);
+  });
+});
+
 // The adapter models capture-pane: it returns SGR only when the caller asks for -e.
 describe("terminal snapshot styling (#2598)", () => {
   const styled = "\x1b[2msuggestion\x1b[0m\nplain";
@@ -949,9 +1040,9 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
   });
 });
 
-// ---- the window's own sizing comes back when the broker lets go -------------
-// While a browser is subscribed the window is pinned (window-size manual). When the last live holder lets go, the window
-// gets back exactly what it had: its own value, or none so it inherits again, and native clients size it as before. The
+// ---- explicit web pins release to inherited sizing --------------------------
+// While a browser explicitly opts into fixed geometry the window is pinned (window-size manual). On last release,
+// the local override is unset, so native clients size it under the inherited policy. The
 // window is named by its id, and the pin is recorded on the window with its holders, so another live broker keeps it
 // and a later broker gives back a pin whose holders are gone.
 
@@ -986,7 +1077,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
   }
 
   function broker(tmux: BrokerTmux, onEmpty?: () => void): TerminalSessionBroker {
-    return new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, onEmpty });
+    return new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, onEmpty, fixedGeometry: true });
   }
 
   /** A viewer comes and goes; resolves once the broker is evicted. */
@@ -1002,7 +1093,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
   it.each([
     ["the window's own value", "largest" as string | null],
     ["none (inherited)", null],
-  ])("the last viewer leaving gives back %s to the pinned window, once", async (_, prior) => {
+  ])("last opt-in viewer releases %s to inherited sizing, once", async (_, prior) => {
     const resizeWindow = vi.fn(async () => ({ ok: true as const }));
     const { tmux, calls, window, restoreWindowOption } = sizingTmux(prior, { resizeWindow });
     const evicted: string[] = [];
@@ -1020,11 +1111,11 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(calls).toEqual([
       `set:@2:@openrig-window-size-prior=${prior ?? "inherit"} H`,
       "set:@2:window-size=manual",
-      `restore:@2:window-size=${prior}`,
+      "restore:@2:window-size=null",
       "restore:@2:@openrig-window-size-prior=null",
       "empty",
     ]);
-    expect(window).toEqual({ own: prior, recorded: "" });
+    expect(window).toEqual({ own: null, recorded: "" });
   });
 
   it.each(["first", "second"])("two brokers on one window: the pin lasts until the last leaves, whichever leaves %s", async (order) => {
@@ -1040,7 +1131,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(window.own).toBe("manual"); // the other browser still watches: still pinned
     expect(calls.filter((call) => call.startsWith("restore:"))).toEqual([]);
     stays[0].detach(stays[1]);
-    await vi.waitFor(() => expect(window).toEqual({ own: "largest", recorded: "" }));
+    await vi.waitFor(() => expect(window).toEqual({ own: null, recorded: "" }));
   });
 
   it("a pin held by a broker in another live daemon is kept; this broker only drops itself", async () => {
@@ -1060,13 +1151,13 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(norm(window.recorded)).toBe(`${record} H`);
     expect(window.own).toBe("manual");
     await visit(tmux);
-    expect(window).toEqual({ own: prior, recorded: "" });
+    expect(window).toEqual({ own: null, recorded: "" });
   });
 
   it("a pin whose holder's daemon is gone is given back by the next broker", async () => {
     const { tmux, window } = sizingTmux("manual", {}, `largest ${deadPid}.1`);
     await visit(tmux);
-    expect(window).toEqual({ own: "largest", recorded: "" });
+    expect(window).toEqual({ own: null, recorded: "" });
   });
 
   it("a window that no longer lists this broker (a restarted tmux server reusing @2) is left alone", async () => {
@@ -1095,20 +1186,39 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(norm(window.recorded)).toBe("largest H");
     const next = sizingTmux("manual", {}, window.recorded); // its holder is no longer live
     await visit(next.tmux);
-    expect(next.window).toEqual({ own: "largest", recorded: "" });
+    expect(next.window).toEqual({ own: null, recorded: "" });
   });
 
-  it("a window whose sizing couldn't be read is left as the broker set it", async () => {
+  it("a window whose sizing could not be read receives no untracked pin", async () => {
     const { tmux, restoreWindowOption } = sizingTmux(undefined);
     await visit(tmux);
     expect(restoreWindowOption).not.toHaveBeenCalled();
   });
 
-  it("without a window id the session's window is pinned as before, and nothing is given back to another window", async () => {
+  it("without a window id no untracked pin is made", async () => {
     const { tmux, calls, restoreWindowOption } = sizingTmux("largest", { readWindow: async () => null });
     await visit(tmux);
-    expect(calls).toEqual(["set:dev@rig:window-size=manual"]);
+    expect(calls).toEqual([]);
     expect(restoreWindowOption).not.toHaveBeenCalled();
+  });
+
+  it("a pin record that cannot be written makes no manual override or resize", async () => {
+    const resizeWindow = vi.fn(async () => ({ ok: true as const }));
+    const { tmux, window } = sizingTmux("largest", {
+      setWindowOption: async () => ({ ok: false, code: "unavailable", message: "busy" }), resizeWindow,
+    });
+    await visit(tmux);
+    expect(resizeWindow).not.toHaveBeenCalled();
+    expect(window).toEqual({ own: "largest", recorded: "" });
+  });
+
+  it("an explicit manual window without an OpenRig pin stays untouched by an opt-in browser", async () => {
+    const resizeWindow = vi.fn(async () => ({ ok: true as const }));
+    const { tmux, calls, window } = sizingTmux("manual", { resizeWindow });
+    await visit(tmux);
+    expect(resizeWindow).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    expect(window).toEqual({ own: "manual", recorded: "" });
   });
 
   it("a failed open gives the sizing back too", async () => {
@@ -1124,13 +1234,13 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
   it("a probe that couldn't reach tmux closes the viewers and still gives the sizing back, before eviction", async () => {
     let probes = 0;
     const { tmux, calls, window } = sizingTmux("largest", { hasSession: async () => probes++ === 0 });
-    const b = new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, livenessMs: 10, onEmpty: () => calls.push("empty") });
+    const b = new TerminalSessionBroker("dev@rig", tmux, { fixedGeometry: true, pollMs: 10, livenessMs: 10, onEmpty: () => calls.push("empty") });
     const a = makeSub();
     await b.attach(a);
     await vi.waitFor(() => expect(calls.at(-1)).toBe("empty"));
     expect(a.closed[0]?.code).toBe(1001);
-    expect(calls.slice(-3)).toEqual(["restore:@2:window-size=largest", "restore:@2:@openrig-window-size-prior=null", "empty"]);
-    expect(window).toEqual({ own: "largest", recorded: "" });
+    expect(calls.slice(-3)).toEqual(["restore:@2:window-size=null", "restore:@2:@openrig-window-size-prior=null", "empty"]);
+    expect(window).toEqual({ own: null, recorded: "" });
   });
 
   it("dispose gives the sizing back before the registry can create a new broker", async () => {
@@ -1181,6 +1291,124 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     await Promise.all([attached, disposed]);
     expect(a.closed[0]?.code).toBe(1011);
     expect(calls.at(-1)).toBe("empty");
-    expect(window).toEqual({ own: "largest", recorded: "" });
+    expect(window).toEqual({ own: null, recorded: "" });
+  });
+});
+
+// ---- the pane's size, told to a viewer that asked for it ---------------------
+
+describe("pane size for a viewer that asked (geometry)", () => {
+  type SizedSub = FakeSub & { sizes: Array<[number, number]>; order: string[] };
+  function makeSizedSub(): SizedSub {
+    const sub = makeSub();
+    const sizes: Array<[number, number]> = [];
+    const order: string[] = [];
+    return {
+      ...sub,
+      sizes,
+      order,
+      send: (d: string) => { sub.received.push(d); order.push("output"); },
+      geometry: (cols: number, rows: number) => { sizes.push([cols, rows]); order.push(`size ${cols}x${rows}`); },
+    };
+  }
+
+  it("is told the size once at join, before the history replay and the screen", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => "screen",
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 132, height: 41 }),
+    }), { pollMs: 10 }));
+    const first = makeSub();
+    await broker.attach(first);
+    fs.appendFileSync(broker.pipeOutputPath!, "plain history\n");
+    await vi.waitFor(() => expect(first.received.join("")).toContain("plain history"), { timeout: 1000 });
+
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    expect(sized.order).toEqual(["size 132x41", "output", "output"]);
+    expect(sized.received[0]).toBe("plain history\n");
+  });
+
+  it("a viewer that didn't ask gets no size, and the liveness tick reads no size for it", async () => {
+    const getPaneCursorPosition = vi.fn(async () => ({ x: 0, y: 0, width: 132, height: 41 }));
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ getPaneCursorPosition }), { pollMs: 10, livenessMs: 10 }));
+    await broker.attach(makeSub());
+    await new Promise((r) => setTimeout(r, 80));
+    expect(getPaneCursorPosition).toHaveBeenCalledOnce(); // the seed's own cursor read, as before
+  });
+
+  it("a size change is sent once, on the liveness tick", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ getPaneCursorPosition: async () => size }), {
+      pollMs: 10, livenessMs: 10,
+    }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sized.sizes).toEqual([[80, 24]]);
+
+    size = { x: 3, y: 2, width: 100, height: 30 };
+    await vi.waitFor(() => expect(sized.sizes).toEqual([[80, 24], [100, 30]]), { timeout: 1000 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sized.sizes).toEqual([[80, 24], [100, 30]]);
+  });
+
+  it("an unreadable size sends nothing and keeps the viewer attached", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => "screen",
+      getPaneCursorPosition: async () => { throw new Error("tmux unavailable"); },
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sized.sizes).toEqual([]);
+    expect(sized.closed).toEqual([]);
+    expect(broker.subscriberCount).toBe(1);
+    expect(sized.received.join("")).toContain("screen");
+  });
+
+  it("with fixed geometry on, the size told is the pinned 90x27", async () => {
+    let size = { width: 200, height: 50 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      readWindow: async () => ({ id: "@2", userOption: "" }),
+      getWindowLocalOption: async () => null,
+      resizeWindow: async (_target: string, cols: number, rows: number) => { size = { width: cols, height: rows }; return { ok: true }; },
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, ...size }),
+    }), { fixedGeometry: true, pollMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    expect(sized.sizes).toEqual([[90, 27]]);
+  });
+
+  it("a viewer that leaves and rejoins is told the size again", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 80, height: 24 }),
+    }), { pollMs: 10 }));
+    await broker.attach(makeSub()); // keeps the broker alive across the detach
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    broker.detach(sized);
+    await broker.attach(sized);
+    expect(sized.sizes).toEqual([[80, 24], [80, 24]]);
+  });
+
+  it("a viewer that leaves while scrolling back to live is told nothing more, neither a size nor the screen", async () => {
+    let hold: Promise<void> | null = null;
+    let release = () => {};
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => { if (hold) await hold; return "screen"; },
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 80, height: 24 }),
+    }), { pollMs: 10 }));
+    await broker.attach(makeSub()); // keeps the broker alive across the detach
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    await broker.scroll(sized, 5);
+    hold = new Promise((r) => { release = r; });
+    const back = broker.scroll(sized, 0); // the repaint waits on tmux
+    broker.detach(sized);
+    const told = sized.order.length;
+    release();
+    await back;
+    expect(sized.order.length).toBe(told);
+    expect(sized.sizes).toEqual([[80, 24]]);
   });
 });

@@ -1,156 +1,147 @@
 import { tileAttachArgv078, tileAttachArgv079, tileAttachArgv0710 } from "./earlier-tile-attach.js";
+import { tileAttachArgv0711 } from "./earlier-tile-attach-0711.js";
+import { pinnedTileAttachArgv0723 } from "./earlier-tile-attach-0723.js";
+import { pinnedTileAttachArgv0724 } from "./earlier-tile-attach-0724.js";
+import { pinnedTileAttachArgv0726 } from "./earlier-tile-attach-0726.js";
+import { WINDOW_SIZE_PRIOR_OPTION } from "../../terminal/window-pin.js";
 
-// A tile owns its view and attach processes; no daemon watcher. Its view reads the seat only after new activity.
-// Session names survive fresh launch, handover and restart. The node identity
-// must survive too: never follow a same-name session belonging to another seat.
+/** The window options recording a seat's standing size pin, as a writable tile sets it: the seat's width and height. */
+export const SEAT_PIN_WIDTH_OPTION = "@openrig-pin-width";
+export const SEAT_PIN_HEIGHT_OPTION = "@openrig-pin-height";
+/** OpenRig's index in each of the seat session's hook arrays, so a person's own hooks on it are kept. */
+export const SEAT_PIN_HOOK_INDEX = 93;
+
+/** Every view's writable tiles and observers use UTF-8, local and SSH, including when the tile shell has no locale.
+ * Writable tiles are native sizing clients: tmux's latest active client controls the PTY, including on resize.
+ * Once attached, tmux handles keys/paste directly; no capture mirror, replay buffer or idle detacher.
+ * A Herdr view's writable tiles pin their seat instead (`pinnedTileAttachArgv`).
+ * Cross-rig read-only tiles retain their observer view and never type into or resize the source seat. */
 export function tileAttachArgv(
   tmux: string, server: readonly string[], session: string, readOnly: boolean,
   retrySeconds = 30, idleSeconds = 30,
 ): string[] {
-  // A tmux window has one size, and a client narrower than it sees only the left part of each line. So a tile shows the
-  // seat by mirroring it rather than attaching, and attaches only while the person types in it.
-  // - view: the seat's own screen, printed into the tile, whose terminal wraps each line at the tile's width. The tile is
-  //   then no tmux client of the seat, so it never sizes, reflows or types into it. The screen is read again only when
-  //   tmux records new activity in the window (read each second), and the view ends when the session goes, or, for a
-  //   writable tile, when the person presses a key.
-  // - use (writable tiles): that first key goes to the seat and the tile attaches, sizing the seat while it's used, as
-  //   any client the person types in does. Once the tile has had no key for idleSeconds it detaches back to the view,
-  //   as any other detach of it does.
-  // - A read-only tile only views.
-  const open = readOnly
-    ? 'open() { t=$1; shift; stty -echo -isig -ixon 2>/dev/null; view "$t" "" "$@"; };'
-    : 'open() { t=$1; shift; while use "$t" "$@"; do :; done; };';
+  // Every view's local and SSH tiles are UTF-8 even without a locale. Keep the frozen generators unchanged.
+  const argv = readOnly ? tileAttachArgv0711(tmux, server, session, true, retrySeconds, idleSeconds)
+    : tileAttachArgv0710(tmux, server, session, false, retrySeconds);
+  // Session names must survive the exact-name probes, including in capture-only observers.
+  argv[2] = argv[2]!.replaceAll('"$@" display-message -p -t "=$target:"', '"$@" -u display-message -p -t "=$target:"');
+  if (!readOnly) argv[2] = argv[2]!.replaceAll('"$@" attach', '"$@" -u attach');
+  return argv;
+}
+
+/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.7.26's, 0.7.24's or
+ * 0.7.23's pinned writable tile, pre-reflow 0.7.11's, 0.7.10's, 0.7.9's, or 0.7.5-0.7.8's, script makes for the current
+ * tile's session, tmux, server and read-only intent. An upgrade changes only OpenRig's own script; any other difference,
+ * an edited script included, is a different attachment. */
+export function earlierTileAttachment(kept: readonly string[], current: readonly string[], readOnly: boolean): boolean {
+  if (current.length < 6) return false;
+  const [session, tmux, ...server] = current.slice(4) as [string, string, ...string[]];
+  const pinned0726 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0726(t, s, n);
+  const pinned0724 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0724(t, s, n);
+  const pinned0723 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0723(t, s, n);
+  return [pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
+    const earlier = make(tmux, server, session, readOnly);
+    return earlier.length === kept.length && earlier.every((word, i) => word === kept[i]);
+  });
+}
+
+/** A Herdr view's writable tile: 0.7.10's attach and follow, with the seat pinned before each attach (`pin`).
+ * A writable tile is a tmux client of its seat, and tmux sizes a window from its latest client (`window-size latest`), so a
+ * Herdr tile used to resize the agent to the tile, where it stayed after the tile closed; `attach -f ignore-size` doesn't
+ * help, since tmux sizes a window from ignore-size clients when no other client does. So before each attach (the first one,
+ * and every re-attach to a replacement session or after a Herdr restart), the tile:
+ * - pins a window that isn't `manual` at its size then: `window-size manual`, the size in @openrig-pin-width/-height. A `manual`
+ *   window without that record is someone else's fixed size and is left alone, hooks included. A window no client has
+ *   ever sized, in a session created without a size of its own (as OpenRig creates seats), is still at tmux's default
+ *   creation size, which nobody chose: it is pinned at the tile's own size instead, less the seat's status lines;
+ * - sets the seat session's hooks at index 93: `client-focus-in` fits the window to the focused client, `client-focus-out`
+ *   and `client-detached` give the recorded size back. The focused client is the hook's own (`#{hook_client}`, tmux 3.3 and
+ *   later), whose size the hook reads back: a client format there can name another client, such as another seat's tile.
+ *   Without it (an older tmux, or a read that fails) the fit uses that format, as before. Each acts only while the window is still `manual` with the record,
+ *   so unsetting `window-size` is a whole unpin until the next tile attach, and not while a temporary window pin (a web
+ *   terminal's or a readable capture's, `window-pin.ts`) holds the window after an unpin. The resize runs in run-shell, since a hook's
+ *   own arguments aren't format-expanded; the hooks use formats only, never a shell variable. A hook whose guard is false
+ *   still succeeds, since run-shell shows a failed command in view mode over the seat's pane;
+ * - gives the recorded size back itself, under the hooks' guard, whenever its attach ends and on a hangup or TERM (`giveback`).
+ *   A client that exits gracefully, as on a hangup, leaves its session before tmux runs `client-detached`, so that hook
+ *   runs in another session's context and the seat's own hook isn't read. The hook stays for a client killed outright.
+ * Focus reaches tmux only with its focus-events option on; without it the seat simply keeps its size. No client is fitted
+ * on attach: tmux counts a new client as focused before any focus event, which would resize the seat on every attach.
+ * A tile that can't read or set the pin attaches anyway, as before. */
+// Herdr is a UTF-8 terminal even when its tile has no locale. Each attaching client must request UTF-8.
+export function pinnedTileAttachArgv(
+  tmux: string, server: readonly string[], session: string,
+  retrySeconds = 30,
+): string[] {
+  const w = SEAT_PIN_WIDTH_OPTION;
+  const h = SEAT_PIN_HEIGHT_OPTION;
+  const hook = (name: string, x: string, y: string) =>
+    String.raw`"$@" set-hook -t "$sid" "${name}[${SEAT_PIN_HOOK_INDEX}]" "run-shell -b $q$g$r -x \"${x}\" -y \"${y}\" || true$q" 2>/dev/null;`;
+  const own = (format: string) => `#{${format}}`;
+  // The hook's own client's value, read back for that client (l: leaves the format for display-message to expand; ##
+  // would break the conditional's braces); where tmux sets no hook_client (before 3.3), the plain format as before. The
+  // choice is tmux's own conditional, since an unknown client makes display-message print nothing rather than fail.
+  const focused = (format: string) =>
+    String.raw`#{?hook_client,\$(\"$1\" -S \"#{socket_path}\" display-message -c \"#{hook_client}\" -p \"#{l:#{${format}}}\" 2>/dev/null),#{${format}}}`;
   // No apostrophes or control characters in the script: Herdr also stores this
-  // argv as its restart command. All external values stay positional arguments.
+  // argv as its restart command. All external values stay positional arguments; the hooks' quote comes from printf.
   const script = [
-    // Files the script makes (the first input) are readable by this user alone.
-    'umask 077; b0=$(printf "\\033[200~"); b1=$(printf "\\033[201~");',
-    // A box-drawing rule (Claude Code draws them as wide as its window) is cut to the tile's width, so a narrow tile
-    // doesn't spend most of its rows on one wrapped rule. The cut works on bytes, so no character can blank the view.
-    // One tmux call a second reads the activity time and the screen together; the screen is drawn only after new
-    // activity, and once more after it, since tmux records activity in whole seconds. The tile's width is read again
-    // only after it's resized.
-    // A session id is unique only within one tmux server, and a restarted server numbers its sessions from $0 again.
-    // So each read also checks the server, and for a managed seat its identity, and anything else ends the view.
-    'view() { t=$1; keys=$2; shift 2; last=; again=; d=$(printf "\\342\\224\\200"); nl=$(printf "\\nx"); nl=${nl%x};',
-    'case "$t" in =*) p=;; *) p=${snapshot%% *};; esac; n=$node; cols=; rw=; rule=; trap "cols=" WINCH;',
-    'while :; do',
-    'if [ -n "$n" ]; then r=$("$@" display-message -p -t "$t" "#{pid} #{window_activity}" \\; show-environment -t "$t" OPENRIG_NODE_ID \\; capture-pane -p -e -t "$t" 2>/dev/null) || break;',
-    'else r=$("$@" display-message -p -t "$t" "#{pid} #{window_activity}" \\; capture-pane -p -e -t "$t" 2>/dev/null) || break; fi;',
-    'l=${r%%"$nl"*}; case "$r" in *"$nl"*) s=${r#*"$nl"};; *) s=;; esac; a=${l#* };',
-    '[ -n "$a" ] && { [ -z "$p" ] || [ "${l%% *}" = "$p" ]; } || break;',
-    'if [ -n "$n" ]; then [ "${s%%"$nl"*}" = "$n" ] || break; case "$s" in *"$nl"*) s=${s#*"$nl"};; *) s=;; esac; fi;',
-    'if [ "$a" != "$last" ] || [ -n "$again" ]; then',
-    'if [ "$a" != "$last" ]; then again=1; else again=; fi;',
-    'case "$s" in *"$d$d$d$d"*) if [ -z "$cols" ]; then cols=$(stty size 2>/dev/null) || cols=; cols=${cols#* }; fi;',
-    'case "$cols" in ""|*[!0-9]*) ;; *) if [ "$cols" -gt 0 ] && [ "$cols" -le 255 ]; then',
-    'if [ "$cols" != "$rw" ]; then rule=$(printf "%${cols}s" "" | LC_ALL=C sed "s/ /$d/g"); rw=$cols; fi;',
-    's=$(printf "%s\\n" "$s" | LC_ALL=C sed "s/\\($d\\)\\{$cols,\\}/$rule/g"); fi;; esac;; esac;',
-    'printf "\\033[H\\033[2J%s\\n" "$s"; last=$a; fi;',
-    // A writable tile waits for its next read on its own input, so the first key ends the wait at once. The input
-    // goes to a file, which keeps every byte. A wait that can't run ends the view rather than reading without pause.
-    'if [ -n "$keys" ]; then dd bs=4096 count=1 of="$f" 2>/dev/null || return 1; if [ -s "$f" ]; then return 0; fi;',
-    'else sleep 1 || return 1; fi;',
-    'done; return 1; };',
-    // The first input goes through tmux as an attached client's does, and only while it's still the same seat. A
-    // writable tile's terminal frames pastes while it shows, and until the tile attaches. The whole first burst is read
-    // into a file, through any paste it opens, with a UTF-8 character it ends inside completed. Nothing passes through
-    // a shell variable, so every byte is kept, NUL included, and flow-control and other special keys are read as keys.
-    // - Keys alone go in the attach command itself, through the new client (send-keys -K): tmux runs them for that
-    //   client before anything typed since, so its key table applies, the prefix included.
-    // - A burst with a paste goes to the pane in order before the tile attaches: keys, then the paste (paste-buffer
-    //   frames it if the agent asked), then keys. tmux reads anything typed since only once the tile has attached.
-    // The tile's terminal keeps that one mode (raw, paste framing on) from the first key until tmux takes the terminal at
-    // attach, and tmux puts it back at detach; only a tile that doesn't attach restores it itself.
-    // Without a terminal to read keys from, or a file to keep them in, a writable tile only views.
-    'use() { t=$1; shift; f=$(mktemp 2>/dev/null) || f=;',
-    'if [ -n "$f" ] && stty -icanon -echo -isig -iexten -ixon -icrnl min 0 time 10 2>/dev/null; then',
-    'printf "\\033[?2004h"; view "$t" 1 "$@"; seen=$?; [ "$seen" -ne 0 ] || take;',
-    'else view "$t" "" "$@"; seen=$?; fi;',
-    'if [ "$seen" -ne 0 ] || ! here "$@"; then printf "\\033[?2004l"; stty sane 2>/dev/null; [ -z "$f" ] || rm -f "$f" "$f".*; return 1; fi;',
-    'pz=; if LC_ALL=C grep -aqF -- "$b0" "$f"; then pz=1; put "$@"; fi;',
-    'me=$(tty 2>/dev/null) || me=; w=; if [ -n "$me" ]; then idle "$me" "$@" & w=$!; fi;',
-    'if [ -z "$pz" ] && [ -s "$f" ]; then go "$@"; else "$@" attach -t "$t"; fi;',
-    'if [ -n "$w" ]; then kill "$w" 2>/dev/null; wait "$w" 2>/dev/null; fi; rm -f "$f" "$f".*; return 0; };',
-    'take() { i=0; while [ "$i" -lt 256 ]; do',
-    'if [ $(($(LC_ALL=C grep -abo -F -- "$b0" "$f" | wc -l))) -gt $(($(LC_ALL=C grep -abo -F -- "$b1" "$f" | wc -l))) ];',
-    'then stty min 0 time 10 2>/dev/null; else stty min 0 time 1 2>/dev/null; i=$((i + 1)); fi;',
-    'dd bs=4096 count=1 of="$f.n" 2>/dev/null && [ -s "$f.n" ] || break; cat "$f.n" >> "$f"; done; rm -f "$f.n";',
-    'm=0; for c in $(tail -c 4 "$f" | od -An -tu1 -v); do',
-    'if [ "$c" -lt 128 ]; then m=0; elif [ "$c" -lt 192 ]; then [ "$m" -eq 0 ] || m=$((m - 1)); elif [ "$c" -lt 224 ]; then m=1;',
-    'elif [ "$c" -lt 240 ]; then m=2; elif [ "$c" -lt 248 ]; then m=3; else m=0; fi; done;',
-    'if [ "$m" -gt 0 ]; then stty min 0 time 10 2>/dev/null; dd bs=1 count="$m" 2>/dev/null >> "$f"; fi; };',
-    'here() { v=$("$@" display-message -p -t "$t" "#{pid} #{session_id}" 2>/dev/null) || return 1; [ -n "${v#* }" ] || return 1;',
-    '[ -z "$p" ] || [ "${v%% *}" = "$p" ] || return 1;',
-    '[ -z "$n" ] || [ "$("$@" show-environment -t "$t" OPENRIG_NODE_ID 2>/dev/null)" = "$n" ]; };',
-    'kn() { case "$1" in 0) k=C-Space;; 9) k=Tab;; 13) k=Enter;; 27) k=Escape;; 28) k=C-\\\\;; 29) k=C-];; 30) k=C-^;; 31) k=C-_;; 127) k=BSpace;;',
-    '*) k=C-$(printf "\\\\$(printf %o $(($1 + 96)))");; esac; };',
-    // Keys alone: in the attach command, through the new client.
-    'go() { set -- "$@" attach -t "$t"; x=0; r0=0; for c in $(od -An -tu1 -v "$f"); do if [ "$c" -lt 32 ] || [ "$c" -eq 127 ]; then',
-    'if [ "$x" -gt "$r0" ]; then tx "$r0" "$x"; set -- "$@" \\; send-keys -K -l -- "$u"; fi;',
-    'kn "$c"; set -- "$@" \\; send-keys -K "$k"; r0=$((x + 1)); fi; x=$((x + 1)); done;',
-    'if [ "$x" -gt "$r0" ]; then tx "$r0" "$x"; set -- "$@" \\; send-keys -K -l -- "$u"; fi; "$@"; };',
-    // tmux ends a command at an argument ending in ;, so a run of text keeps its last ; escaped.
-    'tx() { u=$(dd if="$f" bs=1 skip="$1" count=$(($2 - $1)) 2>/dev/null); case "$u" in *";") u="${u%?}\\\\;";; esac; };',
-    // A burst with a paste: each part to the pane, in order, before the tile attaches.
-    'put() { z=$(($(wc -c < "$f"))); pos=0; j=0; while [ "$pos" -lt "$z" ]; do',
-    'a=$(dd if="$f" bs=1 skip="$pos" 2>/dev/null | LC_ALL=C grep -abo -F -- "$b0" | head -n 1); a=${a%%:*};',
-    'if [ -z "$a" ]; then kz "$pos" "$z" "$@"; break; fi; kz "$pos" $((pos + a)) "$@"; a=$((pos + a + 6));',
-    'e=$(dd if="$f" bs=1 skip="$a" 2>/dev/null | LC_ALL=C grep -abo -F -- "$b1" | head -n 1); e=${e%%:*}; [ -n "$e" ] || e=$((z - a));',
-    'j=$((j + 1)); dd if="$f" of="$f.p$j" bs=1 skip="$a" count="$e" 2>/dev/null;',
-    '"$@" load-buffer -b "openrig-tile-$$-$j" "$f.p$j" \\; paste-buffer -p -d -b "openrig-tile-$$-$j" -t "$t" 2>/dev/null; pos=$((a + e + 6)); done; };',
-    'kz() { u=$1; y=$2; shift 2; [ "$y" -gt "$u" ] || return 0; x=$u; r0=$u;',
-    'for c in $(dd if="$f" bs=1 skip="$u" count=$((y - u)) 2>/dev/null | od -An -tu1 -v); do if [ "$c" -lt 32 ] || [ "$c" -eq 127 ]; then',
-    'if [ "$x" -gt "$r0" ]; then tx "$r0" "$x"; "$@" send-keys -t "$t" -l -- "$u" 2>/dev/null; fi;',
-    'kn "$c"; "$@" send-keys -t "$t" "$k" 2>/dev/null; r0=$((x + 1)); fi; x=$((x + 1)); done;',
-    'if [ "$x" -gt "$r0" ]; then tx "$r0" "$x"; "$@" send-keys -t "$t" -l -- "$u" 2>/dev/null; fi; };',
-    'idle() { me=$1; shift; while sleep 1; do',
-    'a=$("$@" display-message -p -c "$me" "#{client_activity}" 2>/dev/null) || return 0;',
-    `if [ $(($(date +%s) - a)) -ge ${idleSeconds} ]; then "$@" detach-client -t "$me" 2>/dev/null; return 0; fi;`,
-    'done; };',
-    open,
     'target=$1; shift;',
-    // When the seat can't be read, any view ends as soon as it starts, and tmux's own error (or the shell's, when
-    // tmux isn't found) says why.
-    `snapshot=$("$@" display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || { open "=$target" "$@"; exec "$@" has-session -t "=$target"; };`,
-    // display-message may succeed with empty/fallback context for a missing target.
-    `if [ "\${snapshot#*:}" != "$target" ]; then open "=$target" "$@"; exec "$@" has-session -t "=$target"; fi;`,
+    // pin <window target> <tmux and server args...>: read the seat's window, pin it if it isn't manual, set its hooks.
+    // The tile's own size (rows, then columns) is read from its terminal here, before the pipe below takes stdin.
+    String.raw`pin() { s=$1; shift; tsz=$(stty size 2>/dev/null) || tsz=; "$@" display-message -p -t "$s" "#{session_id} #{window_id} #{window_width} #{window_height} #{window-size} #{status} a#{session_last_attached} #{${w}}" 2>/dev/null | {`,
+    'read -r sid wid ww wh ws st la pw || exit 0;',
+    'case "$ws" in manual) [ -n "$pw" ] || exit 0;; *)',
+    // Never sized: no client has attached and the session was created without a size, so the window is still at tmux's
+    // default creation size, which nobody chose. It takes the tile's size, less the seat's status lines.
+    'if [ "$la" = a ] && [ -z "$("$@" show-options -qv -t "$sid" default-size 2>/dev/null)" ]; then case "$tsz" in [1-9]*" "[1-9]*) case "$st" in off) sl=0;; on) sl=1;; *) sl=$st;; esac; th=$((${tsz% *} - sl)); [ "$th" -gt 0 ] && ww=${tsz#* } && wh=$th;; esac; fi;',
+    // `manual` alone sizes a window from its creation size or last resize-window, not its current size: resize it too.
+    `"$@" set-option -w -t "$wid" ${w} "$ww" 2>/dev/null && "$@" set-option -w -t "$wid" ${h} "$wh" 2>/dev/null && "$@" set-option -w -t "$wid" window-size manual 2>/dev/null && "$@" resize-window -t "$wid" -x "$ww" -y "$wh" 2>/dev/null || exit 0;; esac;`,
+    String.raw`q=$(printf "\047"); r="\"$1\" -S \"#{socket_path}\" resize-window -t \"#{window_id}\""; g="[ -n \"#{${w}}\" ] && [ \"#{window-size}\" = manual ] && [ -z \"#{${WINDOW_SIZE_PRIOR_OPTION}}\" ] && ";`,
+    hook("client-focus-in", focused("client_width"), focused("client_height")),
+    hook("client-focus-out", own(w), own(h)),
+    hook("client-detached", own(w), own(h)),
+    '}; };',
+    // giveback <tmux and server args...>: the seat's recorded size back, under the hooks' guard. Each value is read with a
+    // letter before it, so an empty one can't shift the rest.
+    `giveback() { "$@" display-message -p -t "\${snapshot#* }:" "#{window_id} #{window-size} w#{${w}} h#{${h}} p#{${WINDOW_SIZE_PRIOR_OPTION}}" 2>/dev/null | {`,
+    'read -r gid gws gw gh gp || exit 0;',
+    '[ "$gws" = manual ] && [ "$gw" != w ] && [ "$gp" = p ] && "$@" resize-window -t "$gid" -x "${gw#w}" -y "${gh#h}" 2>/dev/null; }; };',
+    `wait_left=${retrySeconds}; snapshot=;`,
+    'while [ "$wait_left" -gt 0 ]; do',
+    'probe=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || probe=;',
+    'if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;',
+    'sleep 1; wait_left=$((wait_left - 1));',
+    'done;',
+    'if [ -z "$snapshot" ]; then exec "$@" -u attach -t "=$target"; fi;',
     'snapshot=${snapshot%%:*};',
+    // From here the seat is known: a hangup or TERM ends the tile with its size given back.
+    'trap "giveback \\"\\$@\\"; exit 0" HUP TERM;',
     'node=$("$@" show-environment -t "${snapshot#* }" OPENRIG_NODE_ID 2>/dev/null) || node=;',
     'case "$node" in OPENRIG_NODE_ID=?*) ;; *) node=;; esac;',
     'if [ -z "$node" ]; then',
     'printf "%s\\n" "No managed identity for $target; reopen this view after replacement.";',
-    `open "\${snapshot#* }" "$@"; exit 0; fi;`,
+    'pin "${snapshot#* }:" "$@"; "$@" -u attach -t "${snapshot#* }"; status=$?; giveback "$@"; exit $status; fi;',
     'while :; do',
-    `open "\${snapshot#* }" "$@";`,
-    `left=${retrySeconds};`,
+    'pin "${snapshot#* }:" "$@"; "$@" -u attach -t "${snapshot#* }"; giveback "$@";',
+    `left=${retrySeconds}; same=0;`,
     'while [ "$left" -gt 0 ]; do',
-    'next=$("$@" display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || next=;',
+    'next=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || next=;',
     'if [ "${next#*:}" = "$target" ]; then next=${next%%:*}; else next=; fi;',
     'if [ -n "$next" ]; then',
     'identity=$("$@" show-environment -t "${next#* }" OPENRIG_NODE_ID 2>/dev/null) || identity=;',
     // A session can disappear between the two metadata reads; unknown waits.
     'if [ -n "$identity" ]; then',
     'if [ "$identity" != "$node" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
-    // A view that ended while its session is still there (a failed read) views it again.
-    'if [ "$next" = "$snapshot" ]; then sleep 1 || exit 1; fi; snapshot=$next; break;',
-    'fi; fi;',
+    'if [ "$next" != "$snapshot" ]; then snapshot=$next; break; fi;',
+    // The stop adapter detaches BEFORE killing. Give that kill a chance to
+    // finish; an ordinary Ctrl-b d leaves the original alive and ends the tile.
+    'same=$((same + 1)); if [ "$same" -ge 3 ]; then exit 0; fi;',
+    'else same=0; fi; else same=0; fi;',
     'sleep 1; left=$((left - 1));',
     'done;',
     'if [ "$left" -eq 0 ]; then printf "%s\\n" "No replacement for $target; reopen the view with rig terminal open."; exit 0; fi;',
     'done',
   ].join(" ");
   return ["/bin/sh", "-c", script, "openrig-tile", session, tmux, ...server];
-}
-
-/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.7.10's, 0.7.9's,
- * or 0.7.5-0.7.8's, script makes for the current tile's session, tmux, server and read-only intent. An upgrade changes
- * only OpenRig's own script; any other difference, an edited script included, is a different attachment. */
-export function earlierTileAttachment(kept: readonly string[], current: readonly string[], readOnly: boolean): boolean {
-  if (current.length < 6) return false;
-  const [session, tmux, ...server] = current.slice(4) as [string, string, ...string[]];
-  return [tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
-    const earlier = make(tmux, server, session, readOnly);
-    return earlier.length === kept.length && earlier.every((word, i) => word === kept[i]);
-  });
 }

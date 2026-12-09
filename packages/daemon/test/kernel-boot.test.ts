@@ -7,7 +7,7 @@
 // runs in the background. Tests await microtasks to observe the
 // post-bootstrap tracker state.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -21,7 +21,6 @@ import {
   chosenRuntimes,
   probeCodexReadiness,
   selectCodexProviderAuth,
-  resolveDefaultCodexHome,
   type KernelBootDeps,
   type RuntimeAuthStatus,
 } from "../src/domain/kernel-boot.js";
@@ -103,6 +102,11 @@ function makeBaseDeps(
 
 let tmpSpecsDir: string;
 
+// An ambient no-kernel opt-out is an operator override. These tests exercise the flag themselves, so
+// start from unset and restore the ambient value when the file ends, even after a failure.
+beforeAll(() => { vi.stubEnv("OPENRIG_NO_KERNEL", undefined); });
+afterAll(() => { vi.unstubAllEnvs(); });
+
 beforeEach(() => {
   tmpSpecsDir = mkdtempSync(join(tmpdir(), "kernel-boot-"));
   const kernelDir = join(tmpSpecsDir, "rigs/launch/kernel");
@@ -114,25 +118,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.OPENRIG_NO_KERNEL;
-  vi.unstubAllEnvs();
   if (tmpSpecsDir) rmSync(tmpSpecsDir, { recursive: true, force: true });
-});
-
-describe("resolveDefaultCodexHome", () => {
-  it("uses the selected daemon HOME when CODEX_HOME is not explicitly set", () => {
-    vi.stubEnv("HOME", "/private/home");
-    vi.stubEnv("CODEX_HOME", "");
-
-    expect(resolveDefaultCodexHome()).toBe(join("/private/home", ".codex"));
-  });
-
-  it("prefers the explicit Codex provider root over HOME", () => {
-    vi.stubEnv("HOME", "/private/home");
-    vi.stubEnv("CODEX_HOME", "/private/codex");
-
-    expect(resolveDefaultCodexHome()).toBe("/private/codex");
-    expect(resolveDefaultCodexHome("/selected/codex")).toBe("/selected/codex");
-  });
 });
 
 describe("selectVariant — auth-state → variant mapping", () => {

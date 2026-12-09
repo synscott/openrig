@@ -29,7 +29,7 @@ describe("dashboard rig display labels preserve canonical navigation", () => {
     const screen = renderScreen(view.get(), snap, { cols: 220, rows: 60, colorMode: "none" });
     const text = screen.lines.join("\n");
     expect(text).toContain("rig Development (openrig-build)");
-    expect(screen.contentTargets.some((t) => t.action.type === "act" && t.action.act === "open-terminal" && t.action.view === "rig:openrig-build")).toBe(true);
+    expect(screen.contentTargets.some((t) => t.action.type === "act" && t.action.act === "open-terminal" && t.action.view === `rig:${rig.id}`)).toBe(true);
     expect(view.get().drill).toContainEqual({ kind: "rig", name: "openrig-build" });
     expect(rig.pods[0]!.agents[0]!.session).toBe("dev50-driver@openrig-build");
     view.dispatch({ type: "back" });

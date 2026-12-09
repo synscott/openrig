@@ -6,7 +6,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:http";
 import Database from "better-sqlite3";
-import { SeatLaunchEnvironment, publicSeatEnvironment, resolveLaunchWrapperArgv } from "../src/domain/seat-launch-environment.js";
+import { SeatLaunchEnvironment, publicSeatEnvironment, resolveLaunchWrapperArgv, WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
@@ -117,7 +117,7 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
     db.exec("INSERT INTO bindings VALUES ('b','node-current','seat@rig','%1'); INSERT INTO occupant_tenures VALUES ('node-current','current-generation',1)");
     // Include the same user-tool dir in the existing managed PATH; managed PATH/HOME stay bound.
     f.env.PATH += ":" + path.join(f.root, "user-bin");
-    const managed = new ClaudeManagedLaunch(db, f.env, {}, undefined, undefined, "linux");
+    const managed = new ClaudeManagedLaunch(db, f.env, {});
     const prepared = await managed.prepare({ nodeId: "node-current", session: "seat@rig", pane: "%1" }, "auto");
     const observed = await f.execute(prepared.command(["--permission-mode", "auto"]), true);
     expect(observed.HOME).toBe(f.env.HOME); expect(observed.PATH).toBe(f.env.PATH);
@@ -131,7 +131,7 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
     db.exec("CREATE TABLE nodes(id TEXT,runtime TEXT,cwd TEXT); CREATE TABLE bindings(id TEXT,node_id TEXT,tmux_session TEXT,tmux_pane TEXT); CREATE TABLE occupant_tenures(node_id TEXT,generation_uuid TEXT,generation_ordinal INTEGER)");
     db.prepare("INSERT INTO nodes VALUES ('node-current','claude-code',?)").run(f.binding.cwd);
     db.exec("INSERT INTO bindings VALUES ('b','node-current','seat@rig','%1'); INSERT INTO occupant_tenures VALUES ('node-current','current-generation',1)");
-    const prepared = await new ClaudeManagedLaunch(db, f.env, {}, undefined, undefined, "linux").prepare({ nodeId: "node-current", session: "seat@rig", pane: "%1" }, "auto");
+    const prepared = await new ClaudeManagedLaunch(db, f.env, {}).prepare({ nodeId: "node-current", session: "seat@rig", pane: "%1" }, "auto");
     const command = prepared.command(["--permission-mode", "auto"]);
     expect(command).not.toContain(f.env.OPENRIG_URL);
     expect(command).toContain('export OPENRIG_URL="${OPENRIG_URL-}"');
@@ -283,7 +283,10 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
       if (!["none", "errexit"].includes(kind)) {
         for (const file of [functionLog, childLog, w.log]) expect(existsSync(file), file).toBe(false);
         expect(result.code, result.stderr).not.toBe(0);
-        expect(result.stderr).toContain("launch_wrapper unavailable; no agent started.");
+        // #3746: the refusal names which it is, and never prints the alias's or function's text.
+        expect(result.stderr).toContain(WRAPPED_CLAUDE_LOOKUP_REFUSAL(kind === "function" ? "function" : "alias"));
+        expect(result.stderr).not.toContain("launch_wrapper unavailable");
+        expect(result.stderr).not.toContain("--alias-flag");
       } else {
         expect(result.code, result.stderr).toBe(0);
         const args = ["--resume", "same-id"];

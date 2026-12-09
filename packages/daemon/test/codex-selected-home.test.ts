@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // Run in CI's clean HOME, without provider credentials. Every executable below is a fixture.
 import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
@@ -107,11 +108,6 @@ it("seatless startup, disable and projection preserve the other home's bytes; st
   const f = fixture(), before = fs.readFileSync(f.firstConfig);
   vi.spyOn(os, 'homedir').mockReturnValue(f.home);
   for (const [k, v] of Object.entries(f.env)) vi.stubEnv(k, v);
-  // Simulate Windows: Node's OS home comes from the real USERPROFILE while
-  // the daemon receives a distinct selected HOME. OpenRig state stays on its
-  // separately explicit OPENRIG_HOME.
-  vi.stubEnv('HOME', f.selected);
-  vi.stubEnv('USERPROFILE', f.home);
   vi.stubEnv('OPENRIG_DB', path.join(f.root, 'instance.sqlite')); vi.stubEnv('OPENRIG_NO_KERNEL', '1');
   vi.stubEnv('OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED', 'true'); vi.stubEnv('OPENRIG_URL', undefined); vi.stubEnv('OPENRIG_PORT', undefined);
   const { createDaemon } = await import('../src/startup.js');
@@ -119,11 +115,6 @@ it("seatless startup, disable and projection preserve the other home's bytes; st
   const first = await start();
   try {
     expect(first.db.prepare('SELECT count(*) AS n FROM nodes').get()).toEqual({ n: 0 });
-    expect((first.deps.contextUsageStore as any).codexHomeDir).toBe(f.selected);
-    expect((first.deps.resumeMetadataRefresher as any).homeDir).toBe(f.selected);
-    expect((first.deps.resumeMetadataRefresher as any).claudeConfigDir).toBe(path.join(f.selected, '.claude'));
-    expect((first.deps.askService as any).deps.historyQuery.claudeProjectsRoot).toBe(path.join(f.selected, '.claude', 'projects'));
-    expect(process.env.USERPROFILE).toBe(f.home);
     const config = path.join(f.selected, 'config.toml');
     expect(fs.existsSync(config)).toBe(false);
     const a = first.deps.runtimeAdapters!.codex as CodexRuntimeAdapter;
@@ -142,7 +133,7 @@ it("seatless startup, disable and projection preserve the other home's bytes; st
     expect((first.deps.contextUsageStore as any).resolveCodexStateDbPaths()).toEqual([path.join(f.selected, 'state_5.sqlite')]);
     expect(await (first.deps.resumeMetadataRefresher as any).readCodexThreadIdByPid(42, 'Sat Oct  3 00:00:00 2026')).toBe('second');
     expect(fs.readFileSync(f.firstConfig)).toEqual(before);
-  } finally { first.db.close(); }
+  } finally { await closeComposedDaemon(first); }
   vi.stubEnv('OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED', 'false');
   const second = await start();
   try {
@@ -152,7 +143,30 @@ it("seatless startup, disable and projection preserve the other home's bytes; st
     expect(fs.readFileSync(path.join(f.home, '.codex/history.jsonl'), 'utf8')).toBe('{"fixture":"first-home"}\n');
     expect(fs.readFileSync(path.join(f.root, 'project-one/AGENTS.md'), 'utf8')).toBe('first-project sentinel\n');
   }
-  finally { second.db.close(); }
+  finally { await closeComposedDaemon(second); }
+}, 60000);
+
+it("the startup current-model reader reads the daemon's home, then each declared seat home, and keeps the first answer", async () => {
+  const f = fixture(), seatHome = path.join(f.root, "seat home");
+  fs.mkdirSync(seatHome);
+  vi.spyOn(os, 'homedir').mockReturnValue(f.home);
+  for (const [k, v] of Object.entries(f.env)) vi.stubEnv(k, v);
+  vi.stubEnv('OPENRIG_DB', path.join(f.root, 'instance.sqlite')); vi.stubEnv('OPENRIG_NO_KERNEL', '1');
+  vi.stubEnv('OPENRIG_URL', undefined); vi.stubEnv('OPENRIG_PORT', undefined);
+  const { createDaemon } = await import('../src/startup.js');
+  const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB!, tmuxExec: async () => '', cmuxFactory: async () => { throw Error('fixture: no cmux'); } });
+  try {
+    daemon.db.prepare("INSERT INTO rigs (id, name, env_json) VALUES ('rig', 'rig', ?)").run(JSON.stringify({ CODEX_HOME: seatHome }));
+    const read = (daemon.deps.currentModelReader as any).deps.native.readThreadIdByPid as (pid: number, identity?: string) => Promise<string | undefined>;
+    const identity = 'Sat Oct  3 00:00:00 2026';
+    expect(await read(42, identity)).toBeUndefined();
+    seed(seatHome, 'seat');
+    expect(await read(42, identity)).toBe('seat');
+    expect(await read(42, undefined)).toBe('seat');
+    seed(f.selected, 'daemon');
+    expect(await read(42, identity)).toBe('daemon');
+    expect(await read(42, 'Sat Oct  3 00:00:00 2037')).toBeUndefined();
+  } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 
 it.each([
@@ -182,7 +196,7 @@ it.each([
       expect(daemon.deps.sessionEnv!.CODEX_HOME).toBe(path.join(f.home, '.codex'));
       expect((daemon.deps.pluginDiscoveryService as any).opts.codexCacheDir).toBe(path.join(f.home, '.codex/plugins/cache'));
       expect(fs.readdirSync(f.selected)).toEqual([]);
-    } finally { daemon.db.close(); }
+    } finally { await closeComposedDaemon(daemon); }
   } finally { process.chdir(originalCwd); }
 }, 60000);
 

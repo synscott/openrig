@@ -76,7 +76,7 @@ describe("Capture CLI", () => {
         } else { res.writeHead(404).end(); }
       });
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
   });
 
@@ -87,6 +87,31 @@ describe("Capture CLI", () => {
     prog.addCommand(captureCommand(runningDeps(port)));
     return prog;
   }
+
+  it("prints a JSON error on stdout when --json is used with a stopped daemon", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const originalExitCode = process.exitCode;
+    const clientFactory = vi.fn();
+    try {
+      process.exitCode = undefined;
+      await captureCommand({
+        lifecycleDeps: { ...mockLifecycleDeps(), fetch: vi.fn(async () => { throw new Error("connection refused"); }) },
+        clientFactory,
+      }).parseAsync(["dev-impl@my-rig", "--json"], { from: "user" });
+      expect(process.exitCode).toBe(1);
+      expect(clientFactory).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(log.mock.calls[0]![0])).toMatchObject({
+        error: { fact: expect.any(String), consequence: expect.any(String), action: expect.any(String) },
+      });
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      process.exitCode = originalExitCode;
+      log.mockRestore();
+      error.mockRestore();
+    }
+  });
 
   it("capture prints pane content", async () => {
     const { logs } = await captureLogs(async () => {
@@ -185,7 +210,7 @@ describe("Capture CLI", () => {
       const { out, err } = await run(["read@my-rig", "--readable"]);
       expect(requests.at(-1)!.readable).toEqual({ width: 120, height: 40 });
       expect(out).toEqual(["line1\nline2\n"]);
-      expect(err).toEqual(["[rig capture: read@my-rig: read at 120x40; its window was then given back its size and its own window-size]"]);
+      expect(err).toEqual(["[rig capture: read@my-rig: read at 120x40; its size was put back and its window-size override was unset]"]);
     });
 
     it("says so when a web terminal took the window over meanwhile, instead of claiming a give-back", async () => {
@@ -195,7 +220,7 @@ describe("Capture CLI", () => {
 
     it("says when the size couldn't be put back, without claiming it was", async () => {
       const { err } = await run(["sizeback@my-rig", "--readable"]);
-      expect(err).toEqual(["[rig capture: sizeback@my-rig: read at 120x40; its own window-size was given back, but putting its size back failed: busy]"]);
+      expect(err).toEqual(["[rig capture: sizeback@my-rig: read at 120x40; its window-size override was unset, but putting its size back failed: busy]"]);
     });
 
     it("a readable request waits out the daemon's readable budget; other captures keep the usual wait", async () => {

@@ -1,6 +1,7 @@
 import type { AttentionRead, AttentionItem } from "@openrig/daemon/attention";
 import type { Action, FleetSnapshot, ViewState } from "../types.js";
 import { listItem, wrapDetailLines, type ContentLine } from "../detail.js";
+import { displayTime } from "../time.js";
 
 /** The bounded, confirmed-delivery or bridge-acceptance projection served by S02; no client classification. */
 export interface DeliveredHumanUpdates {
@@ -10,6 +11,8 @@ export interface DeliveredHumanUpdates {
   limit: number;
   truncated: boolean;
 }
+
+const BRIDGE_ACCEPTED_SCOPE = " · accepted by bridge";
 
 function isBridgeAcceptedUpdate(q: DeliveredHumanUpdates["items"][number]): boolean {
   return q.deliveryOutcome === "accepted" || q.deliveryReceipt.startsWith("relay-owner-notification-accepted");
@@ -38,13 +41,13 @@ export function composeHumanUpdates(attention: AttentionRead | null, updates: De
     const baseScope = projects.length === 1 ? `project ${projects[0]} (queue tag)` : "instance · project unknown";
     const item: AttentionItem = { id: `human-update:${q.qitemId}`, kind: "update", summary: q.summary || q.body.trim().split(/\r?\n/).find(Boolean) || (accepted ? "Accepted by bridge" : "Delivered update"),
       recipient: q.destinationSession, urgency: "update", unblocks: null, at: q.deliveredAt,
-      scope: accepted ? `${baseScope} · accepted by bridge` : baseScope, project: null,
+      scope: accepted ? `${baseScope}${BRIDGE_ACCEPTED_SCOPE}` : baseScope, project: null,
       source: `/api/queue/${encodeURIComponent(q.qitemId)}` };
     if (!read.items.some(current => current.id === `queue-update:${q.qitemId}`)) read.items.push(item);
     if (wanted === item.id && read.detail?.item.id !== item.id) {
       read.detailError = null;
       read.detail = { item, lines: [q.body, ...(q.humanDetail ? ["Supplemental detail:", q.humanDetail] : []),
-        `From: ${q.sourceSession}`, accepted ? `Accepted by bridge: ${q.deliveredAt}` : `Delivered: ${q.deliveredAt}`, `Delivery receipt: ${q.deliveryReceipt}`, `Queue: ${q.qitemId}`, `Evidence: ${q.evidenceRef ?? "none recorded"}`],
+        `From: ${q.sourceSession}`, `Delivery receipt: ${q.deliveryReceipt}`, `Queue: ${q.qitemId}`, `Evidence: ${q.evidenceRef ?? "none recorded"}`],
         files: q.evidenceRef?.startsWith("/") ? [{ label: "Update evidence", path: q.evidenceRef }] : [] };
     }
   }
@@ -71,7 +74,10 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
       if (d.item.recipient) lines.push({ text: `To: ${d.item.recipient}` });
       if (d.item.id.startsWith("human-update:") || d.item.id.startsWith("queue-update:")) lines.push({ text: "No action needed" });
       if (d.item.unblocks) lines.push({ text: `Unblocks: ${d.item.unblocks}` });
-      lines.push({ text: `Scope: ${d.item.scope}` }, { text: `Observed: ${d.item.at ?? "unknown"}` });
+      // Times are drawn in the person's zone (ui.timezone), as the header's are; a delivered update's time is when it was
+      // delivered or accepted by the bridge.
+      const when = !d.item.id.startsWith("human-update:") ? "Observed" : d.item.scope.endsWith(BRIDGE_ACCEPTED_SCOPE) ? "Accepted by bridge" : "Delivered";
+      lines.push({ text: `Scope: ${d.item.scope}` }, { text: `${when}: ${displayTime(d.item.at, state.timeZone)}` });
       lines.push(...questionLines(d.item).map(text => ({ text })));
       lines.push(...d.lines.map(text => ({ text })));
       for (const f of d.files) lines.push(listItem(f.label, { type: "attention-source", path: f.path }));
@@ -97,14 +103,21 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
               { type: "act", act: "answer", qitemId, verb, actorSession, questionId: q.id, optionId: o.id }));
         }
         if (verb !== "resolve" && (verb === "approve" || open.length)) {
-          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it fills the first unanswered question and closes the request)" : ""}.` });
+          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it answers the first unanswered question; the request closes once every question has an answer)" : ""}.` });
         }
       }
-      // Chat, as on the Feed card: open the asker's own terminal to answer in your own words.
+      // An open update addressed to a person can be dismissed here, as the terminal's act on their behalf. Opening it stays
+      // passive; a closed update offers nothing and shows its state.
+      if (d.item.dismiss && d.item.id.startsWith("queue-update:")) {
+        const recipient = d.item.recipient ? ` on ${d.item.recipient}'s behalf` : "";
+        lines.push(listItem(`Dismiss update as ${actingAs(read, d.item.dismiss.actorSession)}${recipient} (closes it; not approval, proof of delivery or a reply)`,
+          { type: "act", act: "answer", qitemId: d.item.id.slice("queue-update:".length), verb: "dismiss", actorSession: d.item.dismiss.actorSession }));
+      }
+      // The settings page that decides this request directly (a pairing request's Approve and Deny), opened on it.
+      if (d.item.settingsLink) lines.push(listItem(d.item.settingsLink.label, { type: "config-category", category: d.item.settingsLink.category, focus: d.item.settingsLink.focus }));
       if (d.item.asker) {
-        const view = seatViewOf(snap, d.item.asker);
-        lines.push(view ? listItem(`Chat with ${d.item.asker} (opens its terminal)`, { type: "act", act: "open-terminal", view })
-          : { text: `Chat: ${d.item.asker} isn't in this instance's loaded topology.` });
+        lines.push(askerTerminalLink(snap, d.item.asker)
+          ?? { text: `Chat: ${d.item.asker} isn't in this instance's loaded topology.` });
       }
       lines.push({ text: `Source: ${d.item.source}` });
     }
@@ -118,14 +131,15 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
       if (!items.length) lines.push({ text: state.filter ? "  No matches in the served items." : bad.some(s => kind === "action" ? s.source === "queue" : s.source !== "queue") ? "  Unknown: a required source is unavailable or partial." : "  No current items in the available source window." });
       for (const i of items) {
         lines.push(listItem(`[${i.urgency}] ${i.summary}`, { type: "attention-open", id: i.id }));
+        if (i.asker) lines.push(askerTerminalLink(snap, i.asker, 4) ?? { text: `    From: ${i.asker}` });
         if (i.recipient) lines.push({ text: `    To: ${i.recipient}` });
         if (i.humanQuestions?.length) lines.push({ text: `    Questions: ${i.humanQuestions.length}, ${unansweredCount(i)} unanswered` });
         if (i.id.startsWith("human-update:") || i.id.startsWith("queue-update:")) lines.push({ text: "    No action needed" });
         if (i.unblocks) lines.push({ text: `    Unblocks: ${i.unblocks}` });
-        lines.push({ text: `    ${i.scope} · ${i.at ?? "time unknown"}` });
+        lines.push({ text: `    ${i.scope} · ${displayTime(i.at, state.timeZone)}` });
       }
     }
-    lines.push({ text: "" }, { text: `Read at ${read.readAt}` }, ...read.sources.map(s => ({ text: `${s.source}: ${s.state} · ${s.detail}` })));
+    lines.push({ text: "" }, { text: `Read at ${displayTime(read.readAt, state.timeZone)}` }, ...read.sources.map(s => ({ text: `${s.source}: ${s.state} · ${s.detail}` })));
   }
   lines.push({ text: "" }, { text: "Viewing is not approval. Each request's detail says whether it went to Slack and where to answer it." });
   return wrapDetailLines(lines, width);
@@ -167,8 +181,13 @@ export function replyAct(read: AttentionRead | null | undefined, openId: string 
   if (!item?.answer || item.id !== openId || !item.id.startsWith("queue:") || !text.trim()) {
     return { type: "notice", message: "reply answers the open request addressed to a person: open it in the Feed, then reply <your words>." };
   }
-  return { type: "act", act: "answer", qitemId: item.id.slice("queue:".length), verb: item.answer.verb === "resolve" ? "resolve" : "answer",
-    actorSession: item.answer.actorSession, decision: text.trim() };
+  const verb = item.answer.verb === "resolve" ? "resolve" : "answer";
+  // On an ask with several questions the words answer the question the hint names (the first open one in this read), by
+  // id, so an answer that lands elsewhere meanwhile can't move them onto the next question (#3556).
+  const named = verb === "answer" && (item.humanQuestions?.length ?? 0) > 1
+    ? (item.humanQuestions ?? []).find(q => answerOf(item, q.id) == null) : undefined;
+  return { type: "act", act: "answer", qitemId: item.id.slice("queue:".length), verb,
+    actorSession: item.answer.actorSession, decision: text.trim(), ...(named ? { questionId: named.id } : {}) };
 }
 
 /** A question's recorded answer, by own key only (a question id like "constructor" isn't an answer). */
@@ -190,6 +209,11 @@ function questionLines(item: AttentionItem): string[] {
       ? `answered: ${q.options.find(o => o.id === answer)?.label ?? answer}` : `answered in their words: ${answer.text}`;
     return [`${n + 1}. ${q.question} (${state})`, `   Options: ${q.options.map(o => o.recommended ? `${o.label} (recommended)` : o.label).join(" · ")}`];
   })];
+}
+
+function askerTerminalLink(snap: FleetSnapshot, asker: string, indent = 2): ContentLine | null {
+  const view = seatViewOf(snap, asker);
+  return view ? listItem(`Chat with ${asker} (opens its terminal)`, { type: "act", act: "open-terminal", view }, indent) : null;
 }
 
 /** The terminal view of one local seat, the same view as the agents table's own `term ▸`. */

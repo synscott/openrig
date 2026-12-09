@@ -8,9 +8,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -24,6 +21,7 @@ import { confirmReleaseAtPost, QUIET_RELEASE_POLICY, runQuietRelease } from "../
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { quietCustodyBackstop, quietHoldCustody } from "../src/domain/quiet-hold-custody.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 const LATER = () => new Date(Date.now() + 2 * 3_600_000); // past every age and window threshold below
@@ -48,8 +46,7 @@ describe("custody of asks held for quiet hours", () => {
   }] });
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     prefs = { deliveryClass: "B", availability: "available" };
     useRelayBinding = false;
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: registry as never });
@@ -292,7 +289,7 @@ describe("custody of asks held for quiet hours", () => {
     expect(findingFor(await sweep(), row)).toEqual([]);
   });
 
-  it("an attempted ask kept in flight because quiet hours couldn't be read is neither held nor orphaned: it is ordinary in-flight work", async () => {
+  it("an attempted ask whose quiet hours can't be read at its replay posts, saying so: it's neither held nor orphaned", async () => {
     const row = await ask();
     const w = wire();
     failPosts = true; // attempted, nothing reached Slack
@@ -304,13 +301,14 @@ describe("custody of asks held for quiet hours", () => {
     w.stop();
     const read = vi.spyOn(HumanQuietStore.prototype, "quietStateFor").mockImplementation(() => { throw new Error("disk I/O error (test)"); });
     try {
-      wire(); // the replay can't decide, so the attempted decision stays buffered with no hold
+      wire(); // the replay: unreadable quiet hours aren't a quiet window, so it posts and says so
       await settle();
     } finally { read.mockRestore(); }
-    expect(posts).toHaveLength(0);
+    expect(posts).toHaveLength(1);
+    expect(String(posts[0]!.text)).toContain("OpenRig couldn't read your quiet hours.");
     expect(repo.listTransitions(row.qitemId).some((t) => (t.transitionNote ?? "").startsWith("delivery-decision: quiet-hold "))).toBe(false);
     expect(quietHoldCustody(db, row.qitemId)).toBeNull();
-    expect(String((repo.waitingView(row.qitemId)!.nextBackstop as { note?: string }).note ?? "")).not.toMatch(/quiet hours/);
+    expect(repo.waitingView(row.qitemId)!.nextBackstop).toMatchObject({ mechanism: "none (posted to the human; awaiting their decision)" });
   });
 
   // A failed wake on the row, so the sweep's undelivered-wake loop sees it.

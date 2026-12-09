@@ -40,7 +40,7 @@ echo "[6/6] Assembling package..."
 # build-info module into EACH package's dist (per-package generated modules;
 # the committed src/build-info.ts files stay the honest dev stubs). No
 # runtime cross-package import.
-STAMP_SEMVER="$(cd "$CLI_DIR" && node -p "require('./package.json').version")"
+STAMP_SEMVER="$(node -p "require('$CLI_DIR/package.json').version")"
 STAMP_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 # DIRTY = the BUILD INPUTS differ from the commit, not "the working dir has scratch in it".
 # Bare `git status --porcelain` counts UNTRACKED files repo-wide, so ordinary scratch
@@ -95,6 +95,10 @@ if [ -d "$DAEMON_DIR/assets" ]; then
   ' "$DAEMON_DIR/assets" "$CLI_DIR/daemon/assets"
   SUBSTANCE_SURFACE_ROOTS+=("daemon/assets")
 fi
+
+# Codex installs the openrig plugin from its own root, made here from the shared folder (the script says why, and when
+# the root goes away).
+node "$REPO_ROOT/scripts/build-codex-plugin.mjs" "$DAEMON_DIR/assets/plugins/openrig" "$CLI_DIR/daemon/assets/plugins/openrig-codex"
 
 if [ -d "$DAEMON_DIR/specs" ]; then
   # OPR.0.5.6.12 LP-7 — the specs tree is copied wholesale into the npm

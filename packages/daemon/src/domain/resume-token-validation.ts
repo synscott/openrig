@@ -9,7 +9,7 @@
 // actually resume" probe is intentionally out of scope (heavy + must not
 // mutate live state); format validation is the safe, side-effect-free floor.
 
-export type ResumeType = "claude_id" | "codex_id" | "pi_session_file" | "omp_session_file";
+export type ResumeType = "claude_id" | "codex_id" | "pi_session_file" | "omp_session_file" | "omp_tui_session_file";
 
 export interface ResumeTokenValidationOk {
   ok: true;
@@ -47,6 +47,7 @@ export function resumeTypeForRuntime(runtime: string | null): ResumeType | null 
   if (runtime === "claude-code") return "claude_id";
   if (runtime === "codex") return "codex_id";
   if (runtime === "pi") return "pi_session_file";
+  if (runtime === "omp-tui") return "omp_tui_session_file";
   if (runtime === "omp") return "omp_session_file";
   return null;
 }
@@ -64,36 +65,45 @@ function validateIdShapedToken(resumeType: ResumeType, token: string): ResumeTok
   return { ok: true, resumeType, token };
 }
 
-function validateSessionFileToken(resumeType: "pi_session_file" | "omp_session_file", token: string, platform: NodeJS.Platform): ResumeTokenValidationOk | ResumeTokenValidationErr {
-  const label = resumeType === "pi_session_file" ? "Pi" : "OMP";
+export function validateSessionFileFormat(rawToken: unknown, label = "Pi", options: { allowFormatCharacters?: boolean } = {}): { ok: true; token: string } | { ok: false; error: string } {
+  if (typeof rawToken !== "string") {
+    return { ok: false, error: `${label} session file must be a string.` };
+  }
+  const token = rawToken.trim();
   if (token.length > MAX_SESSION_FILE_LEN) {
     return { ok: false, error: `${label} session-file token is too long (max ${MAX_SESSION_FILE_LEN} characters).` };
   }
-  const windowsPath = platform === "win32" && (/^[A-Za-z]:[\\/]/.test(token) || /^\\\\[^\\]+\\[^\\]+\\/.test(token));
-  if (!token.startsWith("/") && !windowsPath) {
+  if (!token.startsWith("/")) {
     return { ok: false, error: `${label} session-file token must be an absolute path (starting with '/').` };
   }
-  if (token.split(windowsPath ? /[\\/]/ : "/").includes("..")) {
+  if (token.split("/").includes("..")) {
     return { ok: false, error: `${label} session-file token must not contain a '..' path segment.` };
   }
-  const safeWindowsPath = windowsPath && !/^\\\\[?.]\\/.test(token)
-    && /^[\p{L}\p{N}\p{M} ._/@\\-]+$/u.test(token.replace(/^[A-Za-z]:/, ""));
-  if (!(windowsPath ? safeWindowsPath : SESSION_FILE_CHARSET_RE.test(token))) {
+  // Observation-only reports retain the original spelling; ordinary launch/resume callers keep their existing floor.
+  const charset = options.allowFormatCharacters ? /^[A-Za-z0-9._/@\p{Cf}-]+$/u : SESSION_FILE_CHARSET_RE;
+  if (!charset.test(token)) {
     return {
       ok: false,
-      error: `${label} session-file token contains disallowed characters (allowed: letters, digits, '.', '_', '/', '@', '-').`,
+      error: options.allowFormatCharacters ? `${label} observation session-file token contains disallowed characters.`
+        : `${label} session-file token contains disallowed characters (allowed: letters, digits, '.', '_', '/', '@', '-').`,
     };
   }
   if (!token.endsWith(SESSION_FILE_SUFFIX)) {
     return { ok: false, error: `${label} session-file token must end with '${SESSION_FILE_SUFFIX}'.` };
   }
-  return { ok: true, resumeType, token };
+  return { ok: true, token };
+}
+
+function validateSessionFileToken(resumeType: "pi_session_file" | "omp_session_file" | "omp_tui_session_file", token: string): ResumeTokenValidationOk | ResumeTokenValidationErr {
+  const label = resumeType === "pi_session_file" ? "Pi" : "OMP";
+  const res = validateSessionFileFormat(token, label);
+  if (!res.ok) return res;
+  return { ok: true, resumeType, token: res.token };
 }
 
 export function validateResumeToken(
   runtime: string | null,
   rawToken: unknown,
-  platform: NodeJS.Platform = process.platform,
 ): ResumeTokenValidationOk | ResumeTokenValidationErr {
   const resumeType = resumeTypeForRuntime(runtime);
   if (!resumeType) {
@@ -109,8 +119,8 @@ export function validateResumeToken(
   if (token.length === 0) {
     return { ok: false, error: "Resume token is empty." };
   }
-  if (resumeType === "pi_session_file" || resumeType === "omp_session_file") {
-    return validateSessionFileToken(resumeType, token, platform);
+  if (resumeType === "pi_session_file" || resumeType === "omp_session_file" || resumeType === "omp_tui_session_file") {
+    return validateSessionFileToken(resumeType, token);
   }
   return validateIdShapedToken(resumeType, token);
 }

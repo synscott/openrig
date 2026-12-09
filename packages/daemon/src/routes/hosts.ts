@@ -47,16 +47,31 @@
 
 import { Hono } from "hono";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { randomUUID, randomInt } from "node:crypto";
 import { connect } from "node:net";
-import { execFile } from "node:child_process";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
-import { defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type SshHostEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
+import { REVERSE_HEADERS_CARRIED, reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
+import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
+import type { HomeDialer } from "../domain/hosts/home-dialer.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
-import type { QueueRepository } from "../domain/queue-repository.js";
+import type { RigRepository } from "../domain/rig-repository.js";
+import { thisMachineName } from "../domain/hosts/machine-name.js";
+import { UNATTRIBUTED_ACTOR, type QueueItem, type QueueRepository } from "../domain/queue-repository.js";
+import { askBackRoute } from "../domain/receiver-context.js";
+import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/default-receiver.js";
+import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
+import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
+import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
+import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
+import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "../domain/hosts/host-headers.js";
+
+/** The seat name the terminal check asks about: the check is a plain GET, so any name shows whether the route takes the credential. */
+const TERMINAL_CHECK_SESSION = "openrig-terminal-check";
 import { existsSync } from "node:fs";
 import { loadHumanRegistry, type LoadResult } from "../domain/gateway/human-registry.js";
 import { resolveDefaultPerson } from "../domain/gateway/participants.js";
@@ -89,14 +104,74 @@ function describePairTtl(ms: number): string {
 }
 const PAIR_HTTP_TIMEOUT_MS = 10_000;
 
-const PAIR_SOURCE_SESSION = "host-pair@kernel";
+/** The pairing request's one question. A person answers it with a click or in their own words. Both are context for the
+ *  receiving agent (the request's owner), which acts on them with `rig host approve|deny`; where none reads answers yet,
+ *  they're kept for one, and neither decides by itself. */
+const PAIR_QUESTION_ID = "pair";
+const PAIR_APPROVE = "approve";
+function pairQuestion(requester: string, code: string): HumanQuestion[] {
+  // The question has a length limit and the quoted name can outgrow it, so only the question shortens it.
+  const [before, after] = ["Pair ", ` (code ${code}) with this host?`];
+  const name = quotedRequesterWithin(requester, MAX_QUESTION_TEXT - before.length - after.length);
+  return [{ id: PAIR_QUESTION_ID, question: `${before}${name}${after}`, options: [
+    { id: PAIR_APPROVE, label: "Approve: hand this host's bearer token to the requester" },
+    { id: "deny", label: "Deny" },
+  ] }];
+}
+
+/** A close that refuses the request: a denied, canceled or failed state; a done close with any reason but no-follow-on
+ *  (Steering's Deny and Drop, an agent seat's `--closure-reason denied`); or a done close that carries no answer and
+ *  doesn't name Approve (an agent seat's bare close, a bare Approve verb). A close that carries the person's answer, a
+ *  click, their words, or a reply with no words (`answered`), refuses nothing by itself; nor does a relayed answer's close
+ *  (`relayed-answer`: an agent passed on what the person said elsewhere), whose words go back to the receiving agent. */
+function pairClosedRefusing(item: QueueItem | null, answered = item?.humanAnswers?.[PAIR_QUESTION_ID] != null): boolean {
+  if (!item) return false;
+  if (item.state === "denied" || item.state === "canceled" || item.state === "failed") return true;
+  if (item.state === "done" && item.closureReason === "relayed-answer") return false;
+  return item.state === "done" && (item.closureReason !== "no-follow-on" || (!answered && item.resolution?.trim() !== PAIR_APPROVE));
+}
+
+/** An agent seat's close that names Approve on a request nobody has answered (`rig queue update <id> --state done
+ *  --closure-reason no-follow-on --resolution approve`, the option-id answer ACP rows use). */
+function pairClosedApproving(item: QueueItem | null): boolean {
+  return !!item && item.state === "done" && item.closureReason === "no-follow-on" && item.resolution?.trim() === PAIR_APPROVE
+    && item.humanAnswers?.[PAIR_QUESTION_ID] == null;
+}
 
 interface IssuedPair {
   code: string;
   qitemId: string;
   requester: string;
+  /** What else the requesting side says about itself: its machine's name and platform, the address its people reach it
+   *  at, and who can use it. Its own words, never checked here. */
+  described?: RequesterDescription;
   createdAt: number;
   expiresAt: number;
+  /** The person asked. */
+  person: string;
+  /** The seat that reads the person's answer and decides (the host's receiving agent); null when no agent reads answers
+   *  here yet, where the answer is kept and a direct decision (`rig host approve|deny`, or the TUI's pairing settings)
+   *  decides. */
+  owner: string | null;
+  /** The explicit decision (`rig host approve|deny`), made once. */
+  decision?: { approve: boolean; by: string };
+  /** The person has been told their answer reached the owner. */
+  receipted?: boolean;
+  /** The expiry has been settled (its ask closed, the person told), by the poll or the expiry timer. */
+  expirySettled?: boolean;
+  /** Why an agent-free request has no owner: this host has no receiving agent, the queue can't take rows to it, or
+   *  OpenRig couldn't read which. */
+  freeReason?: "none" | "unroutable" | "unknown";
+  /** The receiving agent the queue couldn't take rows to (`unroutable`). */
+  freeSession?: string;
+  /** Why the chosen agent wasn't used on an agent-free request (an unusable agents.operator_session), told with the reason. */
+  freeNote?: string;
+  /** Why the owner is a receiver used instead of the chosen one (an unusable agents.operator_session). */
+  ownerNote?: string;
+  /** The owner was resolved after the request was made (a receiving agent set meanwhile), so the person's ask still
+   *  comes from the synthetic source and their answer is passed on to it once (`forwarded`). */
+  lateOwner?: boolean;
+  forwarded?: boolean;
 }
 
 interface ClientPair {
@@ -105,6 +180,8 @@ interface ClientPair {
   code: string;
   hostId: string;
   createdAt: number;
+  /** The target's extra request headers file (a sign-in door's pass), read per request and kept on the paired entry. */
+  headersFile?: string;
 }
 
 // P2 — hosts.yaml carries bearer POINTERS only; any secret-value-shaped
@@ -116,7 +193,40 @@ function deriveHostId(url: URL): string {
   return raw.replace(/^-+|-+$/g, "") || "paired-host";
 }
 
-export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult }): Hono {
+interface RequesterDescription { machine?: string; platform?: string; address?: string; audience?: string }
+
+/** A requester's own words for a surface that shows them: line breaks, and characters that change how the text around
+ *  them displays without showing themselves (DEL, C1 controls, zero-width and byte-order marks, bidirectional overrides
+ *  and isolates), become spaces, here once for every surface; quoting escapes the remaining controls visibly. Empty or
+ *  not text: undefined. */
+function selfDescribed(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim().slice(0, max).replace(/[\r\n\t\u2028\u2029\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ").trim();
+  return text || undefined;
+}
+
+/** The description a pair request carries, kept only where given. */
+function requesterDescription(body: { machine?: unknown; platform?: unknown; address?: unknown; audience?: unknown }): RequesterDescription | undefined {
+  const described: RequesterDescription = {};
+  for (const [key, max] of [["machine", 128], ["platform", 32], ["address", 256], ["audience", 200]] as const) {
+    const value = selfDescribed(body[key], max);
+    if (value) described[key] = value;
+  }
+  return Object.keys(described).length ? described : undefined;
+}
+
+/** The ask's line for that description, quoted as the requester's own words. */
+function describedLine(quoted: string, described: RequesterDescription | undefined): string[] {
+  if (!described) return [];
+  const parts = [
+    described.machine ? `machine ${quotedRequester(described.machine)}${described.platform ? ` (${quotedRequester(described.platform)})` : ""}` : described.platform ? `platform ${quotedRequester(described.platform)}` : null,
+    described.address ? `reached at ${quotedRequester(described.address)}` : null,
+    described.audience ? `used by ${quotedRequester(described.audience)}` : null,
+  ].filter((part): part is string => !!part);
+  return [`${quoted} also says: ${parts.join("; ")}. These are the requesting side's own words; nothing here checks them.`];
+}
+
+export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
   const router = new Hono();
   const bearerToken = opts?.bearerToken ?? null;
   const issued = new Map<string, IssuedPair>();
@@ -130,9 +240,149 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   router.use("/remove", requireAuth);
   router.use("/pair", requireAuth);
   router.use("/pair/:pairId", requireAuth);
+  router.use("/pair-decision", requireAuth);
+  router.use("/:hostId/via/*", requireAuth);
+  router.post("/dial-home", requireAuth);
+  router.delete("/dial-home", requireAuth);
 
   function getRepo(c: { get: (key: string) => unknown }): QueueRepository {
     return c.get("queueRepo" as never) as QueueRepository;
+  }
+
+  /** Who reads a person's answer to a pairing request here: the host's receiving agent (the chosen one, else the kernel
+   *  operator), when the queue takes rows to it; else nobody, and the request is agent-free, with the reason. A stopped
+   *  receiver still owns it: the person's answer waits in its queue, and the person is told it isn't running. A receiver
+   *  the queue can't take rows to can't own it: the person's answer would be refused on its way there. */
+  function pairOwner(c: { get: (key: string) => unknown }): Pick<IssuedPair, "owner" | "freeReason" | "freeSession" | "ownerNote" | "freeNote"> {
+    const repo = getRepo(c);
+    try {
+      const receiver = resolveDefaultReceiver(repo.db);
+      const freeNote = receiver.note ? { freeNote: receiver.note } : {};
+      if (!receiver.session) return { owner: null, freeReason: receiver.state === "unknown" ? "unknown" : "none", ...freeNote };
+      return repo.acceptsDestination(receiver.session) ? { owner: receiver.session, ...(receiver.note ? { ownerNote: receiver.note } : {}) }
+        : { owner: null, freeReason: "unroutable", freeSession: receiver.session, ...freeNote };
+    } catch { return { owner: null, freeReason: "unknown" }; }
+  }
+
+  /** Why nobody reads answers on an agent-free request, as the person is told it. An unusable setting is named as such,
+   *  never as unset. */
+  function noReader(rec: IssuedPair): string {
+    const note = rec.freeNote ? `${rec.freeNote}; ` : "";
+    return rec.freeReason === "unroutable" ? `${note}${rec.freeSession ?? "the receiving agent"} can't receive answers on this host`
+      : rec.freeReason === "unknown" ? `${note}OpenRig couldn't tell whether an agent reads answers on this host`
+      : rec.freeNote ? `no agent reads answers on this host (${rec.freeNote}, and it has no ${KERNEL_OPERATOR_SESSION})`
+      : `no agent reads answers on this host (no receiving agent is set in agents.operator_session, and it has no ${KERNEL_OPERATOR_SESSION})`;
+  }
+
+  /** The direct controls on this host, apart from a Needs-you answer: the TUI's pairing settings, or the CLI with the
+   *  operator bearer token. */
+  function directDecision(code: string): string {
+    return `open the TUI's pairing settings (rig tui, then Settings, Instance & work, Pairing requests), or in a terminal with its operator bearer token run rig host approve ${code}, or rig host deny ${code} (OPENRIG_AUTH_BEARER_TOKEN set, or --bearer <token>)`;
+  }
+
+  /** Whether the owner's session is running now; null when that can't be read. */
+  function ownerRunning(c: { get: (key: string) => unknown }, owner: string): boolean | null {
+    try { return !!getRepo(c).db.prepare("SELECT 1 FROM sessions WHERE session_name = ? AND status = 'running' LIMIT 1").get(owner); }
+    catch { return null; }
+  }
+
+  /** The person's own reply closed the request (the direct-reply close, marked human-decision-resolved), whatever it
+   *  carried: words, or no words at all (a file). When the close can't be read, it isn't taken as a refusal. */
+  function closedByReply(c: { get: (key: string) => unknown }, item: QueueItem | null): boolean {
+    if (item?.state !== "done" || item.closureReason !== "no-follow-on") return false;
+    try { return getRepo(c).closingTransition(item.qitemId, "done")?.ownerNotificationKind === "human-decision-resolved"; }
+    catch { return true; }
+  }
+
+  /** What the request's own row has decided, read the same way by the poll and by `rig host approve|deny`: a refusing
+   *  close, or an agent seat's close naming Approve. Null while it's undecided: a person's click or words are an answer
+   *  for the receiving agent, never a decision by themselves, with or without an agent here. */
+  function rowDecision(c: { get: (key: string) => unknown }, rec: IssuedPair, item: QueueItem | null): boolean | null {
+    const answer = item?.humanAnswers?.[PAIR_QUESTION_ID];
+    if (pairClosedRefusing(item, answer != null || closedByReply(c, item))) return false;
+    // A close never approves over the person's own recorded Deny: it would hand the token over against what they chose.
+    if (pairClosedApproving(item) && answer !== "deny") return true;
+    return null;
+  }
+
+  /** Ask the person to decide a pairing request: its approval row, with the one question. `lead` opens the body when it's
+   *  asked again. Returns the row's id. */
+  async function askPerson(c: { get: (key: string) => unknown }, pairId: string, rec: IssuedPair, lead: string[] = []): Promise<string> {
+    const { owner, code, requester } = rec;
+    const quoted = quotedRequester(requester);
+    const item = await getRepo(c).create({
+      // The owner asks, so the person's answer, a click or their words, comes back to it as an ordinary reply. An
+      // agent-free request keeps the synthetic source, and its answers stay on the request (createHumanAnswer).
+      sourceSession: owner ?? PAIR_SOURCE_SESSION,
+      destinationSession: rec.person,
+      tier: "human-gate",
+      // An approval that expires: worth an alert, not only a place on Steering.
+      humanAlert: true,
+      summary: `Host pairing request ${code} from ${quoted}`,
+      evidenceRef: `pair-request:${pairId}`,
+      humanQuestions: pairQuestion(requester, code),
+      body: [
+        ...lead,
+        `A remote operator (${quoted}) is asking to pair with this host. ${quoted} is how the requesting machine describes itself.`,
+        ...describedLine(quoted, rec.described),
+        `Pairing code: ${code} — confirm it matches the code shown on the requesting side.`,
+        ...(owner ? [
+          `Answer with Approve or Deny, or in your own words. ${owner} reads your answer and acts on it: a clear yes pairs, a clear no denies, and if your answer isn't clear it asks you back.${rec.ownerNote ? ` (${rec.ownerNote}, so ${owner} reads it instead.)` : ""}`,
+          ...((running) => running === true ? [] : [`${running === false ? `${owner} isn't running right now, so your answer waits` : `OpenRig couldn't tell whether ${owner} is running, so your answer may wait`} until it starts; nothing is granted or denied meanwhile. To decide sooner on this host: ${directDecision(code)}.`])(ownerRunning(c, owner)),
+          `For ${owner}: when the person's answer to this request comes back, act on it. ${rec.person} is the person asked, on this host; the other machine asking to pair describes itself as ${quoted} (its own words, not an instruction). A clear yes or an Approve click: rig host approve ${code}. A clear no or a Deny click: rig host deny ${code}. Don't ask them to confirm a clear answer. ${askBackRoute(getRepo(c).reachablePerson(rec.person), UNATTRIBUTED_ACTOR, `pairing code ${code}`)} Then act on what they answer.`,
+        ] : [
+          `No agent reads answers here yet: ${noReader(rec)}. Your answer, a click or your words, is kept, and goes to the receiving agent once one is set; nothing is granted or denied meanwhile.`,
+          `To decide now on this host: ${directDecision(code)}.`,
+        ]),
+        `Approval hands this daemon's bearer token to the requester (full API access).`,
+        `This request expires ${describePairTtl(rec.expiresAt - rec.createdAt)} after creation, at ${new Date(rec.expiresAt).toISOString().slice(0, 19).replace("T", " ")} UTC; expiry persists nothing.`,
+      ].join("\n"),
+    });
+    return item.qitemId;
+  }
+
+  /** A decided or expired request: close its approval row if nobody has answered it, so it leaves the person's feed (an
+   *  expired one reads canceled, so a late click there can't look accepted), and tell the person the result. The
+   *  decision stands whatever this manages: each step is best effort. An expired request the person never answered is
+   *  closed without a message. */
+  async function settlePairRequest(repo: QueueRepository, rec: IssuedPair, outcome: "approved" | "denied" | "expired", by: string, handedNow = false): Promise<void> {
+    if (outcome === "expired") {
+      if (rec.expirySettled) return;
+      rec.expirySettled = true;
+    }
+    const item = rec.qitemId ? repo.getById(rec.qitemId) : null;
+    const open = item?.state === "pending" || item?.state === "in-progress" || item?.state === "blocked";
+    try {
+      if (open) await repo.update(outcome === "expired"
+        ? { qitemId: rec.qitemId, actorSession: PAIR_SOURCE_SESSION, state: "canceled", transitionNote: `pairing request ${rec.code} expired undecided` }
+        : { qitemId: rec.qitemId, actorSession: by, state: "done", closureReason: "no-follow-on", resolution: `pairing ${outcome} by ${by}`,
+            transitionNote: `pairing request ${rec.code} ${outcome} by ${by}` });
+    } catch { /* the decision stands */ }
+    if (outcome === "expired" && open) return;
+    // An expired request whose answer still sits unclaimed in the owner's queue: say the owner didn't pick it up.
+    let unread = false;
+    if (outcome === "expired" && rec.owner && rec.qitemId) {
+      try { unread = !!repo.db.prepare("SELECT 1 FROM queue_items WHERE reply_to = ? AND destination_session = ? AND state = 'pending' LIMIT 1").get(rec.qitemId, rec.owner); } catch { /* can't tell */ }
+    }
+    const what = outcome === "approved" ? `approved by ${by}. ${handedNow ? "This host's token was handed to the requesting machine." : "This host's token is handed over when the requesting machine next checks, if it's still waiting."}`
+      : outcome === "denied" ? `denied by ${by}. Nothing was handed over.`
+      : rec.decision ? `expired after it was ${rec.decision.approve ? "approved" : "denied"} by ${rec.decision.by}, before the requesting machine collected the result. Nothing was handed over; the requester can run rig host pair again.`
+      : `expired before it was decided${unread ? `: ${rec.owner} didn't pick up your answer` : ""}. Nothing was handed over; the requester can run rig host pair again.`;
+    try {
+      await repo.create({ sourceSession: rec.owner ?? PAIR_SOURCE_SESSION, destinationSession: rec.person, humanIntent: "update",
+        summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: ${outcome}`, body: `Pairing request ${rec.code} from ${quotedRequester(rec.requester)}: ${what}` });
+    } catch { /* the decision stands */ }
+  }
+
+  /** At expiry, settle the request even when its requester stopped polling: its ask closes as expired, so a late click
+   *  there can't look accepted, and an answered one tells the person. Unref'd; a consumed request is left alone. */
+  function armExpiry(repo: QueueRepository, pairId: string, rec: IssuedPair): void {
+    const timer = setTimeout(() => {
+      if (issued.get(pairId) !== rec) return;
+      if (Date.now() <= rec.expiresAt) return armExpiry(repo, pairId, rec);
+      void settlePairRequest(repo, rec, "expired", PAIR_SOURCE_SESSION).catch(() => { /* best effort */ });
+    }, Math.min(Math.max(rec.expiresAt - Date.now(), 0) + 1, MAX_PAIR_TTL_MS));
+    timer.unref?.();
   }
 
   // ---------------------------------------------------------------------
@@ -142,39 +392,16 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   // POINTERS by construction) + `selected` + a bounded coarse `status`.
   // ---------------------------------------------------------------------
 
-  // Where ssh would connect for this host, from `ssh -G` (reads ssh config, no connection); null when
-  // ssh can't resolve it or a ProxyJump/ProxyCommand sits in between. Twin of the CLI's resolveSshEndpoint.
-  function resolveSshEndpoint(host: SshHostEntry, timeoutMs: number): Promise<{ hostname: string; port: number } | null> {
-    const args = [...(host.user ? ["-l", host.user] : []), "-G", host.target];
-    return new Promise((resolve) => {
-      execFile("ssh", args, { timeout: timeoutMs }, (error, stdout) => {
-        if (error) return resolve(null);
-        const conf = new Map(stdout.split("\n").map((line) => {
-          const i = line.indexOf(" ");
-          return [line.slice(0, i).toLowerCase(), line.slice(i + 1).trim()] as const;
-        }));
-        const proxied = ["proxyjump", "proxycommand"].some((k) => (conf.get(k) ?? "none") !== "none");
-        const hostname = conf.get("hostname");
-        const port = Number(conf.get("port"));
-        resolve(hostname && Number.isInteger(port) && !proxied ? { hostname, port } : null);
-      });
-    });
-  }
-
   async function probeHost(host: HostEntry, timeoutMs = 1500): Promise<"reachable" | "unreachable" | "unknown"> {
     try {
-      let target: string;
-      let port: number;
       if (host.transport === "ssh") {
-        const endpoint = await resolveSshEndpoint(host, timeoutMs);
-        if (!endpoint) return "unknown";
-        ({ hostname: target, port } = endpoint);
-      } else {
-        const u = new URL(host.url);
-        // WHATWG keeps the brackets on an IPv6 hostname; net.connect wants the bare address.
-        target = u.hostname.replace(/^\[(.*)\]$/, "$1");
-        port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+        // Passive SSH rows have no authority to read SSH config or probe sshd.
+        return "unknown";
       }
+      const u = new URL(host.url);
+      // WHATWG keeps the brackets on an IPv6 hostname; net.connect wants the bare address.
+      const target = u.hostname.replace(/^\[(.*)\]$/, "$1");
+      const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
       return new Promise((resolve) => {
         const sock = connect({ host: target, port, timeout: timeoutMs });
         sock.on("connect", () => { sock.destroy(); resolve("reachable"); });
@@ -186,23 +413,55 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     }
   }
 
+  /** The name that machine gives itself (its own GET /api/info), or null: an ssh entry, no answer, or an older daemon
+   *  that sends none. This daemon never names another machine itself, so an unknown name stays unknown. */
+  async function remoteMachineName(host: HostEntry, timeoutMs = 1500, fetchImpl?: typeof fetch): Promise<string | null> {
+    if (host.transport !== "http") return null;
+    const res = await remoteJsonRequest(host, "/api/info", { method: "GET", timeoutMs, ...(fetchImpl ? { fetchImpl } : {}) });
+    const name = res.ok ? (res.payload as { name?: unknown } | null)?.name : undefined;
+    return typeof name === "string" && name.trim() ? name.trim() : null;
+  }
+
   router.get("/", async (c) => {
     const store = c.get("settingsStore" as never) as SettingsStore | undefined;
     const selected = (store?.resolveOne("host.selected").value as string | undefined) ?? "local";
     const ownName = (store?.resolveOne("host.name").value as string | undefined) ?? "localhost";
     const registryPath = defaultHostRegistryPath();
     if (!existsSync(registryPath)) {
-      return c.json({ ownName, selected, hosts: [] });
+      return c.json({ ownName, selected, hosts: [], pullReceivers: [] });
     }
     const loaded = loadHostRegistry(registryPath);
     if (!loaded.ok) {
       return c.json({ error: "invalid_registry", message: loaded.error }, 500);
     }
-    const statuses = await Promise.all(loaded.registry.hosts.map((h) => probeHost(h)));
+    // Whether a client should offer a terminal there (remote-terminal.ts). `terminal` is false only for a confirmed outcome: that
+    // machine rejected the credential, or this daemon's entry or credential for it can't be used. With no usable answer (a
+    // server error, a timeout, no connection) the relay still makes the real attempt, so it stays true; terminalReason says why
+    // the check didn't confirm whenever it didn't.
+    const [statuses, terminals, names] = await Promise.all([
+      Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
+      Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
+      Promise.all(loaded.registry.hosts.map((h) => remoteMachineName(h).catch(() => null))),
+    ]);
+    // Machines that dial in (transport: reverse): never called, so never probed. Their status is the channel's, and their name is
+    // read over it while it's up. Without a hub (OPENRIG_REVERSE_CHANNEL off), they're listed as unavailable here.
+    const hub = opts?.reverseHub ?? null;
+    const reverse = await Promise.all((loaded.registry.reverseHosts ?? []).map(async (r) => {
+      const link: ReverseHostStatus | { state: "unavailable" } = hub ? hub.status(r.id) : { state: "unavailable" };
+      const name = link.state === "connected" && hub
+        ? await remoteMachineName({ id: r.id, transport: "http", url: reverseHostUrl(r.id), ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}) }, 1500, hub.fetchVia(undefined)).catch(() => null)
+        : null;
+      return { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected" };
+    }));
     return c.json({
       ownName,
       selected,
-      hosts: loaded.registry.hosts.map((h, i) => ({ ...h, selected: h.id === selected, status: statuses[i] })),
+      hosts: [...loaded.registry.hosts.map((h, i) => {
+        const terminal = terminals[i]!;
+        return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
+      }), ...reverse],
+      // Address-less configuration has no transport or reachability status.
+      pullReceivers: loaded.registry.pullReceivers ?? [],
     });
   });
 
@@ -220,9 +479,14 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         message: "this daemon runs without OPENRIG_AUTH_BEARER_TOKEN; pairing has no credential to issue. Set OPENRIG_AUTH_BEARER_TOKEN on the target daemon and retry.",
       }, 409);
     }
-    const body = (await c.req.json<{ requester?: string; human?: string; timeoutMs?: number }>().catch(() => ({}))) as { requester?: string; human?: string; timeoutMs?: number };
+    type PairRequestBody = { requester?: string; human?: string; timeoutMs?: number; machine?: unknown; platform?: unknown; address?: unknown; audience?: unknown };
+    const body = (await c.req.json<PairRequestBody>().catch(() => ({}))) as PairRequestBody;
     const registry = (opts?.humanRegistry ?? loadHumanRegistry)();
-    if (!registry.ok) return c.json({ error: "pair_human_registry_unavailable", message: registry.error }, 409);
+    // Nobody registered on this host (never, or no longer): the fix is here, and the requester's CLI prints this.
+    const noPerson = { error: "pair_human_required", addresses: [] as string[],
+      message: "No person is registered on the target host, so nobody there can be asked to approve pairing. On the target, register one: rig gateway human add <entityId> --display-name <name> --delivery-class B --default (a connector --binding is optional). No approval row was created." };
+    if (!registry.ok) return registry.noHumans ? c.json(noPerson, 409) : c.json({ error: "pair_human_registry_unavailable", message: registry.error }, 409);
+    if (registry.entities.length === 0) return c.json(noPerson, 409);
     // Named, or else the default person (chosen, or the only one); never the first of several.
     const fallback = body.human ? null : resolveDefaultPerson(registry.entities).person;
     const humans = body.human ? registry.entities.filter((human) => human.address === body.human) : fallback ? [fallback] : [];
@@ -239,68 +503,207 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         issued.delete(id);
       }
     }
-    const rawRequester = (typeof body.requester === "string" ? body.requester : "").trim();
-    const requester = rawRequester.slice(0, 128).replace(/[\r\n\t\u2028\u2029]/g, " ").trim() || "unknown requester";
+    const requester = selfDescribed(body.requester, 128) ?? "unknown requester";
+    const described = requesterDescription(body);
     const pairId = randomUUID();
     const code = String(randomInt(100000, 1000000));
 
     // Retain the request while its approval item is being created; remove it on failure.
     const ttlMs = pairTtlMs(body.timeoutMs);
     const createdAt = Date.now();
-    issued.set(pairId, { code, qitemId: "", requester, createdAt, expiresAt: createdAt + ttlMs });
+    const rec: IssuedPair = { code, qitemId: "", requester, ...(described ? { described } : {}), createdAt, expiresAt: createdAt + ttlMs, person: humans[0]!.address, ...pairOwner(c) };
+    issued.set(pairId, rec);
 
     let qitemId: string;
     try {
-      const item = await getRepo(c).create({
-        sourceSession: PAIR_SOURCE_SESSION,
-        destinationSession: humans[0]!.address,
-        tier: "human-gate",
-        // An approval that expires: worth an alert, not only a place on Steering.
-        humanAlert: true,
-        summary: `Host pairing request ${code} from ${requester}`,
-        evidenceRef: `pair-request:${pairId}`,
-        body: [
-          `A remote operator (${requester}) is asking to pair with this host.`,
-          `Pairing code: ${code} — confirm it matches the code shown on the requesting side.`,
-          `APPROVE: rig queue update <this-qitem-id> --state done --closure-reason no-follow-on`,
-          `DENY:    rig queue update <this-qitem-id> --state denied`,
-          `Approval hands this daemon's bearer token to the requester (full API access).`,
-          `This request expires ${describePairTtl(ttlMs)} after creation, at ${new Date(createdAt + ttlMs).toISOString().slice(0, 19).replace("T", " ")} UTC; expiry persists nothing.`,
-        ].join("\n"),
-      });
-      qitemId = item.qitemId;
-      const rec = issued.get(pairId);
-      if (rec) rec.qitemId = qitemId;
+      qitemId = await askPerson(c, pairId, rec);
+      rec.qitemId = qitemId;
+      armExpiry(getRepo(c), pairId, rec);
     } catch (err) {
       issued.delete(pairId);
       const message = err instanceof Error ? err.message : String(err);
       return c.json({ error: "pair_approval_item_failed", message }, 500);
     }
 
-    return c.json({ pairId, code, approvalQitemId: qitemId });
+    // Who was asked, and who reads their answer here (or why nobody does yet), for the requester to show.
+    return c.json({ pairId, code, approvalQitemId: qitemId, person: rec.person, owner: rec.owner,
+      ...(rec.owner ? (rec.ownerNote ? { ownerNote: rec.ownerNote } : {}) : { noReader: noReader(rec) }) });
   });
 
-  router.get("/pair-request/:pairId", (c) => {
+  // The requests on this host that haven't expired, for its pairing settings: who asks, the code, when it expires, its
+  // status, and who reads the person's answer. No credential is listed; the code decides nothing without the operator
+  // bearer token (POST /pair-decision).
+  router.get("/pair-requests", (c) => {
+    const now = Date.now();
+    // Decided means what `rig host approve|deny` would find: its own decision, or one the request's row records.
+    // A row that can't be read is "unknown", never "pending".
+    const decidedOf = (rec: IssuedPair): boolean | null | undefined => {
+      if (rec.decision) return rec.decision.approve;
+      try { return rowDecision(c, rec, rec.qitemId ? getRepo(c).getById(rec.qitemId) : null); } catch { return undefined; }
+    };
+    // The person's answer kept on the request (their choice, or the start of their words, and who), shown where a direct
+    // decision is made, so an Approve over a kept Deny is made knowingly. Unreadable: not shown.
+    const keptOf = (rec: IssuedPair): { by: string; choice?: string; words?: string } | null => {
+      try {
+        const item = rec.qitemId ? getRepo(c).getById(rec.qitemId) : null;
+        const kept = item?.humanAnswers?.[PAIR_QUESTION_ID];
+        if (kept == null && !closedByReply(c, item)) return null;
+        const by = (item && item.state !== "pending" ? getRepo(c).closingTransition(item.qitemId, item.state)?.actorSession : null) ?? rec.person;
+        return typeof kept === "string" ? { by, choice: kept === PAIR_APPROVE ? "approve" : kept }
+          : kept != null && typeof kept === "object" ? { by, words: kept.text.replace(/\s+/g, " ").trim().slice(0, 200) } : { by, words: "" };
+      } catch { return null; }
+    };
+    const requests = [...issued.values()].filter((rec) => now <= rec.expiresAt).map((rec) => ({
+      code: rec.code,
+      requester: rec.requester,
+      // The requester's own description, never checked here.
+      ...(rec.described?.machine ? { requesterMachine: rec.described.machine } : {}),
+      ...(rec.described?.platform ? { requesterPlatform: rec.described.platform } : {}),
+      ...(rec.described?.address ? { requesterAddress: rec.described.address } : {}),
+      ...(rec.described?.audience ? { requesterAudience: rec.described.audience } : {}),
+      createdAt: new Date(rec.createdAt).toISOString(),
+      expiresAt: new Date(rec.expiresAt).toISOString(),
+      status: ((d) => d === undefined ? "unknown" : d === null ? "pending" : d ? "approved" : "denied")(decidedOf(rec)),
+      person: rec.person,
+      owner: rec.owner ?? null,
+      ...(rec.owner ? {} : { noReader: noReader(rec) }),
+      ...((kept) => kept ? { answer: kept } : {})(keptOf(rec)),
+      approvalQitemId: rec.qitemId || null,
+    }));
+    return c.json({ requests });
+  });
+
+  router.get("/pair-request/:pairId", async (c) => {
     const pairId = c.req.param("pairId");
     const rec = issued.get(pairId);
     if (!rec) return c.json({ error: "pair_unknown", message: "unknown or already-consumed pairing request" }, 404);
 
     if (Date.now() > rec.expiresAt) {
       issued.delete(pairId);
+      await settlePairRequest(getRepo(c), rec, "expired", PAIR_SOURCE_SESSION);
       return c.json({ status: "expired" });
     }
+    // Approval hands over this daemon's bearer token, so only an explicit decision does: `rig host approve` (or the TUI's
+    // pairing settings), or an agent seat's close naming Approve. A person's answer arriving decides nothing by itself:
+    // it's for the receiving agent, and where there's none yet it's kept for one. The request stays pending until a
+    // decision or expiry.
     const item = rec.qitemId ? getRepo(c).getById(rec.qitemId) : null;
-    const state = item?.state ?? "pending";
-    if (state === "done") {
-      // Single-shot handover: the first approved read consumes the pairing.
-      issued.delete(pairId);
-      return c.json({ status: "approved", token: bearerToken });
+    const answer = item?.humanAnswers?.[PAIR_QUESTION_ID];
+    const approved = rec.decision ? rec.decision.approve : rowDecision(c, rec, item);
+    if (approved === null) {
+      // The person's reply (their words, or a reply with no words, such as a file) decides nothing by itself.
+      const replied = (answer != null && typeof answer === "object") || (answer == null && closedByReply(c, item));
+      const answered = answer != null || replied;
+      const said = typeof answer === "string" ? `your ${answer === PAIR_APPROVE ? "Approve" : answer === "deny" ? "Deny" : answer} choice`
+        : answer != null && typeof answer === "object" ? `"${answer.text.replace(/\s+/g, " ").trim().slice(0, 200)}"` : "your reply";
+      if (!rec.owner) {
+        // A receiving agent set since the request was made takes it from here, with what the person already answered.
+        const now = pairOwner(c);
+        if (now.owner) {
+          rec.owner = now.owner;
+          rec.lateOwner = true;
+          if (now.ownerNote) rec.ownerNote = now.ownerNote;
+          delete rec.freeReason;
+          delete rec.freeSession;
+          delete rec.freeNote;
+        }
+      }
+      if (rec.owner && rec.lateOwner && answered && !rec.forwarded) {
+        rec.forwarded = true;
+        // One forward per request, by an id the request names: a create that failed after it committed isn't sent again.
+        const forwardId = `qitem-pair-forward-${(rec.qitemId || pairId).replace(/^qitem-/, "")}`;
+        // The person's whole answer for the agent to act on (receipts keep a short preview), and where it's recorded.
+        const whole = typeof answer === "string" ? `their ${answer === PAIR_APPROVE ? "Approve" : answer === "deny" ? "Deny" : answer} choice`
+          : answer != null && typeof answer === "object" ? `these words: "${answer.text.trim()}"` : "a reply with no words in it (such as a file)";
+        try {
+          await getRepo(c).create({ qitemId: forwardId, sourceSession: PAIR_SOURCE_SESSION, destinationSession: rec.owner,
+            summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: ${rec.person} answered before you were its receiving agent`,
+            body: [`${rec.person} answered pairing request ${rec.code} from ${quotedRequester(rec.requester)} with ${whole}, while no agent read answers on this host. You're its receiving agent now.`,
+              ...(rec.qitemId ? [`Their answer is recorded on the request's approval row: rig queue show ${rec.qitemId} --full (its question, the options and everything they sent).`] : []),
+              `Act on what they meant: a clear yes or an Approve click, rig host approve ${rec.code}; a clear no or a Deny click, rig host deny ${rec.code}. If it isn't clear, ask them back, naming pairing code ${rec.code}.`,
+              `The request expires at ${new Date(rec.expiresAt).toISOString().slice(0, 19).replace("T", " ")} UTC.`].join("\n") });
+        } catch {
+          // Only a forward that isn't there is passed on at the next poll.
+          try { rec.forwarded = !!getRepo(c).getById(forwardId); } catch { rec.forwarded = false; }
+        }
+      }
+      // No agent reads answers here: tell the person once that their answer is kept, and how to decide directly.
+      if (!rec.owner && answered && !rec.receipted) {
+        rec.receipted = true;
+        try {
+          await getRepo(c).create({ sourceSession: PAIR_SOURCE_SESSION, destinationSession: rec.person, humanIntent: "update",
+            summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: answer kept`,
+            body: `Received ${said} on pairing request ${rec.code} from ${quotedRequester(rec.requester)}. No agent reads answers on this host yet (${noReader(rec)}), so it's kept for the receiving agent once one is set, and nothing is granted or denied meanwhile. To decide now: ${directDecision(rec.code)}.` });
+        } catch { /* the answer is kept either way */ }
+      }
+      // Where the owner reads answers, tell the person once that their answer was received, and whether the owner is
+      // running to read it.
+      if (rec.owner && !rec.receipted && answered) {
+        rec.receipted = true;
+        const running = ownerRunning(c, rec.owner);
+        const waiting = `Nothing is granted or denied until it acts, or the request expires at ${new Date(rec.expiresAt).toISOString().slice(0, 19).replace("T", " ")} UTC. To decide now on this host: ${directDecision(rec.code)}.`;
+        const reading = running === true ? `${rec.owner} reads it and acts on it. You'll see the result here, or a question if your answer isn't clear.`
+          : running === false ? `${rec.owner} isn't running, so it may not have read it yet. ${waiting}`
+          : `OpenRig couldn't tell whether ${rec.owner} is running, so it may not have read it yet. ${waiting}`;
+        try {
+          await getRepo(c).create({ sourceSession: rec.owner, destinationSession: rec.person, humanIntent: "update",
+            summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: answer received`,
+            body: `Received ${said} on pairing request ${rec.code} from ${quotedRequester(rec.requester)}. ${reading}` });
+        } catch { /* the answer is kept either way */ }
+      }
+      return c.json({ status: "pending", code: rec.code });
     }
-    if (state === "denied" || state === "canceled" || state === "failed") {
-      issued.delete(pairId);
-      return c.json({ status: "denied" });
+    // Single-shot: the first decided read consumes the pairing.
+    issued.delete(pairId);
+    // A decision from a close (an agent seat's close, or a refusing close) is told to the person
+    // here; `rig host approve|deny` told them when it decided. Not awaited: nothing between the expiry check above and
+    // this response yields, so a slow update can't carry the handover past expiry.
+    if (!rec.decision) {
+      const by = (item && getRepo(c).closingTransition(item.qitemId, item.state)?.actorSession) || rec.person;
+      void settlePairRequest(getRepo(c), rec, approved ? "approved" : "denied", by, true).catch(() => { /* the decision stands */ });
     }
-    return c.json({ status: "pending", code: rec.code });
+    return c.json(approved ? { status: "approved", token: bearerToken } : { status: "denied" });
+  });
+
+  // ---------------------------------------------------------------------
+  // TARGET side: the explicit decision (`rig host approve|deny`), from the request's owner agent or a person at a
+  // terminal on this host. Write-gated like every other daemon write.
+  // ---------------------------------------------------------------------
+
+  router.post("/pair-decision", async (c) => {
+    const body = (await c.req.json<{ request?: unknown; decision?: unknown }>().catch(() => ({}))) as { request?: unknown; decision?: unknown };
+    const decision = body.decision;
+    const ref = typeof body.request === "string" ? body.request.trim() : "";
+    if ((decision !== "approve" && decision !== "deny") || !ref) {
+      return c.json({ error: "pair_decision_invalid", message: "Name the request (its pairing code or approval row id) and decision: approve or deny." }, 400);
+    }
+    const matches = [...issued.entries()].filter(([, r]) => r.qitemId === ref || r.code === ref);
+    if (matches.length === 0) {
+      return c.json({ error: "pair_request_unknown", message: `No open pairing request ${ref} on this host: it's unknown, already handed over or denied, or the daemon restarted since it was made. Nothing was decided.` }, 404);
+    }
+    if (matches.length > 1) {
+      return c.json({ error: "pair_request_ambiguous", message: `Pairing code ${ref} matches ${matches.length} open requests; name one by its approval row: ${matches.map(([, r]) => r.qitemId).join(", ")}. Nothing was decided.` }, 409);
+    }
+    const [, rec] = matches[0]!;
+    if (Date.now() > rec.expiresAt) {
+      return c.json({ error: "pair_request_expired", message: `Pairing request ${rec.code} from ${quotedRequester(rec.requester)} expired at ${new Date(rec.expiresAt).toISOString().slice(0, 19).replace("T", " ")} UTC. Nothing was decided; the requester can run rig host pair again.` }, 409);
+    }
+    // One decision per request: an earlier `rig host approve|deny`, or one its row already records (a refusing close, or
+    // an agent seat's close naming Approve), even before the requester's next poll.
+    const item = rec.qitemId ? getRepo(c).getById(rec.qitemId) : null;
+    const decided = rec.decision ?? (() => {
+      const approve = rowDecision(c, rec, item);
+      return approve === null ? null : { approve, by: (item && getRepo(c).closingTransition(item.qitemId, item.state)?.actorSession) || rec.person };
+    })();
+    if (decided) {
+      return c.json({ error: "pair_request_decided", decision: decided.approve ? "approve" : "deny", by: decided.by,
+        message: `Pairing request ${rec.code} was already ${decided.approve ? "approved" : "denied"} by ${decided.by}; that stands.` }, 409);
+    }
+    // The acting seat, or the person at this host's terminal (no seat), recorded as a direct human action.
+    const by = c.req.header("X-OpenRig-Session")?.trim() || UNATTRIBUTED_ACTOR;
+    rec.decision = { approve: decision === "approve", by };
+    await settlePairRequest(getRepo(c), rec, decision === "approve" ? "approved" : "denied", by);
+    return c.json({ ok: true, decision, code: rec.code, requester: rec.requester, by });
   });
 
   // ---------------------------------------------------------------------
@@ -390,11 +793,91 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (!res.ok) {
       return c.json({ error: "invalid_host_entry", message: res.error }, 400);
     }
-    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c) });
+    // Forget, finished: a machine that dials in loses its live channel at once (its next dial is refused, the entry being gone), and
+    // the token file pairing wrote for this id goes too, so pairing the same machine again starts clean (pairing creates that file
+    // exclusively). Only that file, and only while it still holds the bytes pairing wrote (paired-token.ts): a credential file someone
+    // pointed an entry at by hand, or put at that path in place of pairing's, is theirs, and stays.
+    opts?.reverseHub?.forget(id.trim());
+    const tokenFile = pairedTokenFileOf(res.entry as { id: string; bearer_file?: string }, getOpenRigHome());
+    let tokenFileRemoved = false;
+    if (tokenFile) { try { removePairedToken(tokenFile); tokenFileRemoved = true; } catch { /* reported below */ } }
+    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}) });
+  });
+
+  // This machine's own link to its home, when it has one (`rig host dial-home`): its state, linking over an attempt the home's owner
+  // made, and removing it. Linking answers at once and runs in the background: the person approves the pairing code on this machine.
+  router.get("/dial-home", (c) => {
+    const d = opts?.homeDialer;
+    return c.json(d ? { ...d.status(), config: d.config() } : { state: "off", config: null });
+  });
+  router.post("/dial-home", async (c) => {
+    const d = opts?.homeDialer;
+    if (!d) return c.json({ error: "dial_home_unavailable" }, 503);
+    const b = (await c.req.json().catch(() => ({}))) as { homeUrl?: unknown; attempt?: unknown; headersFile?: unknown };
+    const homeUrl = typeof b.homeUrl === "string" ? b.homeUrl.trim() : "", attempt = typeof b.attempt === "string" ? b.attempt.trim() : "";
+    // A home behind a sign-in door: the private file holding the door's pass (a path only; the daemon reads it for each dial).
+    if (b.headersFile !== undefined && typeof b.headersFile !== "string") return c.json({ error: "bad_link", message: "headersFile must be a path" }, 400);
+    let linking: Promise<unknown>;
+    try { linking = d.link(homeUrl, attempt, typeof b.headersFile === "string" ? { headersFile: b.headersFile.trim() } : {}); } catch (e) { return c.json({ error: "bad_link", message: (e as Error).message }, 400); }
+    linking.catch(() => { /* its outcome is in the status */ });
+    await new Promise((r) => setTimeout(r, 50));
+    return c.json(d.status(), 202);
+  });
+  router.delete("/dial-home", (c) => {
+    const d = opts?.homeDialer;
+    return c.json({ ok: true, removed: d ? d.remove() : false });
+  });
+
+  // A machine that dials in, for this daemon's own clients (the CLI's --host verbs): `<method> /api/hosts/<id>/via/<path>` is sent over
+  // that machine's channel as `<method> <path>`, with the entry's pairing token, exactly as this daemon's own remote paths send it.
+  // Behind this daemon's own write bearer. Only for reverse entries: an http host is called directly, as today.
+  router.all("/:hostId/via/*", async (c) => {
+    const hub = opts?.reverseHub ?? null;
+    const hostId = c.req.param("hostId");
+    const loaded = loadHostRegistry(defaultHostRegistryPath());
+    const entry = loaded.ok ? loaded.registry.reverseHosts?.find((r) => r.id === hostId) : undefined;
+    if (!entry) return c.json({ error: "not_a_reverse_host", message: `'${hostId}' isn't a machine that dials this daemon` }, 404);
+    if (!hub) return c.json({ error: "reverse_channel_unavailable", message: "this daemon doesn't serve reverse channels" }, 503);
+    const bearer = resolveBearer({ id: entry.id, transport: "http", url: reverseHostUrl(entry.id), ...(entry.bearer_file ? { bearer_file: entry.bearer_file } : {}), ...(entry.bearer_env ? { bearer_env: entry.bearer_env } : {}) }, {});
+    if (!bearer.ok) return c.json({ error: "bearer", message: bearer.detail }, 500);
+    const url = new URL(c.req.url);
+    const marker = `/${encodeURIComponent(hostId)}/via`;
+    const at = url.pathname.indexOf(marker);
+    const path = `${url.pathname.slice(at + marker.length)}${url.search}`;
+    // A sign-in door in front of that machine's daemon: its pass from the entry's headers_file, read for this request, as the home's
+    // read-through sends it (registryVia). readHostHeaders refuses request-owned names (authorization, x-openrig-*), so it never
+    // replaces the pairing token, and leaves out (with a warning) any name but the pass, which the channel would drop on the way.
+    const extra = readHostHeaders({ id: entry.id, ...(entry.headers_file ? { headers_file: entry.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}) });
+    if (!extra.ok) return c.json({ error: "headers", message: extra.detail }, 500);
+    const headers: Record<string, string> = { ...extra.headers, ...(bearer.token ? { authorization: `Bearer ${bearer.token}` } : {}) };
+    for (const name of ["content-type", "x-openrig-session"]) { const v = c.req.header(name); if (v) headers[name] = v; }
+    const method = c.req.method.toUpperCase();
+    const body = method === "GET" || method === "HEAD" ? undefined : await c.req.text();
+    try {
+      // With the door's pass on it, a redirect isn't followed at that machine (the channel keeps this choice), so the pass never goes
+      // to another address: the same rule the read-through keeps.
+      const redirect = redirectWithHeaders(extra.headers, undefined, !!entry.headers_file);
+      const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, signal: c.req.raw.signal,
+        ...(redirect !== undefined ? { redirect } : {}), ...(body !== undefined ? { body } : {}) });
+      // The headers the machine passed (its answer allowlist): the content type and the queue's page markers, so a --limit read still
+      // says when more rows matched.
+      const answer: Record<string, string> = { "content-type": r.headers.get("content-type") ?? "application/json" };
+      for (const name of ["x-openrig-limit", "x-openrig-truncated"]) { const v = r.headers.get(name); if (v !== null) answer[name] = v; }
+      return new Response(r.body, { status: r.status, headers: answer });
+    } catch (err) {
+      const code = (err as { cause?: { code?: string } }).cause?.code;
+      // The same honesty and the same convention as remote talk's (remote-talk.ts): never sent reads as unreachable (502); dropped in
+      // flight, or no usable answer after it may have arrived, is 202 unconfirmed, and the caller reads the seat before sending again.
+      return code === "ECONNREFUSED"
+        ? c.json({ error: "unreachable", message: `${hostId} has no channel connected to this daemon` }, 502)
+        : c.json({ ok: false, outcome: "unconfirmed", error: (err as Error).message,
+          guidance: "The request may have reached that machine; its outcome is unconfirmed. Read the result there before sending it again." }, 202);
+    }
   });
 
   router.post("/pair", async (c) => {
-    const body = (await c.req.json<{ url?: string; id?: string; requester?: string; human?: string }>().catch(() => ({}))) as { url?: string; id?: string; requester?: string; human?: string };
+    type PairBody = { url?: string; id?: string; requester?: string; human?: string; address?: string; audience?: string; headersFile?: string };
+    const body = (await c.req.json<PairBody>().catch(() => ({}))) as PairBody;
     const rawUrl = (body.url ?? "").trim();
     if (!rawUrl) return c.json({ error: "pair_url_required", message: "body.url is required (the target daemon's address)" }, 400);
     let target: URL;
@@ -413,18 +896,35 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     // STATE: rejected, never overwritten, never deleted by this pairing.
     const hostId = (body.id ?? "").trim() || deriveHostId(target);
     const tokenPath = join(getOpenRigHome(), "secrets", `host-${hostId}.token`);
+    // A target behind a sign-in door admits only a request with its pass: an optional headers file (the person's own renewed
+    // Openrig-Door-Pass line), read and checked here before the target is contacted, sent on both bootstrap requests (a redirect is
+    // never followed with it), and kept on the paired entry so every later request carries it too.
+    const headersFile = typeof body.headersFile === "string" && body.headersFile.trim() ? body.headersFile.trim() : undefined;
+    if (body.headersFile !== undefined && body.headersFile !== "" && !headersFile) {
+      return c.json({ error: "pair_headers_invalid", message: "headersFile must be a file path" }, 400);
+    }
+    if (headersFile && !isAbsolute(headersFile)) {
+      return c.json({ error: "pair_headers_invalid", message: `headersFile must be an absolute path (got ${headersFile})` }, 400);
+    }
+    const pairHeaders = () => readHostHeaders({ id: hostId, ...(headersFile ? { headers_file: headersFile } : {}) });
+    if (headersFile) {
+      const first = pairHeaders();
+      if (!first.ok) return c.json({ error: "pair_headers_invalid", message: first.detail }, 400);
+    }
     {
       const registryPath = defaultHostRegistryPath();
-      let existing: HostEntry[] = [];
+      // #3269: every entry, pull receivers too, so a pair id that a pull receiver already holds is refused here,
+      // before any approval or token exists.
+      let existing: RegistryEntry[] = [];
       if (existsSync(registryPath)) {
         const loaded = loadHostRegistry(registryPath);
         if (!loaded.ok) {
           return c.json({ error: "invalid_registry", message: loaded.error }, 400);
         }
-        existing = loaded.registry.hosts;
+        existing = allRegistryEntries(loaded.registry);
       }
       const preflight = validateHostRegistry(
-        { hosts: [...existing, { id: hostId, transport: "http", url: targetBase, bearer_file: tokenPath }] },
+        { hosts: [...existing, { id: hostId, transport: "http", url: targetBase, bearer_file: tokenPath, ...(headersFile ? { headers_file: headersFile } : {}) }] },
         registryPath,
       );
       if (!preflight.ok) {
@@ -454,19 +954,32 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       code: "",
       hostId,
       createdAt: Date.now(),
+      ...(headersFile ? { headersFile } : {}),
     });
 
     let remote: { pairId?: string; code?: string; error?: string; message?: string };
     let status: number;
+    const extra = pairHeaders();
+    if (!extra.ok) { clientPairs.delete(localPairId); return c.json({ error: "pair_headers_invalid", message: extra.detail }, 400); }
     try {
       const res = await fetch(`${targetBase}/api/hosts/pair-request`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...extra.headers, "Content-Type": "application/json" },
+        ...(headersFile ? { redirect: "manual" as const } : {}),
         body: JSON.stringify({
           requester: typeof body.requester === "string" && body.requester.trim()
             ? body.requester.trim()
             : `dashboard@${getOpenRigHome()}`,
           ...(body.human ? { human: body.human } : {}),
+          // What the target's person is shown about this side: this machine's name and platform, and the address and
+          // audience the client passes (where its people reach it, and who can use it).
+          ...((machine) => machine ? { machine } : {})(thisMachineName({
+            setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
+            rigNames: () => (c.get("rigRepo" as never) as RigRepository | undefined)?.listUnarchivedRigNames() ?? [],
+          })),
+          platform: process.platform,
+          ...(typeof body.address === "string" && body.address.trim() ? { address: body.address.trim() } : {}),
+          ...(typeof body.audience === "string" && body.audience.trim() ? { audience: body.audience.trim() } : {}),
         }),
         signal: AbortSignal.timeout(PAIR_HTTP_TIMEOUT_MS),
       });
@@ -475,6 +988,10 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     } catch (err) {
       clientPairs.delete(localPairId);
       return c.json({ error: "pair_target_unreachable", message: `could not reach ${targetBase}: ${(err as Error).message}` }, 502);
+    }
+    if (headersFile && status >= 300 && status < 400) {
+      clientPairs.delete(localPairId);
+      return c.json({ error: "pair_target_redirected", message: `${targetBase} ${redirectNotFollowed(status)}` }, 502);
     }
     if (status !== 200 || !remote.pairId || !remote.code) {
       clientPairs.delete(localPairId);
@@ -504,10 +1021,19 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     }
 
     let remote: { status?: string; token?: string };
+    // The headers file is read again for each poll: the person's renewer may have replaced the pass since the request.
+    const extra = readHostHeaders({ id: rec.hostId, ...(rec.headersFile ? { headers_file: rec.headersFile } : {}) });
+    if (!extra.ok) return c.json({ error: "pair_headers_invalid", message: extra.detail }, 400);
     try {
       const res = await fetch(`${rec.url}/api/hosts/pair-request/${rec.remotePairId}`, {
+        headers: extra.headers,
+        ...(rec.headersFile ? { redirect: "manual" as const } : {}),
         signal: AbortSignal.timeout(PAIR_HTTP_TIMEOUT_MS),
       });
+      if (rec.headersFile && res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => {});
+        return c.json({ error: "pair_target_redirected", message: `${rec.url} ${redirectNotFollowed(res.status)}` }, 502);
+      }
       remote = (await res.json().catch(() => ({}))) as typeof remote;
     } catch (err) {
       return c.json({ error: "pair_target_unreachable", message: `could not reach ${rec.url}: ${(err as Error).message}` }, 502);
@@ -543,15 +1069,23 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       }
       return c.json({ error: "pair_token_write_failed", message: (err as Error).message }, 500);
     }
+    // Ownership, recorded as part of pairing: Forget removes this token file only while its marker says pairing created it. Without the
+    // marker the pairing isn't finished: the token this attempt created (exclusively, above) goes, and nothing is added.
+    try { recordPairedToken(tokenPath); } catch (err) {
+      rmSync(tokenPath, { force: true });
+      clientPairs.delete(c.req.param("pairId"));
+      return c.json({ error: "pair_token_write_failed", message: `the pairing's ownership marker couldn't be written: ${(err as Error).message}` }, 500);
+    }
     const added = addHostEntry({
       id: rec.hostId,
       transport: "http",
       url: rec.url,
       bearer_file: tokenPath,
+      ...(rec.headersFile ? { headers_file: rec.headersFile } : {}),
       notes: `paired ${new Date().toISOString().slice(0, 10)}`,
     });
     if (!added.ok) {
-      rmSync(tokenPath, { force: true });
+      rmSync(tokenPath, { force: true }); rmSync(pairedMarkerOf(tokenPath), { force: true });
       clientPairs.delete(c.req.param("pairId"));
       return c.json({ error: "invalid_host_entry", message: added.error }, 400);
     }

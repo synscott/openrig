@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { buildInProcessWire } from "../src/domain/gateway/gateway-subsystem.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { OUTBOUND_OP, type OutboundPostPayload } from "../src/domain/gateway/slack/outbound-driver.js";
@@ -283,6 +285,9 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(envPark).toBeDefined();
     expect(validateRelayOutboundEnvelope(envPark)).toEqual({ ok: true, envelope: envPark });
     expect(envPark.deliveryId).toBe("dec-park-1");
+    // #3844: a bridge acking after its own delivery step can name the row and notification from the envelope alone.
+    expect(envPark.qitemId).toBe("q-park-1");
+    expect(envPark.notificationKey).toBe("q-park-1:7");
     expect(envPark.recipient).toEqual({ handle: "sam_wa" });
     expect(envPark.intent).toBe("decision");
     expect(envPark.outcome).toBe("interrupt");
@@ -337,6 +342,8 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(envUpdate.intent).toBe("update");
     expect(envUpdate.outcome).toBe("notify");
     expect(envUpdate.replyRef).toBeNull();
+    expect(envUpdate.qitemId).toBe("q-upd-1");
+    expect(envUpdate.notificationKey).toBe("q-upd-1:1");
 
     // 3. Multi-item digest -> top-level replyRef is null; per-question refs in items[] prevent one reply from approving several
     const digestDecision: OutboundDecision = {
@@ -475,6 +482,40 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     releaseDeliver();
     await tick();
     expect(findPendingRelayReplyRef(home, offeredRef)).toEqual({ found: false });
+  });
+
+  // A bridge restart closes the idle socket a pooled POST would reuse; Node 22.16's fetch then fails that POST
+  // with "other side closed" before it reaches the bridge (the lost-ACK replay case below, on that version).
+  it("asks the bridge to close each relay POST's connection, so no later POST reuses a socket the bridge may have closed", async () => {
+    const requested: Array<string | undefined> = [];
+    const socketClosed: Array<Promise<void>> = [];
+    const server = createServer((req, res) => {
+      requested.push(req.headers.connection);
+      socketClosed.push(new Promise((resolve) => req.socket.once("close", () => resolve())));
+      req.resume();
+      req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/outbound`;
+    const envelope: RelayOutboundEnvelope = {
+      v: 1,
+      deliveryId: "dec-conn-1",
+      recipient: { handle: "sam_wa" },
+      intent: "decision",
+      outcome: "interrupt",
+      summary: "Deploy v2?",
+      body: "Body",
+      replyRef: null,
+    };
+    try {
+      expect(await postRelayEnvelope({ url, outboundToken: "out-tok-valid-123456", envelope })).toEqual({ ok: true, status: 200 });
+      expect(requested).toEqual(["close"]);
+      // The connection ends after the answer instead of idling in the pool.
+      await socketClosed[0];
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("enforces loopback http endpoint, rejects redirects, bounds timeouts, and sanitizes secret tokens on error", async () => {
@@ -879,6 +920,132 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(outboundSeen.load().has("q-seen-1:1")).toBe(true);
     expect(delivered.load().has("dec-seen-repair-1")).toBe(true);
     expect(releasedKeys).toEqual(["q-seen-1:1"]);
+  });
+
+  it("retains pull-mode decisions in DispatchBuffer without HTTP POST or transport-failed notes, ignores receipts from other deliveries of a shared digest member on replay, and finishes partial digest receipts tied to this deliveryId", async () => {
+    const fsx = memFs();
+    const attempted = new SeenStore("/state/relay-attempted-decisions.jsonl", fsx);
+    const delivered = new SeenStore("/state/relay-delivered-decisions.jsonl", fsx);
+    const outboundSeen = new SeenStore("/state/slack-outbound-seen.jsonl", fsx);
+    const bridge = recordingBridgeFixture();
+    const receipts: RelayAcceptedReceiptInfo[] = [];
+    const releasedKeys: string[] = [];
+    const failedNotes: Array<{ failureClass: string; detail: string }> = [];
+    const acceptedInDb = new Map<string, string>();
+
+    const transport = createRelayOutboundTransport({
+      attempted,
+      delivered,
+      outboundSeen,
+      fetchImpl: bridge.fetchImpl,
+      resolveProfile: (connectorRef) => ({
+        ok: true,
+        connectorRef,
+        mode: "pull",
+        url: null,
+        outboundToken: null,
+      }),
+      hasAcceptedReceipt: ({ qitemId, notificationKey, deliveryId }) => {
+        const recordedDeliveryId = acceptedInDb.get(`${qitemId}:${notificationKey}`);
+        if (recordedDeliveryId === undefined) return false;
+        return deliveryId === undefined || recordedDeliveryId === deliveryId;
+      },
+      onAccepted: (info) => {
+        receipts.push(info);
+        acceptedInDb.set(`${info.qitemId}:${info.notificationKey}`, info.deliveryId);
+      },
+      onTransportFailed: (_p, failureClass, detail) => failedNotes.push({ failureClass, detail }),
+      release: (key) => releasedKeys.push(key),
+    });
+
+    const wire = buildInProcessWire({
+      home,
+      ops: [OUTBOUND_OP],
+      deliver: (d) => transport.deliver(d),
+    });
+
+    const digestPayload: RelayPayloadCarry & OutboundPostPayload = {
+      deliveryDigestPost: true,
+      digestId: "pull-dig-1",
+      qitemId: "q-pull-1",
+      notificationKey: "digest:alice@external:pull",
+      ownerNotificationKind: "human-required",
+      ownerNotificationLevel: "INFO",
+      humanIntent: "update",
+      destinationSession: "alice@external",
+      summary: "Pull digest summary",
+      body: "Item 1\nItem 2",
+      relayConnectorRef: "wa-pull",
+      relayEnvelope: {
+        v: 1,
+        deliveryId: "dec-pull-dig-1",
+        recipient: { handle: "alice_wa" },
+        intent: "update",
+        outcome: "digest",
+        summary: "Pull digest summary",
+        body: "Item 1\nItem 2",
+        replyRef: null,
+        items: [
+          {
+            qitemId: "q-pull-1",
+            notificationKey: "q-pull-1:1",
+            summary: "Item 1",
+            body: "Item 1 body",
+            replyRef: null,
+          },
+          {
+            qitemId: "q-pull-2",
+            notificationKey: "q-pull-2:1",
+            summary: "Item 2",
+            body: "Item 2 body",
+            replyRef: null,
+          },
+        ],
+      },
+      memberReceipts: [
+        { qitemId: "q-pull-1", notificationKey: "q-pull-1:1", level: "INFO" },
+        { qitemId: "q-pull-2", notificationKey: "q-pull-2:1", level: "INFO" },
+      ],
+    };
+
+    wire.dispatcher.dispatch(OUTBOUND_OP, "alice@external", digestPayload, {
+      decisionId: "dec-pull-dig-1",
+    });
+    await tick();
+
+    expect(bridge.callCount()).toBe(0);
+    expect(failedNotes).toEqual([]);
+    expect(receipts).toHaveLength(0);
+    expect(attempted.load().has("dec-pull-dig-1")).toBe(true);
+    expect(delivered.load().has("dec-pull-dig-1")).toBe(false);
+    expect(new DispatchBuffer(home).pending()).toHaveLength(1);
+
+    // 1. A retained single decision for shared member q-pull-1 is acknowledged under a different deliveryId:
+    //    replay must NOT treat that foreign receipt as partial completion of dec-pull-dig-1 or drain q-pull-2 unacknowledged.
+    acceptedInDb.set("q-pull-1:q-pull-1:1", "dec-retained-single-1");
+    wire.startServices?.();
+    await tick();
+
+    expect(bridge.callCount()).toBe(0);
+    expect(failedNotes).toEqual([]);
+    expect(receipts).toHaveLength(0);
+    expect(acceptedInDb.has("q-pull-2:q-pull-2:1")).toBe(false);
+    expect(delivered.load().has("dec-pull-dig-1")).toBe(false);
+    expect(new DispatchBuffer(home).pending().map((d) => d.decisionId)).toEqual(["dec-pull-dig-1"]);
+
+    // 2. Simulate partial receipt from a prior interrupted ack of THIS digest (deliveryId === "dec-pull-dig-1"):
+    //    replay finishes the remaining member receipt and drains dec-pull-dig-1.
+    acceptedInDb.set("q-pull-1:q-pull-1:1", "dec-pull-dig-1");
+    wire.startServices?.();
+    await tick();
+
+    expect(bridge.callCount()).toBe(0);
+    expect(failedNotes).toEqual([]);
+    expect(receipts.map((r) => `${r.qitemId}:${r.notificationKey}`)).toEqual(["q-pull-2:q-pull-2:1"]);
+    expect(acceptedInDb.get("q-pull-1:q-pull-1:1")).toBe("dec-pull-dig-1");
+    expect(acceptedInDb.get("q-pull-2:q-pull-2:1")).toBe("dec-pull-dig-1");
+    expect(delivered.load().has("dec-pull-dig-1")).toBe(true);
+    expect(new DispatchBuffer(home).pending()).toHaveLength(0);
   });
 
   describe("resolvePrimaryRelayBinding exact address requirements", () => {

@@ -10,12 +10,23 @@ import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 const exec = promisify(execFile);
-const until = async (predicate: () => Promise<boolean>) => {
+const until = async (predicate: () => Promise<boolean>, message = "Timed out waiting for the tile's observed state") => {
   for (let i = 0; i < 100; i++) {
     if (await predicate()) return;
     await new Promise(r => setTimeout(r, 40));
   }
-  throw new Error("Timed out waiting for the tile's observed state");
+  throw new Error(message);
+};
+const stopSeatsServer = async (seats: (args: string[]) => Promise<string>) => {
+  const pid = Number(await seats(["display-message", "-p", "#{pid}"]));
+  await seats(["kill-server"]);
+  await until(async () => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+      throw error;
+    }
+  }, "Timed out waiting for the old tmux server to exit");
 };
 async function fixture(run: (f: {
   socket: string; seats: (args: string[]) => Promise<string>;
@@ -35,8 +46,14 @@ async function fixture(run: (f: {
     await viewer(["set-option", "-g", "-w", "remain-on-exit", "on"]);
     try { await run({ socket, seats, viewer, adapter }); }
     catch (error) {
-      console.log("TILE_DIAG", await seats(["list-sessions", "-F", "#{pid} #{session_id} #{session_name} #{session_attached}"]));
-      for (const pane of (await viewer(["list-panes", "-t", "=view:", "-F", "#{pane_id}"])).split("\n")) console.log(pane, await viewer(["capture-pane", "-p", "-S", "-100", "-t", pane]));
+      const diag = async (label: string, read: () => Promise<string>) => {
+        try { console.log(label, await read()); }
+        catch (diagnosticError) { console.log(label, "unavailable:", diagnosticError); }
+      };
+      await diag("TILE_DIAG seats", () => seats(["list-sessions", "-F", "#{pid} #{session_id} #{session_name} #{session_attached}"]));
+      let panes = "";
+      await diag("TILE_DIAG panes", async () => { panes = await viewer(["list-panes", "-t", "=view:", "-F", "#{pane_id}"]); return panes; });
+      for (const pane of panes.split("\n").filter(Boolean)) await diag(`TILE_DIAG pane ${pane}`, () => viewer(["capture-pane", "-p", "-S", "-100", "-t", pane]));
       throw error;
     }
   } finally {
@@ -60,9 +77,9 @@ it.skipIf(process.platform === "win32")("keeps all four terminal tiles on their 
       await viewer(["select-layout", "-t", "=view:", "tiled"]);
     }
     const shows = async (i: number, text: string) => (await viewer(["capture-pane", "-p", "-t", panes[i]!])).includes(text);
-    // Each tile views its own seat, and none of them is a client of it.
+    // Writable tiles are sizing clients; the read-only tile remains an observer.
     for (let i = 0; i < 4; i++) await until(() => shows(i, `SEAT${i}`));
-    expect(await seats(["list-clients", "-F", "#{client_tty}"])).toBe("");
+    expect((await seats(["list-clients", "-F", "#{session_name}"])).split("\n").sort()).toEqual(names.slice(0, 3));
     expect((await adapter.killSession(names[1]!)).ok).toBe(true);
     await create(1, "REPLACED_SEAT1");
     await until(() => shows(1, "REPLACED_SEAT1"));
@@ -106,7 +123,7 @@ it.skipIf(process.platform === "win32").each([["seat-other", true], ["seat", tru
     await viewer(["new-session", "-d", "-s", "view", terminal(command)]);
     await until(async () => (await viewer(["capture-pane", "-p", "-t", "=view:"])).includes("ORIGINAL"));
     const id = await seats(["display-message", "-p", "-t", "=seat:", "#{session_id}"]);
-    await seats(["kill-server"]);
+    await stopSeatsServer(seats);
     await seats(["-f", "/dev/null", "new-session", "-d", "-s", "anchor", "sleep 60", ";",
       "new-session", "-d", "-s", name, "-e", "OPENRIG_NODE_ID=DIFFERENT", "printf 'OTHER-SEAT\\n'; exec cat"]);
     expect(await seats(["display-message", "-p", "-t", id, "#{session_name}"])).toBe(name);
@@ -126,7 +143,7 @@ it.skipIf(process.platform === "win32").each([false, true])("a read-only tile st
     await viewer(["new-session", "-d", "-s", "view", terminal(command)]);
     await until(async () => (await viewer(["capture-pane", "-p", "-t", "=view:"])).includes("ORIGINAL"));
     const id = await seats(["display-message", "-p", "-t", "=seat:", "#{session_id}"]);
-    await seats(["kill-server"]);
+    await stopSeatsServer(seats);
     await seats(["-f", "/dev/null", "new-session", "-d", "-s", "anchor", "sleep 60", ";",
       "new-session", "-d", "-s", "seat-other", "-e", "OPENRIG_NODE_ID=DIFFERENT", "printf 'OTHER-SEAT\\n'; exec cat"]);
     expect(await seats(["display-message", "-p", "-t", id, "#{session_name}"])).toBe("seat-other");
@@ -139,7 +156,7 @@ it.skipIf(process.platform === "win32").each([false, true])("a read-only tile st
 it.skipIf(process.platform === "win32")("stops showing a session whose seat identity changed in place", async () => {
   await fixture(async ({ socket, seats, viewer }) => {
     await seats(["new-session", "-d", "-s", "seat", "-e", "OPENRIG_NODE_ID=original", "printf 'ORIGINAL\\n'; exec cat"]);
-    const command = tileAttachArgv("tmux", ["-S", socket], "seat", false, 2).map(shellQuote).join(" ");
+    const command = tileAttachArgv("tmux", ["-S", socket], "seat", true, 2).map(shellQuote).join(" ");
     await viewer(["new-session", "-d", "-s", "view", terminal(command)]);
     await until(async () => (await viewer(["capture-pane", "-p", "-t", "=view:"])).includes("ORIGINAL"));
     await seats(["set-environment", "-t", "=seat", "OPENRIG_NODE_ID", "DIFFERENT", ";", "send-keys", "-t", "=seat:", "-l", "OTHER-SEAT"]);
@@ -148,7 +165,7 @@ it.skipIf(process.platform === "win32")("stops showing a session whose seat iden
   });
 });
 
-it.skipIf(process.platform === "win32")("a detach returns a tile someone typed in to viewing its seat", async () => {
+it.skipIf(process.platform === "win32")("an ordinary detach ends the sizing tile while preserving its seat", async () => {
   await fixture(async ({ socket, seats, viewer }) => {
     await seats(["new-session", "-d", "-s", "seat", "-e", "OPENRIG_NODE_ID=original", "printf 'ORIGINAL\\n'; exec cat"]);
     const command = tileAttachArgv("tmux", ["-S", socket], "seat", false, 2).map(shellQuote).join(" ");
@@ -159,9 +176,9 @@ it.skipIf(process.platform === "win32")("a detach returns a tile someone typed i
     await until(async () => (await seats(["capture-pane", "-p", "-t", "=seat:"])).includes("typed"));
     await seats(["detach-client", "-s", "=seat"]);
     await until(async () => (await seats(["list-clients", "-F", "#{session_name}"])) === "");
-    await until(async () => (await viewer(["capture-pane", "-p", "-t", "=view:"])).includes("typed"));
-    expect(await viewer(["display-message", "-p", "-t", "=view:", "#{pane_dead}"])).toBe("0");
-    expect(await viewer(["capture-pane", "-p", "-t", "=view:"])).not.toContain("No replacement");
+    await until(async () => (await viewer(["display-message", "-p", "-t", "=view:", "#{pane_dead}"])) === "1");
+    expect(await seats(["has-session", "-t", "=seat"])).toBe("");
+    expect(await viewer(["capture-pane", "-p", "-t", "=view:"])).toContain("reopen the view");
   });
 });
 
@@ -173,7 +190,7 @@ it.skipIf(process.platform === "win32")("waits through missing-target observatio
     const wrapper = `${socket}-probe`, missing = `${socket}-missing`;
     // Observe actual tmux absence; don't create the replacement until two retry probes saw it.
     writeFileSync(wrapper, `#!/bin/sh
-if [ "$3" = display-message ] && ! tmux -S ${shellQuote(socket)} has-session -t =seat 2>/dev/null; then
+if [ "$3" = -u ] && [ "$4" = display-message ] && ! tmux -S ${shellQuote(socket)} has-session -t =seat 2>/dev/null; then
   printf '%s\\n' missing >> ${shellQuote(missing)}
 fi
 exec tmux "$@"
