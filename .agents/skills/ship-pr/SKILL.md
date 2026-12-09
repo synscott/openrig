@@ -21,7 +21,7 @@ Not high only for being AGENTS.md, the catalog, a skill, docs, tests or tooling.
 ## 2. Gate the head
 
 ```
-OPENRIG_GATE_VERDICT=.autopilot/gate-lane-verdict.json npm run gate 2>&1 | tee .autopilot/gate.log
+scripts/gate-clean-env.sh 2>&1 | tee .autopilot/gate.log
 ```
 
 Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). Push only after it. A failure is fixed, or

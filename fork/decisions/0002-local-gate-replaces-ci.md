@@ -11,7 +11,8 @@ commit it ran on.
 
 ## Decision
 
-`npm run gate` on the pull request's head is the required check. The ship loop reads its verdict through
+`npm run gate` on the pull request's head, run through `scripts/gate-clean-env.sh` so the live daemon's variables
+don't reach the tests, is the required check. The ship loop reads its verdict through
 `scripts/ship-pr-state.mjs` as the check named `gate`: green only for a passing, non-smoke verdict whose
 `candidateSha` is the head. A failure is fixed, or shown to fail the same way on `main` and reported; it is never called
 green.
@@ -20,7 +21,7 @@ green.
 
 - About 30 minutes per run, one gate per machine at a time (a machine-wide lock). Run narrow tests while working and
   the gate once on the head you ship.
-- The gate keeps no test output of its own: keep the log (`npm run gate 2>&1 | tee <file>`) when it fails.
+- The gate keeps no test output of its own: keep the log (`scripts/gate-clean-env.sh 2>&1 | tee <file>`) when it fails.
 - A hook (`.githooks/pre-push`) runs the typecheck before a push, as a cheap early signal.
 - Upstream's `.github/workflows/tests.yml` names four test files that no longer exist. Harmless while Actions is off;
   left alone because the file is upstream's.

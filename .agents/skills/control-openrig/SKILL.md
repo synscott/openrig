@@ -25,7 +25,7 @@ Read the running one; prove changes on a private one. Never restart, upgrade or 
 
 1. `npm ci` in the worktree, then `npm run build`.
 2. Narrow tests in the package you changed, with the seat removed from the environment:
-   `env -u TMUX -u TMUX_PANE -u OPENRIG_SESSION_NAME npx vitest run test/<file>.test.ts`.
+   `env -u TMUX -u TMUX_PANE -u OPENRIG_SESSION_NAME -u OPENRIG_HOME -u OPENRIG_DB -u OPENRIG_URL -u OPENRIG_PORT npx vitest run test/<file>.test.ts`.
 3. Behaviour through the real CLI, daemon, tmux and SQLite on a private daemon: the stub-agent scenarios
    (`docs/as-built/test-layers.md`, `ARCHITECTURE.md` "A scenario"). They start their own daemon and tmux server.
    Required for a change to an artery (`docs/as-built/arteries.md`).

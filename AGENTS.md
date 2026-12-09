@@ -16,18 +16,21 @@ and catches up with upstream by merge. Read this file first, then the pages it l
 ## Verify: one command
 
 ```
-OPENRIG_GATE_VERDICT=.autopilot/gate-lane-verdict.json npm run gate
+scripts/gate-clean-env.sh 2>&1 | tee .autopilot/gate.log
 ```
 
-It runs the typecheck and the whole test suite (about 30 minutes) and writes a verdict bound to `HEAD`. With Actions
-off, this local gate is the CI (fork/decisions/0002). Know before you run it:
+That is `npm run gate` without the `OPENRIG_*`, `TMUX*` and `CLAUDE_CODE_*` variables your seat inherits (they point at
+the live daemon). It runs the typecheck and the whole test suite (about 30 minutes) and writes a verdict bound to `HEAD`
+to `.autopilot/gate-lane-verdict.json`. With Actions off, this local gate is the CI (fork/decisions/0002). Know before
+you run it:
 
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
 - **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
   counts as dirty (exit 3). Exclude it, and the verdict folder, once per clone:
   `printf '/CLAUDE.md\n.autopilot/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"`
 - **A worktree needs its own install:** `npm ci`, then `npm run build` (see `docs/reference/worktree-builds.md`).
-- **Don't let the suite see your seat.** Run tests with `env -u TMUX -u TMUX_PANE -u OPENRIG_SESSION_NAME`.
+- **Don't let the suite see your seat.** For a narrow run, remove at least
+  `TMUX TMUX_PANE OPENRIG_SESSION_NAME OPENRIG_HOME OPENRIG_DB OPENRIG_URL OPENRIG_PORT` (`env -u NAME ...`).
 
 While you work, run the narrowest thing that proves your change (`npx vitest run <file>` in the package, or
 `node --test scripts/<file>.test.mjs`), then the gate on the head you will ship.
@@ -62,4 +65,5 @@ The OpenRig running your session is the npm release, not this checkout (`rig --v
 
 Kept out of upstream's way so catch-up merges stay simple: `AGENTS.md`, `fork/`, `.githooks/`, `.github/ship-pr.json`,
 `.agents/skills/{ship-pr,control-openrig,friction-log}` (with `.claude/skills/` links to them),
-`scripts/{check-running-version,backup-openrig,restore-test,ship-pr-state}.mjs` and their tests.
+`scripts/{check-running-version,backup-openrig,restore-test,ship-pr-state}.mjs` and their tests,
+`scripts/gate-clean-env.sh`.
