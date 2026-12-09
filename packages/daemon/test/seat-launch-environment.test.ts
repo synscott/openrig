@@ -28,6 +28,9 @@ function fixture() {
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, "current bin's"); const userBin = path.join(root, "user-bin");
   for (const dir of [bin, userBin, path.join(root, "workspace"), path.join(root, "home")]) mkdirSync(dir);
+  // An interactive bash reads the host's /etc/bash.bashrc even with --rcfile. Debian and Ubuntu's prints a sudo hint
+  // to stdout unless $HOME/.hushlogin exists, which corrupted the JSON these tests parse. The synthetic home has one.
+  writeFileSync(path.join(root, "home", ".hushlogin"), "");
   const writeExe = (file: string, body: string) => writeFileSync(file, body, { mode: 0o700 });
   writeExe(path.join(userBin, "rig"), "#!/bin/sh\necho wrong-rig\n");
   writeExe(path.join(userBin, "codex"), "#!/bin/sh\necho wrong-codex\n");

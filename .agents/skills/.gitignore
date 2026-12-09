@@ -1,0 +1,6 @@
+# Fork only: the root .gitignore ignores every skill here except developing-openrig. Track the fork's own skills
+# without editing that upstream file.
+!/.gitignore
+!/ship-pr/
+!/control-openrig/
+!/friction-log/

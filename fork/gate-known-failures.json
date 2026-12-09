@@ -1,0 +1,90 @@
+{
+  "_comment": [
+    "Fork only. Tests known to fail in npm run gate on this host, identically on fork main 84bc8403d (fork/decisions/0002, temporary rule).",
+    "scripts/ship-pr-state.mjs reads it: a red gate whose every failing test is listed here reads as pending for a human to judge, never as green.",
+    "Removing an entry is ordinary work (its Cleanup row says when). Adding one is high risk: it widens what can merge red."
+  ],
+  "entries": [
+    {
+      "package": "daemon",
+      "file": "test/rig-teardown.test.ts",
+      "test": "rig down leaves a terminal it can't show to be the seat's > a server replaced just after the agent exit's first marker read leaves the new terminal's agent alone",
+      "kind": "fails-alone",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
+      "cleanupRow": "qitem-20261209064748-1404251001a91d8a"
+    },
+    {
+      "package": "daemon",
+      "file": "test/runner-conformance-check.test.ts",
+      "test": "the runner conformance check > gives a slow-starting runner its full start-up bound on the scaled clock",
+      "kind": "fails-alone",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
+      "cleanupRow": "qitem-20261209064748-8bf3ef4585282ea2"
+    },
+    {
+      "package": "daemon",
+      "file": "test/runner-conformance-check.test.ts",
+      "test": "the runner conformance check > still passes a runner that keeps the contract when --wait-ms triples every bound",
+      "kind": "fails-alone",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
+      "cleanupRow": "qitem-20261209064748-8bf3ef4585282ea2"
+    },
+    {
+      "package": "daemon",
+      "file": "test/staging-docker-invoker.test.ts",
+      "test": "makeRealStagingDocker — real process groups and parent signals (POSIX only) > parent SIGQUIT mid-step (host handler: none): no descendant of either side survives, parent ends as it would have",
+      "kind": "load-only",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns)",
+      "cleanupRow": "qitem-20261209064749-4dee12fd03a88231"
+    },
+    {
+      "package": "daemon",
+      "file": "test/startup.test.ts",
+      "test": "createDaemon startup composition > the production omp/0 launch consumes private authority and native input through real SSE/RPC",
+      "kind": "fails-alone",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
+      "cleanupRow": "qitem-20261209064748-5c7978a05205d764"
+    },
+    {
+      "package": "daemon",
+      "file": "test/successor-cutover-terminal-pin.test.ts",
+      "test": "a handover's cutover and its retiree's terminal, on a real tmux server (#3901) > a terminal read that is unreadable after a good one isn't a change: the pane-level stop goes on, reported forced, and the handover continues",
+      "kind": "fails-alone",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
+      "cleanupRow": "qitem-20261209064747-93436956366a3eca"
+    },
+    {
+      "package": "daemon",
+      "file": "test/successor-cutover-terminal-pin.test.ts",
+      "test": "a handover's cutover and its retiree's terminal, on a real tmux server (#3901) > late unreadable identity still permits the guarded pane stop to escalate from TERM to KILL",
+      "kind": "fails-alone",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
+      "cleanupRow": "qitem-20261209064747-93436956366a3eca"
+    },
+    {
+      "package": "daemon",
+      "file": "test/terminal-server-lost-and-back-native.test.ts",
+      "test": "a tmux server taken away and brought back > records the loss and the return once each, holds only the lost server's seat, and never starts a server",
+      "kind": "load-only",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns)",
+      "cleanupRow": "qitem-20261209064749-6f473799b5fc3d43"
+    },
+    {
+      "package": "cli",
+      "file": "test/doctor.test.ts",
+      "test": "runDoctorChecks > settles a real listener's held /healthz body the same way, through the real fetch",
+      "kind": "load-only",
+      "firstSeen": "2026-12-09, fork main 84bc8403d",
+      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns)",
+      "cleanupRow": "qitem-20261209064749-ab89f6d96774fbbe"
+    }
+  ]
+}

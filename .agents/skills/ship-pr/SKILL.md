@@ -1,0 +1,101 @@
+---
+name: ship-pr
+description: "Use when taking a change to the synscott/openrig fork from a finished branch to ready-to-merge: choosing its risk tier, writing the pull request body, getting the local gate and a reviewer seat's review, running the ship-pr tick, and handing it to windows-t3@kernel to merge. Also after a merge, for friction and the running-version check. Not for upstream (mvschwarz/openrig): nothing goes there."
+---
+
+# Ship a fork pull request
+
+Read `AGENTS.md` first. You never merge: the loop ends at ready-to-merge and a queue row to windows-t3@kernel, who
+merges as synscott. Merge rules: `.github/ship-pr.json` (changing it is high risk).
+
+## 1. Risk tier
+
+- **high**: anything that leaves the fork; the upstream catch-up merge; merge rules (`.github/ship-pr.json`,
+  `fork/decisions/`); permissions, tokens, daemon auth; data migrations, destructive or hard-to-undo changes. Syn decides.
+- **medium**: changes to OpenRig behaviour (daemon, CLI, TUI, migrations excepted above) or to an artery
+  (`docs/as-built/arteries.md`). Needs the gate, a reviewer seat's review, and proof on the private harness.
+- **low**: docs, skills, tests and tooling that change no runtime behaviour. Needs the gate.
+
+Not high only for being AGENTS.md, the catalog, a skill, docs, tests or tooling. When unsure, take the higher tier.
+
+## 2. Gate the head
+
+```
+scripts/gate-clean-env.sh 2>&1 | tee .autopilot/gate.log
+```
+
+Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). Push only after it. Keep the log at
+`.autopilot/gate.log`: the state script reads it. A failure is fixed, or shown to fail the same way on `main` and
+reported; never called green. While `fork/gate-known-failures.json` has entries the gate is red on this host; see the
+temporary rule in fork/decisions/0002.
+
+## 3. Open the pull request
+
+`gh pr create --repo synscott/openrig --base main --head <branch> --body-file <file>`. Leave upstream's
+`.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
+
+- **Intent**: what a user or seat gets.
+- **Why**: the problem, with evidence.
+- **Door**: one-way or two-way, and how to undo it.
+- **Cleanup**: `Cleanup:` rows filed for anything left temporary (the `friction-log` skill), or "none".
+- **Testing**: exact commands and results: the gate verdict (`gate`, `candidateSha`), narrow tests, and for medium/high
+  the private-harness proof (the `control-openrig` skill; stub scenarios for arteries).
+- **Risk tier** and why.
+- **Review**: filled in by the reviewer seat (medium/high).
+- **System recap**: two or three sentences on how the system now behaves.
+
+## 4. Review (medium and high)
+
+Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
+--tags review,ship-pr --summary "Review PR #<n> at <head sha>" --body-file <file>`). Keep that row's id: the check
+follows it through every hand-off to the row that holds the review.
+
+The reviewer is not the author, writes findings into the pull request's Review section, and scrutinizes every changed
+test expectation. A review is bound to the commit it read:
+
+- **Passes:** `rig queue tag <row> --add reviewed:<full head sha>`, then
+  `rig queue update <row> --state done --closure-reason no-follow-on`. Only that counts as a passed review, and only
+  when the row's transition log shows the reviewer (the row's destination, who closed it) added the tag before
+  closing. A tag the author adds never counts.
+- **Findings to fix:** hand the row back (`rig queue handoff`); the author fixes and hands it back for re-review.
+- Closed `denied`, `canceled` or `superseded`: the review failed.
+
+Any new commit, including the fixes for its own findings, needs a review of the new head: a `reviewed:<sha>` for an
+older commit reads as pending.
+
+## 5. Tick until it stops
+
+```
+node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>] > .autopilot/ship-pr-state.json   # reads .autopilot/gate.log too
+npx kcd-skills@1.7.0 autopilot ship-pr --input .autopilot/ship-pr-state.json --risk <tier> --config .github/ship-pr.json --json
+```
+
+Always tick with `--input` from `ship-pr-state.mjs`: without it, ship-pr's built-in GitHub adapter reads checks from
+GitHub, where there are none (Actions is off), and a low-risk pull request would read as ready with no gate. Never pass
+`--merge`. Do what the step says, then tick again with fresh state:
+
+| Step | Do |
+|---|---|
+| `wait` | a check is pending: the gate verdict is missing or for another commit (run the gate on the head); the review is open or of an older head (wait, or ask for a re-review); or GitHub hasn't computed mergeability (tick again) |
+| `wait`, gate check says "known failures only" | the gate is red only in `fork/gate-known-failures.json` tests: if nothing else is pending, go to 6 and say "gate red, known failures only" with the list. Never call it green |
+| `fix-ci` | the gate failed, or the review was denied, canceled or superseded: fix it or ask for a new review |
+| `wait-for-review` | ask for the review (step 4) |
+| `address-review`, `fix-conflicts`, `update-branch` | do it with git and `gh`, push, gate again |
+| `park`, reason starts "Ready; agent has no merge authority" | **ready-to-merge**: go to 6 |
+| `park`, "Risk tier high needs human approval" | ready for Syn: go to 6 and say it needs Syn |
+| `stop` | closed without merging: report and stop |
+
+`.github/ship-pr.json` gives no tier merge authority, so a fully green pull request ends at that `park`. The setup pull
+request proved this with a dry run through every tier.
+
+## 6. Hand it over
+
+`rig queue create --destination windows-t3@kernel --tags ship-pr,ready-to-merge --summary "Ready to merge: PR #<n>
+(<tier>)" --body-file <file>`. The body is the ship summary: link, tier, head SHA, gate verdict, review row and
+outcome, anything unresolved, and for high "needs Syn". Then close or hand back your own row.
+
+## 7. After the merge
+
+- File friction for anything that slowed you down, or say why there was none (the `friction-log` skill). Not optional.
+- When a fork build is the running copy: `node scripts/check-running-version.mjs <merge sha>`. Until then it exits 2
+  ("not in this checkout's history") and there is nothing to verify.

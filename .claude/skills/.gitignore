@@ -1,0 +1,5 @@
+# Fork only: links to the fork skills in .agents/skills (see that folder's .gitignore).
+!/.gitignore
+!/ship-pr
+!/control-openrig
+!/friction-log
