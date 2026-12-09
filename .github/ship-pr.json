@@ -1,0 +1,21 @@
+// Merge rules for the fork's ship loop (kcd-skills autopilot ship-pr). Changing this file is high risk: Syn decides.
+// Read by: npx kcd-skills@1.7.0 autopilot ship-pr --input <state> --risk <tier> --config .github/ship-pr.json
+// The state comes from scripts/ship-pr-state.mjs, which supplies the "gate" and "reviewer-seat" checks
+// (Actions is off and all seats share one GitHub account: fork/decisions/0002 and 0003).
+//
+// No tier is ever merged by an agent: autoMergeFor is empty, so a pull request that has passed every gate stops at
+// "park" with the reason "Ready; agent has no merge authority ...". The ship-pr skill reports that as
+// ready-to-merge to windows-t3@kernel, who merges as synscott. High risk also needs Syn (humanApprovalFor).
+// mergeMethod "merge" keeps the fork's merge-commit history. deployCheck stays null until a fork build is the
+// running copy; then it becomes ["node", "scripts/check-running-version.mjs"] (fork/runbooks/rollback.md).
+{
+	"reviewers": {
+		"low": [],
+		"medium": ["reviewer-seat"],
+		"high": ["reviewer-seat"]
+	},
+	"humanApprovalFor": ["high"],
+	"autoMergeFor": [],
+	"mergeMethod": "merge",
+	"deployCheck": null
+}
