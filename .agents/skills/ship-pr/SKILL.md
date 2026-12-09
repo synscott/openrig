@@ -24,8 +24,10 @@ Not high only for being AGENTS.md, the catalog, a skill, docs, tests or tooling.
 scripts/gate-clean-env.sh 2>&1 | tee .autopilot/gate.log
 ```
 
-Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). Push only after it. A failure is fixed, or
-shown to fail the same way on `main` and reported; never called green.
+Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). Push only after it. Keep the log at
+`.autopilot/gate.log`: the state script reads it. A failure is fixed, or shown to fail the same way on `main` and
+reported; never called green. While `fork/gate-known-failures.json` has entries the gate is red on this host; see the
+temporary rule in fork/decisions/0002.
 
 ## 3. Open the pull request
 
@@ -62,7 +64,7 @@ older commit reads as pending.
 ## 5. Tick until it stops
 
 ```
-node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>] > .autopilot/ship-pr-state.json
+node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>] > .autopilot/ship-pr-state.json   # reads .autopilot/gate.log too
 npx kcd-skills@1.7.0 autopilot ship-pr --input .autopilot/ship-pr-state.json --risk <tier> --config .github/ship-pr.json --json
 ```
 
@@ -73,6 +75,7 @@ GitHub, where there are none (Actions is off), and a low-risk pull request would
 | Step | Do |
 |---|---|
 | `wait` | a check is pending: the gate verdict is missing or for another commit (run the gate on the head); the review is open or of an older head (wait, or ask for a re-review); or GitHub hasn't computed mergeability (tick again) |
+| `wait`, gate check says "known failures only" | the gate is red only in `fork/gate-known-failures.json` tests: if nothing else is pending, go to 6 and say "gate red, known failures only" with the list. Never call it green |
 | `fix-ci` | the gate failed, or the review was denied, canceled or superseded: fix it or ask for a new review |
 | `wait-for-review` | ask for the review (step 4) |
 | `address-review`, `fix-conflicts`, `update-branch` | do it with git and `gh`, push, gate again |

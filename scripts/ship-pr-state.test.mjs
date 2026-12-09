@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildState, followHandoffs, gateCheck, reviewerCheck } from "./ship-pr-state.mjs";
+import { buildState, followHandoffs, gateCheck, knownFailuresOnly, logBelongsTo, parseGateLog, reviewerCheck } from "./ship-pr-state.mjs";
 
 const HEAD = "a".repeat(40);
 const pr = { number: 10, url: "https://github.com/synscott/openrig/pull/10", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
@@ -72,4 +72,70 @@ test("a review row is followed through every hand-off to the row that holds the 
   assert.equal(reviewerCheck(followHandoffs("routed", (id) => lost[id]), HEAD).status, "pending", "successor not listed");
   const loop = { a: { qitemId: "a", state: "handed-off", successors: [{ qitemId: "a" }] } };
   assert.equal(reviewerCheck(followHandoffs("a", (id) => loop[id]), HEAD).status, "pending");
+});
+
+// A gate log in the shape npm run gate writes: a header per workspace suite, FAIL lines, a "Test Files" summary each.
+const suites = (fails, { tui = true } = {}) => [
+  "> openrig@0.7.1 test:workspaces", "", "> @openrig/daemon@0.7.1 test", "",
+  ...fails.daemon ?? [], " Test Files  1 failed | 10 passed (11)", "", "> @openrig/cli@0.7.30 test", "",
+  ...fails.cli ?? [], " Test Files  0 failed | 5 passed (5)",
+  ...(tui ? ["", "> @openrig/tui@0.1.0 test", "", " Test Files  3 passed (3)"] : []),
+].join("\n");
+const known = { entries: [
+  { package: "daemon", file: "test/startup.test.ts", test: "createDaemon startup composition > the omp/0 launch" },
+  { package: "cli", file: "test/doctor.test.ts", test: "runDoctorChecks > settles a held body" },
+] };
+const red = { gate: "fail", smoke: false, candidateSha: HEAD, legs: [{ name: "typecheck", ok: true }, { name: "vitest", ok: false }] };
+const knownLog = suites({ daemon: [" FAIL  |parallel| test/startup.test.ts > createDaemon startup composition > the omp/0 launch"],
+  cli: [" FAIL  test/doctor.test.ts > runDoctorChecks > settles a held body"] });
+
+test("a gate log is read per suite: which finished, and each failing test with its package", () => {
+  const log = parseGateLog(knownLog);
+  assert.deepEqual(log.finished, ["daemon", "cli", "tui"]);
+  assert.deepEqual(log.failures, [
+    { package: "daemon", file: "test/startup.test.ts", test: "createDaemon startup composition > the omp/0 launch" },
+    { package: "cli", file: "test/doctor.test.ts", test: "runDoctorChecks > settles a held body" },
+  ]);
+  assert.deepEqual(parseGateLog(" FAIL  test/broken.test.ts [ test/broken.test.ts ]").failures, [{ package: null, file: "test/broken.test.ts", test: null }]);
+});
+
+test("a red gate with only known failures is pending for a human, never green; anything else stays a failure", () => {
+  const only = gateCheck(red, HEAD, { log: parseGateLog(knownLog), known });
+  assert.equal(only.status, "pending");
+  assert.match(only.url, /known failures only \(2 tests.*a human judges/);
+  const cases = {
+    "an unlisted failure": suites({ daemon: [" FAIL  test/startup.test.ts > createDaemon startup composition > the omp/0 launch", " FAIL  test/new.test.ts > a new failure"] }),
+    "the same file and title in another package": suites({ daemon: [" FAIL  test/doctor.test.ts > runDoctorChecks > settles a held body"] }),
+    "a file that failed to load": suites({ daemon: [" FAIL  test/startup.test.ts [ test/startup.test.ts ]"] }),
+    "a suite that never finished": suites({ daemon: [" FAIL  test/startup.test.ts > createDaemon startup composition > the omp/0 launch"] }, { tui: false }),
+    "red with no failing test in the log": suites({}),
+  };
+  for (const [label, text] of Object.entries(cases)) {
+    assert.equal(gateCheck(red, HEAD, { log: parseGateLog(text), known }).status, "failure", label);
+  }
+  assert.equal(gateCheck({ ...red, legs: [{ name: "typecheck", ok: false }] }, HEAD, { log: parseGateLog(knownLog), known }).status, "failure", "typecheck red");
+  assert.equal(gateCheck(red, HEAD, { log: null, known }).status, "failure", "no log for this run");
+  assert.equal(gateCheck(red, HEAD, { log: parseGateLog(knownLog), known: null }).status, "failure", "no known list");
+  assert.equal(knownFailuresOnly(red, parseGateLog(knownLog), { entries: [] }), false);
+  assert.equal(gateCheck({ ...red, candidateSha: "b".repeat(40) }, HEAD, { log: parseGateLog(knownLog), known }).status, "pending");
+});
+
+test("a log counts for a verdict only if it was written during that gate run", () => {
+  const verdict = { startedAt: "2026-12-09T06:00:00.000Z", endedAt: "2026-12-09T06:30:00.000Z" };
+  assert.equal(logBelongsTo(verdict, Date.parse("2026-12-09T06:30:20Z")), true);
+  assert.equal(logBelongsTo(verdict, Date.parse("2026-12-09T05:59:00Z")), false, "an older run's log");
+  assert.equal(logBelongsTo(verdict, Date.parse("2026-12-09T06:45:00Z")), false, "written after the run");
+  assert.equal(logBelongsTo({}, Date.now()), false);
+});
+
+test("the fork's known-failures list is well formed and every entry names its Cleanup row", async () => {
+  const { readFileSync } = await import("node:fs");
+  const list = JSON.parse(readFileSync(new URL("../fork/gate-known-failures.json", import.meta.url), "utf8"));
+  for (const entry of list.entries) {
+    assert.ok(["daemon", "cli", "tui"].includes(entry.package), entry.file);
+    assert.match(entry.file, /^test\/.+\.test\.ts$/);
+    assert.ok(entry.test && !entry.test.includes("\n"), entry.file);
+    assert.match(entry.cleanupRow, /^qitem-/);
+    assert.ok(["fails-alone", "load-only"].includes(entry.kind));
+  }
 });

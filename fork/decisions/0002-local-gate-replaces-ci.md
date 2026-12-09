@@ -17,6 +17,22 @@ don't reach the tests, is the required check. The ship loop reads its verdict th
 `candidateSha` is the head. A failure is fixed, or shown to fail the same way on `main` and reported; it is never called
 green.
 
+## Temporary rule: known failures (2026-12-09, main.lead under Syn's ruling 6)
+
+The gate is red on this host, identically on fork `main` `84bc8403d`: four test files fail even when run alone (six
+tests; they also fail on plain upstream), and three more fail only under the full gate's load. They are listed, test
+by test, in `fork/gate-known-failures.json`, each with evidence and the Cleanup row that removes it.
+
+- A red gate whose every failing test is on that list reads as **pending, "known failures only: a human judges"**
+  (`scripts/ship-pr-state.mjs`, from the gate log of that same run). It is never green, and an agent never calls it
+  green. Any failure not on the list, a suite that didn't finish, or a red typecheck is a real failure.
+- So a pull request can reach the hand-off to windows-t3@kernel with the gate red only through a person: the ship
+  summary says "gate red, known failures only" and lists them.
+- Removing an entry is ordinary work: its Cleanup row is ready when the test passes in the gate on this host three
+  runs in a row. Adding an entry is high risk (Syn decides): it widens what can merge red.
+- `scripts/gate-lane-exclusions.json` (upstream's exclusion ledger) is not used: it admits nothing past its cut
+  ceiling, and changing it is an upstream edit.
+
 ## Consequences
 
 - About 30 minutes per run, one gate per machine at a time (a machine-wide lock). Run narrow tests while working and
@@ -28,4 +44,5 @@ green.
 
 ## Revisit if
 
-Actions is turned on for the fork, or the gate's run time makes the ship loop the bottleneck.
+Actions is turned on for the fork, or the gate's run time makes the ship loop the bottleneck. The temporary rule
+ends when `fork/gate-known-failures.json` has no entries: then delete the rule and the file.

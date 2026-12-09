@@ -30,7 +30,7 @@ unless it says "fork", so 0001 ("a new file over an upstream edit") applies to a
 | Web UI | React UI, in maintenance mode: no new features | `packages/ui/` | `docs/as-built/ui.md` | 0001 |
 | Packaging | Assembling `@openrig/cli` from every package | `scripts/build-package.sh`, `scripts/pack-release.mjs` | `docs/as-built/architecture/packaging-bootstrap-bundles.md` | 0001 (no publish) |
 | Stub scenarios | Real CLI, daemon, tmux and SQLite with scripted agents: the fork's stand-in for previews | `packages/test-system/scenarios/` | `ARCHITECTURE.md` "A scenario"; `docs/as-built/test-layers.md` | 0003 |
-| Gate lane | Typecheck plus the full suite, one per machine, verdict bound to a commit | `scripts/gate-lane*.mjs`, `npm run gate` | `AGENTS.md` "Verify" | 0002 |
+| Gate lane | Typecheck plus the full suite, one per machine, verdict bound to a commit | `scripts/gate-lane*.mjs`, `npm run gate` (via `scripts/gate-clean-env.sh`) | `AGENTS.md` "Verify"; known red tests in `fork/gate-known-failures.json` | 0002 |
 
 ## The fork's own
 

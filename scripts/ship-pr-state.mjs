@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Fork only (not upstream): gather a pull request's state for `kcd-skills autopilot ship-pr --input`.
 //
-//   node scripts/ship-pr-state.mjs --pr <number> [--repo synscott/openrig] [--verdict <gate verdict>] [--review-row <qitemId>]
+//   node scripts/ship-pr-state.mjs --pr <number> [--repo synscott/openrig] [--verdict <gate verdict>] [--gate-log <log>]
+//     [--known fork/gate-known-failures.json] [--review-row <qitemId>]
 //
 // GitHub Actions is off on the fork and every seat shares one GitHub account (fork/decisions/0002, 0003), so the
 // checks ship-pr reads come from here instead:
-//   "gate"           the local `npm run gate` verdict: success only for a passing, non-smoke verdict on the PR's head SHA
+//   "gate"           the local `npm run gate` verdict: success only for a passing, non-smoke verdict on the PR's head SHA.
+//                    A red gate whose every failing test is on fork/gate-known-failures.json (read from the gate log)
+//                    is pending, "known failures only: a human judges" (fork/decisions/0002, temporary), never success.
 //   "reviewer-seat"  the reviewer seat's queue row, followed through hand-offs: success only when the review finished
 //                    (done, no-follow-on) and its row is tagged reviewed:<sha> for the head; failure when it was denied,
 //                    canceled or superseded; pending otherwise, including a review of an earlier head
@@ -15,20 +18,67 @@
 // gate's own default ./gate-lane-verdict.json; a verdict that isn't found reads as pending, never as green.
 // Everything else (state, draft, conflicts, review threads) is read from GitHub with `gh`. Prints the state JSON.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export const GATE_CHECK = "gate";
 export const REVIEWER_CHECK = "reviewer-seat";
 
-/** The "gate" check from a gate-lane verdict, or a pending one when there is no verdict for this head. */
-export function gateCheck(verdict, headSha) {
+/** The workspace suites the gate runs; a log is complete only when each reached its "Test Files" summary. */
+export const GATE_PACKAGES = ["daemon", "cli", "tui"];
+
+/**
+ * Reads a gate log: which packages' suites finished and which tests failed. A FAIL line that doesn't name a test (a
+ * file that failed to load) is kept with test null, so it can never match the known list.
+ */
+export function parseGateLog(text) {
+  let current = null;
+  const finished = new Set();
+  const failures = [];
+  for (const line of String(text).split("\n")) {
+    const header = /^> @openrig\/([a-z-]+)@\S+ test$/.exec(line);
+    if (header) { current = header[1]; continue; }
+    if (/^\s*Test Files\s/.test(line) && current) { finished.add(current); continue; }
+    if (!/^ FAIL /.test(line)) continue;
+    // Any FAIL line not in the "file > test" shape (a file that failed to load, an unknown format) stays unmatched.
+    const fail = /^ FAIL {1,2}(?:\|[^|]+\| )?(\S+\.test\.[cm]?[jt]sx?) > (.+)$/.exec(line);
+    failures.push(fail ? { package: current, file: fail[1], test: fail[2] } : { package: current, file: line.trim().split(/\s+/).find((part) => /\.test\./.test(part)) ?? null, test: null });
+  }
+  return { finished: [...finished], failures };
+}
+
+/** True when a red gate failed only in tests the known list names, and the log shows every suite ran to its end. */
+export function knownFailuresOnly(verdict, log, known) {
+  if (!log || !known?.entries) return false;
+  if (!(verdict.legs ?? []).some((leg) => leg.name === "typecheck" && leg.ok)) return false;
+  if (!GATE_PACKAGES.every((name) => log.finished.includes(name))) return false;
+  if (log.failures.length === 0) return false;
+  return log.failures.every((failure) => failure.test !== null && known.entries.some((entry) =>
+    entry.package === failure.package && entry.file === failure.file && entry.test === failure.test));
+}
+
+/**
+ * The "gate" check from a gate-lane verdict, or a pending one when there is no verdict for this head. `log` is the
+ * parsed log of that same gate run (see logBelongsTo) and `known` the parsed fork/gate-known-failures.json.
+ */
+export function gateCheck(verdict, headSha, { log = null, known = null } = {}) {
   if (!verdict) return { name: GATE_CHECK, status: "pending", url: "no gate verdict yet: run npm run gate on the head" };
   if (verdict.candidateSha !== headSha) {
     return { name: GATE_CHECK, status: "pending", url: `verdict is for ${verdict.candidateSha}, not the head ${headSha}` };
   }
   if (verdict.smoke !== false) return { name: GATE_CHECK, status: "failure", url: "a smoke verdict does not count" };
-  return { name: GATE_CHECK, status: verdict.gate === "pass" ? "success" : "failure", url: verdict.ledgerState ?? "" };
+  if (verdict.gate === "pass") return { name: GATE_CHECK, status: "success", url: verdict.ledgerState ?? "" };
+  if (knownFailuresOnly(verdict, log, known)) {
+    return { name: GATE_CHECK, status: "pending",
+      url: `gate red: known failures only (${log.failures.length} tests on fork/gate-known-failures.json); a human judges` };
+  }
+  return { name: GATE_CHECK, status: "failure", url: verdict.ledgerState ?? "" };
+}
+
+/** A log belongs to a verdict when it was last written between that gate's start and a minute after its end. */
+export function logBelongsTo(verdict, mtimeMs) {
+  const start = Date.parse(verdict?.startedAt ?? ""), end = Date.parse(verdict?.endedAt ?? "");
+  return Number.isFinite(start) && Number.isFinite(end) && mtimeMs >= start && mtimeMs <= end + 60_000;
 }
 
 /** Closures that end a review without passing it. */
@@ -69,10 +119,10 @@ export function followHandoffs(qitemId, show, limit = 10) {
 }
 
 /** Builds the ship-pr state from `gh pr view --json` output, review threads, the verdict and the review row. */
-export function buildState({ pr, threads = [], verdict = null, reviewRow = null }) {
+export function buildState({ pr, threads = [], verdict = null, reviewRow = null, log = null, known = null }) {
   const mergeable = ["MERGEABLE", "CONFLICTING"].includes(pr.mergeable) ? null
     : { name: "mergeable", status: "pending", url: `GitHub mergeability is ${pr.mergeable ?? "unknown"}; tick again` };
-  const checks = [gateCheck(verdict, pr.headRefOid), reviewerCheck(reviewRow, pr.headRefOid), mergeable].filter(Boolean);
+  const checks = [gateCheck(verdict, pr.headRefOid, { log, known }), reviewerCheck(reviewRow, pr.headRefOid), mergeable].filter(Boolean);
   return {
     number: pr.number,
     url: pr.url,
@@ -107,7 +157,7 @@ function argument(argv, name, fallback) {
 function main(argv) {
   const number = argument(argv, "--pr");
   if (!number) {
-    process.stderr.write("Usage: node scripts/ship-pr-state.mjs --pr <number> [--repo owner/name] [--verdict path] [--review-row qitemId]\n");
+    process.stderr.write("Usage: node scripts/ship-pr-state.mjs --pr <number> [--repo owner/name] [--verdict path] [--gate-log path] [--known path] [--review-row qitemId]\n");
     return 2;
   }
   const repo = argument(argv, "--repo", "synscott/openrig");
@@ -120,9 +170,14 @@ function main(argv) {
     "-F", `number=${number}`])).data.repository.pullRequest.reviewThreads.nodes;
   const verdictPath = argument(argv, "--verdict", process.env.OPENRIG_GATE_VERDICT ?? ".autopilot/gate-lane-verdict.json");
   const verdict = existsSync(verdictPath) ? JSON.parse(readFileSync(verdictPath, "utf8")) : null;
+  const logPath = argument(argv, "--gate-log", ".autopilot/gate.log");
+  const log = verdict && existsSync(logPath) && logBelongsTo(verdict, statSync(logPath).mtimeMs)
+    ? parseGateLog(readFileSync(logPath, "utf8")) : null;
+  const knownPath = argument(argv, "--known", "fork/gate-known-failures.json");
+  const known = existsSync(knownPath) ? JSON.parse(readFileSync(knownPath, "utf8")) : null;
   const reviewRowId = argument(argv, "--review-row");
   const reviewRow = reviewRowId ? followHandoffs(reviewRowId, (id) => JSON.parse(run("rig", ["queue", "show", id, "--full", "--json"]))) : null;
-  process.stdout.write(`${JSON.stringify(buildState({ pr, threads, verdict, reviewRow }), null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(buildState({ pr, threads, verdict, reviewRow, log, known }), null, 2)}\n`);
   return 0;
 }
 

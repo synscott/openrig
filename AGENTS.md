@@ -24,6 +24,8 @@ the live daemon). It runs the typecheck and the whole test suite (about 30 minut
 to `.autopilot/gate-lane-verdict.json`. With Actions off, this local gate is the CI (fork/decisions/0002). Know before
 you run it:
 
+- **It is red on this host today**, in the tests listed in `fork/gate-known-failures.json` (temporary rule in
+  fork/decisions/0002). Anything else failing is yours.
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
 - **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
   counts as dirty (exit 3), and often an untracked `.mcp.json`. Exclude them, and the verdict folder, once per clone:
@@ -67,4 +69,4 @@ The OpenRig running your session is the npm release, not this checkout (`rig --v
 Kept out of upstream's way so catch-up merges stay simple: `AGENTS.md`, `fork/`, `.githooks/`, `.github/ship-pr.json`,
 `.agents/skills/{ship-pr,control-openrig,friction-log}` (with `.claude/skills/` links to them),
 `scripts/{check-running-version,backup-openrig,restore-test,ship-pr-state}.mjs` and their tests,
-`scripts/gate-clean-env.sh`.
+`scripts/gate-clean-env.sh`, `fork/gate-known-failures.json`.
