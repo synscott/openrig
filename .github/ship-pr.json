@@ -1,7 +1,8 @@
 // Merge rules for the fork's ship loop (kcd-skills autopilot ship-pr). Changing this file is high risk: Syn decides.
 // Read by: npx kcd-skills@1.7.0 autopilot ship-pr --input <state> --risk <tier> --config .github/ship-pr.json
-// The state comes from scripts/ship-pr-state.mjs, which supplies the "gate" and "reviewer-seat" checks
-// (Actions is off and all seats share one GitHub account: fork/decisions/0002 and 0003).
+// The state comes from scripts/ship-pr-state.mjs, which supplies the "gate" and "reviewer-seat" checks, both bound to
+// the head SHA (Actions is off and all seats share one GitHub account: fork/decisions/0002 and 0003). Never tick
+// without --input: the built-in GitHub adapter sees no checks, so a low-risk PR would park "Ready" with no gate.
 //
 // No tier is ever merged by an agent: autoMergeFor is empty, so a pull request that has passed every gate stops at
 // "park" with the reason "Ready; agent has no merge authority ...". The ship-pr skill reports that as

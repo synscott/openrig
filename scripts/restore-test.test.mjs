@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { backupOpenRig } from "./backup-openrig.mjs";
+import { backupOpenRig, credentialEntries } from "./backup-openrig.mjs";
 import { restoreTest } from "./restore-test.mjs";
 
 const REAL_DIST = new URL("../packages/daemon/dist/db/", import.meta.url).pathname;
@@ -23,6 +23,14 @@ function fixture(t, applied = []) {
   mkdirSync(join(home, "a2a"), { recursive: true });
   writeFileSync(join(home, "a2a", "bearer.token"), "synthetic-bearer\n");
   writeFileSync(join(home, "a2a", "peers.json"), "{}\n");
+  // Every credential file known in an OpenRig home on 2026-12-09, with synthetic values.
+  writeFileSync(join(home, "activity-endpoint.json"), '{"url":"http://127.0.0.1:1","token":"synthetic-activity-token"}\n');
+  writeFileSync(join(home, "activity-hook-token"), "synthetic-hook-token\n");
+  for (const dir of ["private", "authority"]) { mkdirSync(join(home, dir)); writeFileSync(join(home, dir, "x"), "synthetic\n"); }
+  writeFileSync(join(home, "topology", "tls.key"), "synthetic\n");
+  writeFileSync(join(home, "topology", "cert.pem"), "synthetic\n");
+  mkdirSync(join(home, "transcripts"));
+  writeFileSync(join(home, "transcripts", "seat.log"), "pasted into a terminal\n");
   writeFileSync(join(home, "backups", "old.sqlite"), "old backup\n");
   const db = new DatabaseSync(join(home, "openrig.sqlite"));
   db.exec("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')), content_hash TEXT)");
@@ -51,8 +59,11 @@ test("a backup holds the database and files, leaves out credentials and old back
   assert.deepEqual(readdirSync(folder).sort(), ["files.tar.gz", "manifest.json", "openrig.sqlite"]);
   const entries = list(join(folder, "files.tar.gz"));
   assert.match(entries, /topology\/LEARNED\.md/);
-  assert.doesNotMatch(entries, /secrets/);
-  assert.doesNotMatch(entries, /bearer\.token/);
+  assert.deepEqual(credentialEntries(entries.split("\n").filter(Boolean)), []);
+  for (const credential of ["secrets", "bearer.token", "activity-endpoint.json", "activity-hook-token", "private", "authority", "tls.key", "cert.pem"]) {
+    assert.ok(!entries.includes(credential), credential);
+  }
+  assert.doesNotMatch(entries, /transcripts/);
   assert.match(entries, /a2a\/peers\.json/);
   assert.doesNotMatch(entries, /backups/);
   assert.doesNotMatch(entries, /openrig\.sqlite/);
@@ -60,11 +71,27 @@ test("a backup holds the database and files, leaves out credentials and old back
   await assert.rejects(backupOpenRig({ home, target, now }), /already exists/);
 });
 
+test("--include-transcripts keeps the terminal logs, and still no credentials", async (t) => {
+  const { home, target } = fixture(t);
+  const { folder, manifest } = await backupOpenRig({ home, target, includeTranscripts: true });
+  const entries = list(join(folder, "files.tar.gz"));
+  assert.match(entries, /transcripts\/seat\.log/);
+  assert.deepEqual(credentialEntries(entries.split("\n").filter(Boolean)), []);
+  assert.equal(manifest.transcriptsIncluded, true);
+});
+
+test("the credential check names entries under credential paths or with credential names, and nothing else", () => {
+  assert.deepEqual(credentialEntries(["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
+    "./topology/LEARNED.md", "./a2a/.venv/lib/token.py", "./workspace/author-suite.log"]),
+  ["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem"]);
+});
+
 test("--include-secrets keeps the credential paths", async (t) => {
   const { home, target } = fixture(t);
   const { folder } = await backupOpenRig({ home, target, includeSecrets: true });
   assert.match(list(join(folder, "files.tar.gz")), /secrets\/token/);
   assert.match(list(join(folder, "files.tar.gz")), /a2a\/bearer\.token/);
+  assert.match(list(join(folder, "files.tar.gz")), /activity-endpoint\.json/);
 });
 
 test("a good backup restores into a temporary home and takes this checkout's pending migrations", async (t) => {

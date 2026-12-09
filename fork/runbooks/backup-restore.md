@@ -20,9 +20,16 @@ node scripts/backup-openrig.mjs --target <target>
 - Writes `<target>/openrig-<UTC stamp>/`: `openrig.sqlite`, `files.tar.gz` and `manifest.json` (sizes and SHA-256s).
   It never overwrites an existing backup folder.
 - Leaves out old backups, logs and runtime sockets, and **credentials** (`secrets/`, `private/`, `authority/`,
-  `activity-hook-token`, and `*.token`, `*.key`, `*.pem` files anywhere, such as `a2a/bearer.token`): the target is a
-  Windows folder other accounts may read. `--include-secrets` keeps them; that is Syn's call. Without them, a restored
-  home needs its credentials set up again.
+  `activity-hook-token`, `activity-endpoint.json`, and `*.token`, `*.key`, `*.pem`, `*token.json` files anywhere, such
+  as `a2a/bearer.token`): the target is a Windows folder outside WSL's permissions. `--include-secrets` keeps them;
+  that is Syn's call. Without them, a restored home needs its credentials set up again.
+- **Fails closed:** if the finished archive still lists an entry under a credential path or named like a credential
+  file, it deletes the partial backup and exits 1. It knows credentials by name only: add a new credential file to
+  `SECRET_PATHS` in `scripts/backup-openrig.mjs`.
+- Leaves out `transcripts/` (raw terminal logs: anything pasted into a seat's terminal is in them) unless
+  `--include-transcripts`. **Still copied:** `shared-docs/`, `state/`, `refocus/` and `workspace/`, which hold seat
+  session content, notes and reports, and whatever a seat wrote there. They are what a restore needs, and they leave
+  the WSL disk with the backup.
 - Measured on 2026-12-09: about 15 seconds, about 90 MB per backup. Keep a week of daily backups; delete older ones by
   hand until a pruning step exists.
 

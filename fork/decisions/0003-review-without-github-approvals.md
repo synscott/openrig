@@ -12,8 +12,11 @@ the author looked. There is no AI-reviewer app on the repository and none is wan
 - Medium and high risk pull requests are reviewed by an OpenRig reviewer seat that did not write the change. main-lead
   routes the review as a queue row. The reviewer writes findings into the pull request body (a "Review" section) and
   closes the row; it scrutinizes any changed test expectation.
-- The ship loop counts the review through the check `reviewer-seat` (from that row's state), and never treats a GitHub
-  approval as a person's (`approvedByHuman` is always false).
+- The ship loop counts the review through the check `reviewer-seat`, and never treats a GitHub approval as a person's
+  (`approvedByHuman` is always false). The check follows the review row through hand-offs and passes only a finished
+  review of the current head: the row closed `done` / `no-follow-on` and tagged `reviewed:<sha>` with the head SHA.
+  Denied, canceled or superseded is a failure; anything else, including a review of an earlier commit, is pending.
+  So every new commit on a medium or high pull request needs a fresh review.
 - There is no approval gate on GitHub. High risk also waits for Syn.
 - No preview environments: the repository's private-daemon and stub-agent harnesses stand in for them.
 

@@ -45,9 +45,19 @@ shown to fail the same way on `main` and reported; never called green.
 ## 4. Review (medium and high)
 
 Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
---tags review,ship-pr --summary "Review PR #<n>" --body-file <file>`). The reviewer is not the author, writes findings
-into the pull request's Review section, scrutinizes every changed test expectation, and closes its row `done` when
-the findings are handled. Keep that row's id.
+--tags review,ship-pr --summary "Review PR #<n> at <head sha>" --body-file <file>`). Keep that row's id: the check
+follows it through every hand-off to the row that holds the review.
+
+The reviewer is not the author, writes findings into the pull request's Review section, and scrutinizes every changed
+test expectation. A review is bound to the commit it read:
+
+- **Passes:** `rig queue tag <row> --add reviewed:<full head sha>`, then
+  `rig queue update <row> --state done --closure-reason no-follow-on`. Only that counts as a passed review.
+- **Findings to fix:** hand the row back (`rig queue handoff`); the author fixes and hands it back for re-review.
+- Closed `denied`, `canceled` or `superseded`: the review failed.
+
+Any new commit, including the fixes for its own findings, needs a review of the new head: a `reviewed:<sha>` for an
+older commit reads as pending.
 
 ## 5. Tick until it stops
 
@@ -56,12 +66,14 @@ node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>] > .autopilot/sh
 npx kcd-skills@1.7.0 autopilot ship-pr --input .autopilot/ship-pr-state.json --risk <tier> --config .github/ship-pr.json --json
 ```
 
-Never pass `--merge`. Do what the step says, then tick again with fresh state:
+Always tick with `--input` from `ship-pr-state.mjs`: without it, ship-pr's built-in GitHub adapter reads checks from
+GitHub, where there are none (Actions is off), and a low-risk pull request would read as ready with no gate. Never pass
+`--merge`. Do what the step says, then tick again with fresh state:
 
 | Step | Do |
 |---|---|
-| `wait` | the gate verdict is missing or for another commit, or the review row is open: run the gate on the head, or wait for the review |
-| `fix-ci` | the gate failed: fix it, push, gate again |
+| `wait` | a check is pending: the gate verdict is missing or for another commit (run the gate on the head); the review is open or of an older head (wait, or ask for a re-review); or GitHub hasn't computed mergeability (tick again) |
+| `fix-ci` | the gate failed, or the review was denied, canceled or superseded: fix it or ask for a new review |
 | `wait-for-review` | ask for the review (step 4) |
 | `address-review`, `fix-conflicts`, `update-branch` | do it with git and `gh`, push, gate again |
 | `park`, reason starts "Ready; agent has no merge authority" | **ready-to-merge**: go to 6 |

@@ -26,8 +26,8 @@ you run it:
 
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
 - **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
-  counts as dirty (exit 3). Exclude it, and the verdict folder, once per clone:
-  `printf '/CLAUDE.md\n.autopilot/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"`
+  counts as dirty (exit 3), and often an untracked `.mcp.json`. Exclude them, and the verdict folder, once per clone:
+  `printf '/CLAUDE.md\n/.mcp.json\n.autopilot/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"`
 - **A worktree needs its own install:** `npm ci`, then `npm run build` (see `docs/reference/worktree-builds.md`).
 - **Don't let the suite see your seat.** For a narrow run, remove at least
   `TMUX TMUX_PANE OPENRIG_SESSION_NAME OPENRIG_HOME OPENRIG_DB OPENRIG_URL OPENRIG_PORT` (`env -u NAME ...`).
@@ -41,6 +41,7 @@ Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`. 
 
 Use the `ship-pr` skill (`.agents/skills/ship-pr/SKILL.md`): risk tier, pull request body, review, the ship-pr tick,
 and the hand-off to windows-t3@kernel. Merge rules are in `.github/ship-pr.json`; changing that file is high risk.
+Always tick ship-pr with `--input` from `scripts/ship-pr-state.mjs`: its built-in GitHub adapter can't see the gate.
 
 ## Where things are
 

@@ -6,8 +6,13 @@
 // GitHub Actions is off on the fork and every seat shares one GitHub account (fork/decisions/0002, 0003), so the
 // checks ship-pr reads come from here instead:
 //   "gate"           the local `npm run gate` verdict: success only for a passing, non-smoke verdict on the PR's head SHA
-//   "reviewer-seat"  the reviewer seat's queue row, followed through hand-offs: success once it is done, failure if it
-//                    failed, pending otherwise
+//   "reviewer-seat"  the reviewer seat's queue row, followed through hand-offs: success only when the review finished
+//                    (done, no-follow-on) and its row is tagged reviewed:<sha> for the head; failure when it was denied,
+//                    canceled or superseded; pending otherwise, including a review of an earlier head
+//   "mergeable"      pending while GitHub hasn't computed mergeability yet (UNKNOWN); absent once it has
+// Always tick ship-pr with --input from this script: its built-in GitHub adapter can't see the gate.
+// The verdict path defaults to .autopilot/gate-lane-verdict.json (what scripts/gate-clean-env.sh writes), not the
+// gate's own default ./gate-lane-verdict.json; a verdict that isn't found reads as pending, never as green.
 // Everything else (state, draft, conflicts, review threads) is read from GitHub with `gh`. Prints the state JSON.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -26,25 +31,48 @@ export function gateCheck(verdict, headSha) {
   return { name: GATE_CHECK, status: verdict.gate === "pass" ? "success" : "failure", url: verdict.ledgerState ?? "" };
 }
 
-/** The "reviewer-seat" check from the review row (rig queue show JSON), or none when no review was asked for. */
-export function reviewerCheck(row) {
+/** Closures that end a review without passing it. */
+export const REVIEW_REFUSED = ["denied", "canceled", "superseded"];
+
+/** The SHA a review row says it reviewed, from its reviewed:<sha> tag (the last one, if several). */
+export function reviewedSha(row) {
+  const tags = (row?.tags ?? []).filter((tag) => /^reviewed:[0-9a-f]{7,40}$/.test(tag));
+  return tags.length ? tags.at(-1).slice("reviewed:".length) : null;
+}
+
+/**
+ * The "reviewer-seat" check from the review row (rig queue show --full --json, after followHandoffs), or none when no
+ * review was asked for. Passes only a finished review (done, no-follow-on) of this head.
+ */
+export function reviewerCheck(row, headSha) {
   if (!row) return null;
-  const status = row.state === "done" ? "success" : row.state === "failed" ? "failure" : "pending";
-  return { name: REVIEWER_CHECK, status, url: `queue row ${row.qitemId} (${row.state})` };
+  const where = `queue row ${row.qitemId} (${row.state}${row.closureReason ? `, ${row.closureReason}` : ""})`;
+  if (row.state === "done" && REVIEW_REFUSED.includes(row.closureReason)) return { name: REVIEWER_CHECK, status: "failure", url: where };
+  if (row.state !== "done" || row.closureReason !== "no-follow-on") return { name: REVIEWER_CHECK, status: "pending", url: where };
+  const sha = reviewedSha(row);
+  if (!sha || !headSha?.startsWith(sha)) {
+    return { name: REVIEWER_CHECK, status: "pending", url: `${where}: reviewed ${sha ?? "no tagged SHA"}, head is ${headSha}` };
+  }
+  return { name: REVIEWER_CHECK, status: "success", url: `${where}: reviewed ${sha}` };
 }
 
 /** Follows a review row through hand-offs (main-lead routing it to a reviewer) to the row that holds the review. */
 export function followHandoffs(qitemId, show, limit = 10) {
   let row = show(qitemId);
-  for (let hops = 0; row?.state === "handed-off" && row.successors?.[0]?.qitemId && hops < limit; hops += 1) {
+  const handedOn = (r) => r?.state === "handed-off" || r?.closureReason === "handed_off_to";
+  for (let hops = 0; handedOn(row) && hops < limit; hops += 1) {
+    // Handed on but its successor isn't readable: there is no finished review to count.
+    if (!row.successors?.[0]?.qitemId) return { ...row, state: "handed-off", closureReason: "handed_off_to" };
     row = show(row.successors[0].qitemId);
   }
-  return row;
+  return handedOn(row) ? { ...row, state: "handed-off" } : row;
 }
 
 /** Builds the ship-pr state from `gh pr view --json` output, review threads, the verdict and the review row. */
 export function buildState({ pr, threads = [], verdict = null, reviewRow = null }) {
-  const checks = [gateCheck(verdict, pr.headRefOid), reviewerCheck(reviewRow)].filter(Boolean);
+  const mergeable = ["MERGEABLE", "CONFLICTING"].includes(pr.mergeable) ? null
+    : { name: "mergeable", status: "pending", url: `GitHub mergeability is ${pr.mergeable ?? "unknown"}; tick again` };
+  const checks = [gateCheck(verdict, pr.headRefOid), reviewerCheck(reviewRow, pr.headRefOid), mergeable].filter(Boolean);
   return {
     number: pr.number,
     url: pr.url,

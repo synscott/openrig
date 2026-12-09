@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 // Fork only (not upstream): back up a running OpenRig home without stopping it.
 //
-//   node scripts/backup-openrig.mjs --target <dir> [--home <OPENRIG_HOME>] [--include-secrets]
+//   node scripts/backup-openrig.mjs --target <dir> [--home <OPENRIG_HOME>] [--include-transcripts] [--include-secrets]
 //
 // Writes <dir>/openrig-<UTC stamp>/ holding:
 //   openrig.sqlite   the daemon database, copied with SQLite's online backup API (safe while the daemon writes)
 //   files.tar.gz     the rest of the home, minus what EXCLUDED lists
 //   manifest.json    what was copied, sizes and SHA-256s; scripts/restore-test.mjs checks a backup against it
-// Never overwrites: a backup folder that already exists is refused. Prints the manifest as JSON.
+// Never overwrites: a backup folder that already exists is refused. Fails closed: if the finished archive still lists
+// an entry under a credential path or named like a credential file (an exclusion that didn't match), it deletes the
+// partial backup and exits non-zero. It only knows credentials by name: a new credential file with an unremarkable
+// name must be added to SECRET_PATHS. Prints the manifest as JSON.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -18,7 +21,9 @@ import { fileURLToPath } from "node:url";
 /** Left out of files.tar.gz. The database goes through the backup API instead of a file copy. */
 export const EXCLUDED = ["openrig.sqlite", "openrig.sqlite-wal", "openrig.sqlite-shm", "openrig.sqlite-journal", "backups", "logs", "run"];
 /** Credentials. Left out unless --include-secrets, because the target may be a disk other accounts can read. */
-export const SECRET_PATHS = ["secrets", "private", "authority", "activity-hook-token"];
+export const SECRET_PATHS = ["secrets", "private", "authority", "activity-hook-token", "activity-endpoint.json"];
+/** Raw terminal logs: anything pasted into a seat's terminal is in them. Left out unless --include-transcripts. */
+export const TRANSCRIPT_PATHS = ["transcripts"];
 /** Credential files anywhere in the home (for example a2a/bearer.token), matched by name. Also left out by default. */
 export const SECRET_PATTERNS = ["*.token", "*.key", "*.pem", "*token.json"];
 
@@ -30,7 +35,18 @@ export function stampFor(date) {
   return date.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 }
 
-export async function backupOpenRig({ home, target, includeSecrets = false, now = new Date() }) {
+/** Archive entries that look like credentials: under a SECRET_PATHS entry, or named by a SECRET_PATTERNS glob. */
+export function credentialEntries(entries) {
+  const roots = SECRET_PATHS.map((path) => `./${path}`);
+  const names = SECRET_PATTERNS.map((pattern) => new RegExp(`^${pattern.replace(/[.]/g, "\\.").replace(/\*/g, ".*")}$`));
+  return entries.filter((entry) => {
+    const clean = entry.replace(/\/$/, "");
+    const base = clean.slice(clean.lastIndexOf("/") + 1);
+    return roots.some((root) => clean === root || clean.startsWith(`${root}/`)) || names.some((name) => name.test(base));
+  });
+}
+
+export async function backupOpenRig({ home, target, includeSecrets = false, includeTranscripts = false, now = new Date() }) {
   const sqlite = await import("node:sqlite").catch(() => null);
   if (!sqlite?.backup) throw new Error("node:sqlite with backup() is required (Node 22.16+ or 24).");
   const database = join(home, "openrig.sqlite");
@@ -53,19 +69,27 @@ export async function backupOpenRig({ home, target, includeSecrets = false, now 
   check.close();
   if (Object.values(integrity)[0] !== "ok") throw new Error(`Backup integrity check failed: ${JSON.stringify(integrity)}`);
 
-  const excluded = includeSecrets ? EXCLUDED : [...EXCLUDED, ...SECRET_PATHS];
+  const excluded = [...EXCLUDED, ...(includeTranscripts ? [] : TRANSCRIPT_PATHS), ...(includeSecrets ? [] : SECRET_PATHS)];
   const patterns = includeSecrets ? [] : SECRET_PATTERNS;
   const tar = spawnSync("tar", ["-czf", join(partial, "files.tar.gz"), "-C", home,
     ...excluded.map((entry) => `--exclude=./${entry}`), ...patterns.map((pattern) => `--exclude=${pattern}`), "."], { encoding: "utf8" });
   // GNU tar exits 1 when a file changed while it was read: expected on a live home, and recorded.
   if (tar.status !== 0 && tar.status !== 1) throw new Error(`tar failed (${tar.status}): ${tar.stderr.trim()}`);
+  if (!includeSecrets) {
+    const listing = spawnSync("tar", ["-tzf", join(partial, "files.tar.gz")], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+    const leaked = listing.status === 0 ? credentialEntries(listing.stdout.split("\n").filter(Boolean)) : null;
+    if (!leaked || leaked.length) {
+      rmSync(partial, { recursive: true, force: true });
+      throw new Error(leaked ? `Refused: the archive held credential-like entries: ${leaked.slice(0, 5).join(", ")}` : "Could not list the archive to check it for credentials.");
+    }
+  }
 
   const files = ["openrig.sqlite", "files.tar.gz"].map((file) => ({
     file, bytes: statSync(join(partial, file)).size, sha256: sha256(join(partial, file)),
   }));
   const manifest = {
     kind: "openrig-home-backup", version: 1, createdAt: now.toISOString(), home, excluded, excludedPatterns: patterns,
-    secretsIncluded: includeSecrets, filesChangedWhileReading: tar.status === 1, files,
+    secretsIncluded: includeSecrets, transcriptsIncluded: includeTranscripts, filesChangedWhileReading: tar.status === 1, files,
   };
   writeFileSync(join(partial, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   renameSync(partial, folder);
@@ -80,11 +104,12 @@ function argument(argv, name) {
 async function main(argv) {
   const target = argument(argv, "--target");
   if (!target) {
-    process.stderr.write("Usage: node scripts/backup-openrig.mjs --target <dir> [--home <OPENRIG_HOME>] [--include-secrets]\n");
+    process.stderr.write("Usage: node scripts/backup-openrig.mjs --target <dir> [--home <OPENRIG_HOME>] [--include-transcripts] [--include-secrets]\n");
     return 2;
   }
   const home = resolve(argument(argv, "--home") ?? process.env.OPENRIG_HOME ?? join(homedir(), ".openrig"));
-  const result = await backupOpenRig({ home, target: resolve(target), includeSecrets: argv.includes("--include-secrets") });
+  const result = await backupOpenRig({ home, target: resolve(target), includeSecrets: argv.includes("--include-secrets"),
+    includeTranscripts: argv.includes("--include-transcripts") });
   process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
   return 0;
 }
