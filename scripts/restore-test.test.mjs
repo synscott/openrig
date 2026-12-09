@@ -1,0 +1,112 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { backupOpenRig } from "./backup-openrig.mjs";
+import { restoreTest } from "./restore-test.mjs";
+
+const REAL_DIST = new URL("../packages/daemon/dist/db/", import.meta.url).pathname;
+
+/** A synthetic OpenRig home: a database with the given applied migrations, ordinary files and a credential. */
+function fixture(t, applied = []) {
+  const root = mkdtempSync(join(tmpdir(), "openrig-backup-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  mkdirSync(join(home, "topology"), { recursive: true });
+  mkdirSync(join(home, "secrets"), { recursive: true });
+  mkdirSync(join(home, "backups"), { recursive: true });
+  writeFileSync(join(home, "topology", "LEARNED.md"), "kept\n");
+  writeFileSync(join(home, "secrets", "token"), "synthetic-secret\n");
+  mkdirSync(join(home, "a2a"), { recursive: true });
+  writeFileSync(join(home, "a2a", "bearer.token"), "synthetic-bearer\n");
+  writeFileSync(join(home, "a2a", "peers.json"), "{}\n");
+  writeFileSync(join(home, "backups", "old.sqlite"), "old backup\n");
+  const db = new DatabaseSync(join(home, "openrig.sqlite"));
+  db.exec("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')), content_hash TEXT)");
+  db.exec("CREATE TABLE notes (body TEXT)");
+  db.prepare("INSERT INTO notes VALUES (?)").run("row survives");
+  for (const name of applied) db.prepare("INSERT INTO schema_migrations (name) VALUES (?)").run(name);
+  db.close();
+  const dist = join(root, "dist");
+  mkdirSync(dist);
+  writeFileSync(join(dist, "all-migrations.js"),
+    "export const ALL_MIGRATIONS = [{ name: '001_a', sql: 'CREATE TABLE a (x)' }, { name: '002_b', sql: 'CREATE TABLE b (y)' }];\n");
+  writeFileSync(join(dist, "migrate.js"), `export function migrate(db, migrations) {
+    const done = new Set(db.prepare("SELECT name FROM schema_migrations").all().map((r) => r.name));
+    for (const m of migrations) if (!done.has(m.name)) { db.exec(m.sql); db.prepare("INSERT INTO schema_migrations (name) VALUES (?)").run(m.name); }
+  }\n`);
+  return { root, home, target: join(root, "target"), dist };
+}
+
+const list = (tarball) => spawnSync("tar", ["-tzf", tarball], { encoding: "utf8" }).stdout;
+
+test("a backup holds the database and files, leaves out credentials and old backups, and refuses to overwrite", async (t) => {
+  const { home, target } = fixture(t);
+  const now = new Date("2026-12-09T06:00:00.000Z");
+  const { folder, manifest } = await backupOpenRig({ home, target, now });
+  assert.equal(folder, join(target, "openrig-20261209T060000Z"));
+  assert.deepEqual(readdirSync(folder).sort(), ["files.tar.gz", "manifest.json", "openrig.sqlite"]);
+  const entries = list(join(folder, "files.tar.gz"));
+  assert.match(entries, /topology\/LEARNED\.md/);
+  assert.doesNotMatch(entries, /secrets/);
+  assert.doesNotMatch(entries, /bearer\.token/);
+  assert.match(entries, /a2a\/peers\.json/);
+  assert.doesNotMatch(entries, /backups/);
+  assert.doesNotMatch(entries, /openrig\.sqlite/);
+  assert.equal(manifest.secretsIncluded, false);
+  await assert.rejects(backupOpenRig({ home, target, now }), /already exists/);
+});
+
+test("--include-secrets keeps the credential paths", async (t) => {
+  const { home, target } = fixture(t);
+  const { folder } = await backupOpenRig({ home, target, includeSecrets: true });
+  assert.match(list(join(folder, "files.tar.gz")), /secrets\/token/);
+  assert.match(list(join(folder, "files.tar.gz")), /a2a\/bearer\.token/);
+});
+
+test("a good backup restores into a temporary home and takes this checkout's pending migrations", async (t) => {
+  const { home, target, dist } = fixture(t, ["001_a"]);
+  const { folder } = await backupOpenRig({ home, target });
+  const report = await restoreTest({ backup: folder, daemonDist: dist, keep: true });
+  t.after(() => rmSync(report.home, { recursive: true, force: true }));
+  assert.equal(report.ok, true, JSON.stringify(report.steps));
+  assert.deepEqual(report.steps.map(({ name }) => name), ["manifest", "extract", "copy-database", "integrity", "migrations-known", "migrate"]);
+  assert.deepEqual(report.steps.at(-1).detail, { applied: 1 });
+  assert.equal(readFileSync(join(report.home, "topology", "LEARNED.md"), "utf8"), "kept\n");
+  const restored = new DatabaseSync(join(report.home, "openrig.sqlite"), { readOnly: true });
+  assert.equal(restored.prepare("SELECT body FROM notes").get().body, "row survives");
+  restored.close();
+  // The backup itself is never written to.
+  const original = new DatabaseSync(join(folder, "openrig.sqlite"), { readOnly: true });
+  assert.equal(original.prepare("SELECT count(*) AS n FROM schema_migrations").get().n, 1);
+  original.close();
+});
+
+test("a changed byte fails the manifest step before anything is restored", async (t) => {
+  const { home, target, dist } = fixture(t);
+  const { folder } = await backupOpenRig({ home, target });
+  const tarball = join(folder, "files.tar.gz");
+  const bytes = readFileSync(tarball); bytes[bytes.length - 1] ^= 0xff; writeFileSync(tarball, bytes);
+  const report = await restoreTest({ backup: folder, daemonDist: dist });
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.steps, [{ name: "manifest", ok: false, detail: { mismatched: ["files.tar.gz"] } }]);
+});
+
+test("data migrated by newer code than this checkout fails, and nothing is migrated", async (t) => {
+  const { home, target, dist } = fixture(t, ["001_a", "999_from_the_future"]);
+  const { folder } = await backupOpenRig({ home, target });
+  const report = await restoreTest({ backup: folder, daemonDist: dist });
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.steps.at(-1), { name: "migrations-known", ok: false, detail: { unknownToThisCheckout: ["999_from_the_future"] } });
+});
+
+test("the real daemon migrations apply to a restored database", { skip: !existsSync(join(REAL_DIST, "all-migrations.js")) && "daemon not built" }, async (t) => {
+  const { home, target } = fixture(t);
+  const { folder } = await backupOpenRig({ home, target });
+  const report = await restoreTest({ backup: folder });
+  assert.equal(report.ok, true, JSON.stringify(report.steps));
+  assert.ok(report.steps.at(-1).detail.applied > 100);
+});
