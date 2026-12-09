@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fork only. Enable once per clone: git config core.hooksPath .githooks
+# Typechecks every package before a push. Skip it once with: git push --no-verify
+exec npm run lint

@@ -1,0 +1,28 @@
+# 0003. Review by a seat, not by GitHub approvals
+
+Status: accepted, 2026-12-09 (Syn).
+
+## Context
+
+Every seat uses the one GitHub account, synscott, so a GitHub approval or review cannot show that someone other than
+the author looked. There is no AI-reviewer app on the repository and none is wanted.
+
+## Decision
+
+- Medium and high risk pull requests are reviewed by an OpenRig reviewer seat that did not write the change. main-lead
+  routes the review as a queue row. The reviewer writes findings into the pull request body (a "Review" section) and
+  closes the row; it scrutinizes any changed test expectation.
+- The ship loop counts the review through the check `reviewer-seat` (from that row's state), and never treats a GitHub
+  approval as a person's (`approvedByHuman` is always false).
+- There is no approval gate on GitHub. High risk also waits for Syn.
+- No preview environments: the repository's private-daemon and stub-agent harnesses stand in for them.
+
+## Consequences
+
+- Review evidence lives in the pull request body and the queue row, not in GitHub's review state.
+- With `autoMergeFor` empty, a fully green pull request ends at "park: Ready; agent has no merge authority". The
+  ship-pr skill reports that as ready-to-merge (proved by a dry run in the setup pull request).
+
+## Revisit if
+
+Seats get their own GitHub identities, or an AI reviewer app is installed.

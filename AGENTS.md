@@ -1,0 +1,65 @@
+# Agents working on synscott/openrig (the fork)
+
+This repository is Syn's fork of `mvschwarz/openrig`. Upstream owns almost every file; the fork adds its own work on top
+and catches up with upstream by merge. Read this file first, then the pages it links when your task needs them.
+
+## Boundaries (fork/decisions/0001)
+
+- Nothing outside this fork: no pull requests, issues or comments on `mvschwarz/openrig` or any other repository.
+- GitHub Actions stays off, and nothing is published to npm.
+- Never force-push or rewrite `main`. Work on a branch and open a pull request into `main`. **No agent merges**:
+  windows-t3@kernel merges as synscott when the ship loop reports ready.
+- Prefer a new file over editing an upstream-owned one. Edit an upstream file only when no new file can do the job,
+  and say why in the pull request.
+- Don't touch tokens, permissions, repository settings or daemon auth.
+
+## Verify: one command
+
+```
+OPENRIG_GATE_VERDICT=.autopilot/gate-lane-verdict.json npm run gate
+```
+
+It runs the typecheck and the whole test suite (about 30 minutes) and writes a verdict bound to `HEAD`. With Actions
+off, this local gate is the CI (fork/decisions/0002). Know before you run it:
+
+- **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
+- **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
+  counts as dirty (exit 3). Exclude it, and the verdict folder, once per clone:
+  `printf '/CLAUDE.md\n.autopilot/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"`
+- **A worktree needs its own install:** `npm ci`, then `npm run build` (see `docs/reference/worktree-builds.md`).
+- **Don't let the suite see your seat.** Run tests with `env -u TMUX -u TMUX_PANE -u OPENRIG_SESSION_NAME`.
+
+While you work, run the narrowest thing that proves your change (`npx vitest run <file>` in the package, or
+`node --test scripts/<file>.test.mjs`), then the gate on the head you will ship.
+
+Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`. It runs `npm run lint`.
+
+## Shipping a change
+
+Use the `ship-pr` skill (`.agents/skills/ship-pr/SKILL.md`): risk tier, pull request body, review, the ship-pr tick,
+and the hand-off to windows-t3@kernel. Merge rules are in `.github/ship-pr.json`; changing that file is high risk.
+
+## Where things are
+
+- How the code fits together: `ARCHITECTURE.md`, then `docs/as-built/`.
+- **Primitives catalog** (read before adding or changing a building block; reuse what exists, read its adrs first):
+  [fork/primitives.md](fork/primitives.md)
+- Decisions with a "Revisit if": [fork/decisions/](fork/decisions/README.md)
+- Changing OpenRig's source, choosing tests, high-risk areas: the `developing-openrig` skill
+  (`.agents/skills/developing-openrig/SKILL.md`).
+- Checking a running OpenRig without disturbing it: the `control-openrig` skill.
+- Friction and cleanup cards: the `friction-log` skill; triage rules in fork/decisions/0004.
+- Runbooks: [rollback](fork/runbooks/rollback.md), [backup and restore](fork/runbooks/backup-restore.md),
+  [automations](fork/runbooks/automations.md). Flags: [fork/flags.md](fork/flags.md).
+
+## Two OpenRigs
+
+The OpenRig running your session is the npm release, not this checkout (`rig --version`; see
+`node scripts/check-running-version.mjs`). Never restart or upgrade it to test a change, and never write to its home
+(`~/.openrig`). Test with the repository's harnesses, which start a private daemon and tmux server.
+
+## Fork-only files
+
+Kept out of upstream's way so catch-up merges stay simple: `AGENTS.md`, `fork/`, `.githooks/`, `.github/ship-pr.json`,
+`.agents/skills/{ship-pr,control-openrig,friction-log}` (with `.claude/skills/` links to them),
+`scripts/{check-running-version,backup-openrig,restore-test,ship-pr-state}.mjs` and their tests.
