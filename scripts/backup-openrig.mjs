@@ -57,8 +57,10 @@ export async function backupOpenRig({ home, target, includeSecrets = false, incl
   const folder = join(target, name);
   if (existsSync(folder)) throw new Error(`Backup folder already exists: ${folder}`);
   const partial = `${folder}.partial`;
-  rmSync(partial, { recursive: true, force: true });
-  mkdirSync(partial, { recursive: true });
+  if (existsSync(partial)) throw new Error(`An unfinished backup is already at ${partial}: inspect or remove it first.`);
+  mkdirSync(target, { recursive: true });
+  // Created exclusively (no recursive): if another run made it since the check, this throws instead of sharing it.
+  mkdirSync(partial);
 
   const source = new sqlite.DatabaseSync(database, { readOnly: true });
   try {

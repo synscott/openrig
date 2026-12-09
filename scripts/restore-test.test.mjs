@@ -144,6 +144,27 @@ test("data migrated by newer code than this checkout fails, and nothing is migra
   assert.deepEqual(report.steps.at(-1), { name: "migrations-known", ok: false, detail: { unknownToThisCheckout: ["999_from_the_future"] } });
 });
 
+test("an unfinished backup at the same name is refused and left as it was", async (t) => {
+  const { home, target } = fixture(t);
+  const now = new Date("2026-12-09T06:00:00Z");
+  const partial = join(target, "openrig-20261209T060000Z.partial");
+  mkdirSync(partial, { recursive: true });
+  writeFileSync(join(partial, "sentinel"), "earlier attempt\n");
+  await assert.rejects(backupOpenRig({ home, target, now }), /unfinished backup is already at/);
+  assert.equal(readFileSync(join(partial, "sentinel"), "utf8"), "earlier attempt\n");
+  assert.ok(!existsSync(join(target, "openrig-20261209T060000Z")));
+});
+
+test("without a built daemon the restore test fails instead of skipping the migration check", async (t) => {
+  const { home, target } = fixture(t);
+  const { folder } = await backupOpenRig({ home, target });
+  const report = await restoreTest({ backup: folder, daemonDist: join(target, "no-such-dist") });
+  assert.equal(report.ok, false);
+  assert.equal(report.steps.at(-1).name, "migrations-known");
+  assert.equal(report.steps.at(-1).ok, false);
+  assert.match(report.steps.at(-1).detail, /no built daemon/);
+});
+
 test("the real daemon migrations apply to a restored database", { skip: !existsSync(join(REAL_DIST, "all-migrations.js")) && "daemon not built" }, async (t) => {
   const { home, target } = fixture(t);
   const { folder } = await backupOpenRig({ home, target });

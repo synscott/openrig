@@ -56,8 +56,9 @@ export async function restoreTest({ backup, keep = false, daemonDist = DAEMON_DI
 
     const daemon = await loadDaemonMigrations(daemonDist);
     if (!daemon) {
-      steps.push({ name: "migrations", ok: null, detail: "skipped: no built daemon (run npm run build)" });
-      return { ok: true, backup, home: keep ? home : undefined, steps };
+      // Without this checkout's migrations the restore is unproven, so it is not a pass.
+      step("migrations-known", false, "no built daemon to check migrations against: run npm run build -w packages/daemon");
+      return { ok: false, backup, steps };
     }
     const known = new Set(daemon.migrations.map(({ name }) => name));
     const unknown = applied.filter((name) => !known.has(name));

@@ -45,6 +45,8 @@ integrity, that every migration in the backup is known to this checkout, and tha
 the restored copy. Exit 0 only if every step passed; the temporary home is removed unless `--keep`.
 
 A failure at `migrations-known` means the backup comes from newer code than this checkout: update the checkout first.
+It also fails there when this checkout's daemon isn't built (`npm run build -w packages/daemon`): without its
+migrations the restore is unproven, so it is never reported as a pass.
 
 ## A real restore
 
