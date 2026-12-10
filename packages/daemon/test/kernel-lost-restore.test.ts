@@ -128,6 +128,38 @@ describe("daemon start with an existing kernel rig", () => {
     expect(existsSync(join(h.specsDir, "kernel"))).toBe(false);
   });
 
+  it("restores a kernel a reboot left down when one of its seats is an external CLI that is still attached", async () => {
+    // A seat joined with `rig attach` from outside (another machine, or Windows beside WSL) survives the reboot that took
+    // the tmux seats down. Reconcile never touches it, so its session still reads running. It isn't the daemon's to
+    // bring back, and it doesn't make the kernel live.
+    const h = host();
+    const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+    h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+    h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+    h.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    const tracker = await h.daemonStart(restore);
+    expect(h.statuses()).toEqual(["detached", "detached", "running"]);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith(h.rig.id);
+    // The stubbed restore returns at once without launching anything, so the tracker reads its seats: the external one
+    // runs and the two the restore owns aren't back.
+    expect(tracker.getStatus().kernelState).toBe("partial_ready");
+    expect(h.bootstrap.bootstrap).not.toHaveBeenCalled();
+  });
+
+  it("a kernel stopped with `rig down kernel` reads stopped, not live, while its external CLI seat still runs", async () => {
+    const h = host();
+    const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+    h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+    h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+    // A tmux seat with its own seat running stays live whatever the external one does.
+    expect(classifyManagedKernel(h.rigRepo, h.sessionRegistry)).toMatchObject({ kind: "live" });
+    // The tmux seats were stopped on purpose: stopped, not live because the external seat still runs.
+    await h.down();
+    expect(classifyManagedKernel(h.rigRepo, h.sessionRegistry, await h.reconcile())).toEqual({ kind: "stopped" });
+  });
+
   it("doesn't bring back a kernel that was already down before this start, or its old conversations", async () => {
     const h = host();
     h.reboot();
