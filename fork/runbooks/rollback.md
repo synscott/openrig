@@ -1,48 +1,95 @@
-# Rollback: back to the npm release
+# Rollback: back to the previous fork build
 
-Status on 2026-12-09: the fleet runs the npm release `@openrig/cli` **0.7.30** (`rig --version` prints
-`0.7.30 (6e5b5072)`). No fork build has been installed yet (Syn, 2026-12-09: not until the ship loop has landed a few
-pull requests), so there is nothing to roll back today. This runbook is for the day a fork build becomes the running copy.
+The fleet runs a **fork build**, not the npm release. On 2026-12-10 `rig --version` prints `0.7.30 (6937d3c3)`: fork
+`main` at pull request #16, installed at 14:02. The build before it was `0dcfc208` (pull request #11), installed
+2026-12-09. Rolling back means installing the previous fork build's tarball again. Going back to the npm release is the
+last resort, under [Back to the npm release](#back-to-the-npm-release).
 
-## Is the fork build running?
+Every fork build reports the same version, `0.7.30`. Only the commit in brackets tells two builds apart.
+
+## Is a fork build running, and which one?
 
 ```
-node scripts/check-running-version.mjs <merge sha>
+node scripts/check-running-version.mjs <commit>
 ```
 
-Exit 0: the running build contains that commit. 1: it is an older fork commit. 2: unknown (unstamped or dirty build,
-or a build from outside this history, such as the npm release; that is the answer today).
+Run it from a checkout of this repository that has fetched `main`.
 
-## Before switching to a fork build (so a rollback is possible)
+- Exit 0: the running build is `<commit>` or contains it.
+- Exit 1: the running build is a commit in this history that doesn't contain `<commit>`: an older build, or one on
+  another branch.
+- Exit 2: unknown. The build is unstamped or dirty, or it isn't in this history, such as the npm release.
 
-1. Back up the home: `node scripts/backup-openrig.mjs --target <backup target>` (fork/runbooks/backup-restore.md),
-   then `node scripts/restore-test.mjs --backup <the new folder>`. Write down the folder.
-2. Note what the fork build will migrate: the restore test reports `pending` migrations. On 2026-12-09, fork `main`
-   carried 12 migrations the 0.7.30 database didn't have. Once applied, 0.7.30 runs against a schema it doesn't know.
+## Before switching to a new fork build
+
+1. Keep the tarball of the build that runs now, in a folder named for its commit. Packing writes
+   `openrig-cli-0.7.30.tgz` for every build, so the next pack overwrites the previous one:
+
+   ```
+   mkdir -p ~/openrig-builds/<running commit>
+   cp <its tarball> ~/openrig-builds/<running commit>/
+   sha256sum ~/openrig-builds/<running commit>/openrig-cli-0.7.30.tgz
+   ```
+
+   On 2026-12-10 the tarball for `0dcfc208` was `~/openrig-stage/openrig-cli-0.7.30.tgz` (SHA-256 `f7d95199…`), and
+   the tarball for `6937d3c3` was `packages/cli/openrig-cli-0.7.30.tgz` in the build worktree `~/code/openrig-run`.
+2. Back up the home: `node scripts/backup-openrig.mjs --target <backup target>`
+   ([backup and restore](backup-restore.md)). Then run `node scripts/restore-test.mjs --backup <the new folder>` and
+   write down the folder. Run the restore test from a checkout of the new build with a built daemon
+   (`npm run build -w packages/daemon`). Without the build, the step `migrations-known` fails.
+3. Read the restore test's `pending` count. It is the number of migrations the new build will apply to the live
+   database. Once they are applied, the old build runs against a schema it doesn't know. Between `0dcfc208` and
+   `6937d3c3` the count was 0.
 
 ## Roll back
 
-Follow the `openrig-upgrade` skill ("Agent-led continuity upgrade", then "Rollback is also agent-led"); it owns the
-stop, start and verification steps and the cases where you stop and hand back. For this fork, its target runtime is:
+Follow the `openrig-upgrade` skill ("Agent-led continuity upgrade", then "Rollback is also agent-led"). It owns the stop,
+start and verification steps, and the cases where you stop and hand back. For this fork, the steps are:
 
-```
-npm install -g @openrig/cli@0.7.30
-```
+1. Run `rig daemon stop`. Check that the listener on 7433 and the daemon process are gone.
+2. Install the previous build: `npm install -g ~/openrig-builds/<previous commit>/openrig-cli-0.7.30.tgz`.
+   Install after the stop and before the start, so the old daemon never runs over replaced files.
+3. Run `rig daemon start`.
 
-installed after `rig daemon stop` and before `rig daemon start`, so the old daemon never runs over replaced files.
+In the drill, a stub seat's pane process kept the same pid through the stop, the install and the start, both ways.
+That shows a daemon switch doesn't relaunch a seat. Check real seats with the step 9 checks below.
 
-Which database:
+Pick the database:
 
-- **No fork migration was applied** (the restore test showed 0 pending, or the fork build never started): keep the
-  live database.
-- **Fork migrations were applied**: start 0.7.30 against the live database first, and check `rig daemon status`,
-  `rig ps --nodes -A --json` and a queue read. Restore the pre-switch backup only if 0.7.30 fails against it; that
-  loses everything recorded since the backup, so it is Syn's decision.
+- **The restore test showed 0 pending, or the new build never started:** keep the live database.
+- **The new build applied migrations:** start the previous build against the live database first. Check
+  `rig daemon status`, `rig ps --nodes -A --json` and a queue read. Restore the pre-switch backup only if the previous
+  build fails against the live database. A restore loses everything recorded since the backup, so it is Syn's decision.
+  The drill didn't exercise this case: no migrations separate the two builds it used.
+
+If no tarball was kept, rebuild one from the commit in the build worktree: check out the commit, run `npm ci` and
+`npm run build:package`, then run `npm pack` in `packages/cli`. `build:package` assembles the daemon, UI and TUI
+into `packages/cli` and stamps the commit. A plain `npm run build` doesn't, and its tarball isn't installable as a
+fork build. The fleet's tarballs were built this way, but nobody has tested a rebuilt tarball in a rollback yet.
 
 ## Verify
 
-- `rig --version` prints `0.7.30 (6e5b5072)`.
-- `node scripts/check-running-version.mjs` exits 2 with "not in this checkout's history".
-- The seat checks from the `openrig-upgrade` skill, step 9, across every rig (`-A`).
+- `rig --version` prints `0.7.30 (<previous commit>)`.
+- `node scripts/check-running-version.mjs <previous commit>` exits 0.
+- `node scripts/check-running-version.mjs <commit you rolled back from>` exits 1.
+- `rig daemon status` reports the daemon running on 7433.
+- The seat checks from the `openrig-upgrade` skill, step 9, pass across every rig (`-A`).
 
-Report the result and the backup folder to windows-t3@kernel as a queue row.
+Report the result, the build you are back on and the backup folder to windows-t3@kernel as a queue row.
+
+## Back to the npm release
+
+Use this path only when no earlier fork build is usable. Follow the same steps with `npm install -g @openrig/cli@0.7.30`
+as the install. The npm release prints `0.7.30 (6e5b5072)` and doesn't know the fork's migrations: on 2026-12-09, fork
+`main` already carried 12 that it lacks. The database rules above apply. Afterwards
+`node scripts/check-running-version.mjs` exits 2 with "not in this checkout's history".
+
+## Drill record
+
+On 2026-12-10, dev-build@workshop installed `0dcfc208`, moved to `6937d3c3` and rolled back to `0dcfc208`, using
+copies of the fleet's own tarballs. The drill ran the stop, install and start sequence on a private daemon, tmux
+socket and home from the repository's hermetic scaffold (`packages/daemon/test/helpers/hermetic-env.ts`). Each build
+went into a private npm prefix, and the daemon listened on a random port. After the rollback, the daemon served on
+`0dcfc208`, a queue row written on each build read back, and the stub seat's pane kept its pid. The drill didn't
+exercise the `~/openrig-builds` step, a global install, the checks on port 7433, a rollback after migrations, or the
+live fleet. The transcript is in the pull request that added this section.
