@@ -1,12 +1,31 @@
 ---
 name: ship-pr
-description: "Use when taking a change to the synscott/openrig fork from a finished branch to ready-to-merge: choosing its risk tier, writing the pull request body, getting the local gate and a reviewer seat's review, running the ship-pr tick, and handing it to windows-t3@kernel to merge. Also after a merge, for friction and the running-version check. Not for upstream (mvschwarz/openrig): nothing goes there."
+description: "Use when taking a change to the synscott/openrig fork from a finished branch to ready-to-merge: choosing its risk tier, writing the pull request body, getting the local gate and a reviewer seat's review, running the ship-pr tick, and handing it to windows-t3@kernel to merge. Also at the start of each stage of work, for the skill to load, and after a merge, for friction and the running-version check. Not for upstream (mvschwarz/openrig): nothing goes there."
 ---
 
 # Ship a fork pull request
 
 Read `AGENTS.md` first. You never merge: the loop ends at ready-to-merge and a queue row to windows-t3@kernel, who
 merges as synscott. Merge rules: `.github/ship-pr.json` (changing it is high risk).
+
+## Skills per stage
+
+Load the stage's skill when the stage starts, and list it under **Skills used** in the pull request body. Claude Code
+seats load by the plugin name; Codex seats by `$name`.
+
+| Stage | Claude Code | Codex |
+|---|---|---|
+| Feature or refactor | `pstack:poteto-mode` (its playbook routes the rest) | `$poteto-mode` |
+| Bug fix | `pstack:poteto-mode`, Bug fix playbook | `$poteto-mode`, Bug fix playbook |
+| Cause unknown | `openrig:systematic-debugging` | `$debugging-and-error-recovery` |
+| Writing or changing tests | `pstack:principle-test-behavior-not-implementation` | `$principle-test-behavior-not-implementation` |
+| Commits | `agent-skills:git-workflow-and-versioning` | `$git-workflow-and-versioning` |
+| Pull request body | step 3 below, with `mattpocock-skills:pr` for wording | step 3 below, with `$pr` |
+| Docs and runbooks | `pstack:technical-writing` | `$technical-writing` |
+| Review (reviewer seat) | `pstack:thermo-nuclear-review` | `$code-review` |
+| Editing AGENTS.md or a skill | `mattpocock-skills:writing-for-agents` | `$writing-for-agents` |
+
+Codex has no `systematic-debugging` or `thermo-nuclear-review`; its column names the closest skill it can load.
 
 ## 1. Risk tier
 
@@ -43,12 +62,16 @@ temporary rule in fork/decisions/0002.
 - **Risk tier** and why.
 - **Review**: filled in by the reviewer seat (medium/high).
 - **System recap**: two or three sentences on how the system now behaves.
+- **Skills used**: the skills you loaded for this change, by name.
 
 ## 4. Review (medium and high)
 
 Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
 --tags review,ship-pr --summary "Review PR #<n> at <head sha>" --body-file <file>`). Keep that row's id: the check
 follows it through every hand-off to the row that holds the review.
+
+The reviewer compares **Skills used** with [Skills per stage](#skills-per-stage) for the stages this pull request went
+through. A missing skill is friction (area `practice`, the `friction-log` skill), not a finding that blocks the merge.
 
 The reviewer is not the author, writes findings into the pull request's Review section, and scrutinizes every changed
 test expectation. A review is bound to the commit it read:
