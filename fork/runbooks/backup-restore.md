@@ -7,8 +7,35 @@ is on GitHub and needs no backup here.
 
 - Target: Syn's Windows-side backup folder, outside the WSL disk (`/mnt/c/Users/<windows user>/openrig-backups`;
   the exact path is in the host notes, not in this public repository).
-- How often: daily (Syn, 2026-12-09). **Not scheduled yet**: the setup pull request writes the scripts and this
-  runbook only. Scheduling it is a separate change (fork/runbooks/automations.md).
+- How often: daily at 12:30 local time, as the Windows scheduled task described in "The scheduled run" below (Syn,
+  2026-12-10). Its first two runs passed on 2026-12-09.
+
+## The scheduled run
+
+A Windows scheduled task named "OpenRig backup" runs a PowerShell wrapper, `run-backup.ps1`. The wrapper is kept in
+the Windows-side backup folder, not in this repository. This is a Windows task, not OpenRig scheduled work.
+windows-t3@kernel and Syn own it (fork/runbooks/automations.md). Each run does four things:
+
+1. Runs `node scripts/backup-openrig.mjs --target <target>` in WSL, from the checkout at `/home/syn/code/openrig-fork`.
+2. Runs `node scripts/restore-test.mjs` on the new backup folder, from the same checkout.
+3. Copies the backup folder to a NAS share and checks that the SHA-256 of every copied file matches the local file.
+4. Prunes old backups, but only after the copy has been verified and only folders named `openrig-*`. It keeps the
+   newest 3 locally and the newest 30 on the NAS.
+
+**That checkout must stay on `main`.** The task runs the scripts from whatever the checkout holds, and it never pulls
+or builds them. Do your own work in a separate worktree (`git worktree add`), and never switch branches in that
+checkout. After `main` moves, run `git pull --ff-only` there. If the change touches the daemon's migrations, also run
+`npm run build -w packages/daemon`: without that build, the restore test fails at `migrations-known` (see below).
+
+When a run fails, check these, in order:
+
+- `backup.log` in the local backup folder, which gets one line per run. An `OK` line names the folder, its size and
+  the restore test's result. A `FAILED` line gives the reason. The task exits 0 on success and 1 on failure. It exits
+  2 when the backup was made and copied to the NAS but the restore test failed.
+- The last run's detail in WSL's `/tmp`. The backup script writes to `/tmp/openrig-backup-last.json` and
+  `/tmp/openrig-backup-last.err`, and the restore test writes its steps to `/tmp/openrig-restore-test-last.json`.
+  Each run overwrites these files and a WSL restart deletes them, so read them soon after the failure.
+- Task Scheduler's history for "OpenRig backup", if the run never started or the wrapper itself could not start.
 
 ## Back up
 
@@ -31,8 +58,8 @@ node scripts/backup-openrig.mjs --target <target>
   `--include-transcripts`. **Still copied:** `shared-docs/`, `state/`, `refocus/` and `workspace/`, which hold seat
   session content, notes and reports, and whatever a seat wrote there. They are what a restore needs, and they leave
   the WSL disk with the backup.
-- Measured on 2026-12-09: about 15 seconds, about 90 MB per backup. Keep a week of daily backups; delete older ones by
-  hand until a pruning step exists.
+- Measured on 2026-12-09: about 15 seconds and about 90 MB per backup. The scheduled run prunes old backups itself
+  (see above). Backups made by hand outside it are yours to delete.
 
 ## Restore test (run after every backup, and before relying on one)
 

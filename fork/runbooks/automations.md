@@ -1,13 +1,26 @@
 # Automations
 
-Actions is off (fork/decisions/0002), so automations run as OpenRig scheduled work: a watchdog or timer that puts a
-queue row in front of a seat, never a GitHub workflow. None is scheduled by the setup pull request. Each one, when it
-exists, opens at most one pull request per run, through the ship loop like any other change, and never merges.
+Actions is off (fork/decisions/0002), so automations run as OpenRig scheduled work, never as a GitHub workflow.
+OpenRig scheduled work is a watchdog or timer that puts a queue row in front of a seat. Each automation, once it exists,
+opens at most one pull request per run and never merges. That pull request goes through the ship loop like any other
+change.
+
+## Scheduled
 
 | Automation | When | What a run does | Owner |
 |---|---|---|---|
-| Friction sweep (first) | Daily | Takes the highest-priority open `friction` row without `needs-decision`, fixes it in one pull request or closes it with a note | main-lead routes, an implementer seat fixes |
-| Backup | Daily | `backup-openrig.mjs`, then `restore-test.mjs` on the new folder; files friction if either fails | to decide |
+| Backup (first) | Daily, 12:30 local | `backup-openrig.mjs`, then `restore-test.mjs` on the new folder, then a NAS copy with a hash check (fork/runbooks/backup-restore.md) | windows-t3@kernel and Syn |
+
+The backup is the exception to the rule above. It is a **Windows scheduled task** ("OpenRig backup"), not OpenRig
+scheduled work (Syn approved, 2026-12-10). It opens no pull requests and puts no queue row in front of a seat. A
+failed run is written to `backup.log` in the backup folder, and no one is woken. It runs the scripts from the checkout at `/home/syn/code/openrig-fork`, so that checkout stays
+on `main`. To stop it, disable the task in Windows Task Scheduler. That is windows-t3's or Syn's call.
+
+## Not scheduled yet
+
+| Automation | When | What a run does | Owner |
+|---|---|---|---|
+| Friction sweep (next) | Daily | Takes the highest-priority open `friction` row without `needs-decision`, fixes it in one pull request or closes it with a note | main-lead routes, an implementer seat fixes |
 | Docs freshness | Daily, skipped with no commits in 24 h | Fixes `AGENTS.md`, `fork/` and skill text that recent commits made stale | to decide |
 | Test pruning | Daily, skipped with no commits in 24 h | Removes redundant or flaky tests while keeping behaviour covered | to decide |
 | Legacy reaper | Weekly | Removes expired flags (fork/flags.md) and `Cleanup:` rows whose "ready when" holds | to decide |
