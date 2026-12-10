@@ -16,48 +16,12 @@
     },
     {
       "package": "daemon",
-      "file": "test/runner-conformance-check.test.ts",
-      "test": "the runner conformance check > gives a slow-starting runner its full start-up bound on the scaled clock",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064748-8bf3ef4585282ea2"
-    },
-    {
-      "package": "daemon",
-      "file": "test/runner-conformance-check.test.ts",
-      "test": "the runner conformance check > still passes a runner that keeps the contract when --wait-ms triples every bound",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064748-8bf3ef4585282ea2"
-    },
-    {
-      "package": "daemon",
       "file": "test/staging-docker-invoker.test.ts",
       "test": "makeRealStagingDocker — real process groups and parent signals (POSIX only) > parent SIGQUIT mid-step (host handler: none): no descendant of either side survives, parent ends as it would have",
       "kind": "load-only",
       "firstSeen": "2026-12-09, fork main 84bc8403d",
       "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns)",
       "cleanupRow": "qitem-20261209064749-4dee12fd03a88231"
-    },
-    {
-      "package": "daemon",
-      "file": "test/successor-cutover-terminal-pin.test.ts",
-      "test": "a handover's cutover and its retiree's terminal, on a real tmux server (#3901) > a terminal read that is unreadable after a good one isn't a change: the pane-level stop goes on, reported forced, and the handover continues",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064747-93436956366a3eca"
-    },
-    {
-      "package": "daemon",
-      "file": "test/successor-cutover-terminal-pin.test.ts",
-      "test": "a handover's cutover and its retiree's terminal, on a real tmux server (#3901) > late unreadable identity still permits the guarded pane stop to escalate from TERM to KILL",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064747-93436956366a3eca"
     },
     {
       "package": "daemon",
