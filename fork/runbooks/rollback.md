@@ -16,7 +16,8 @@ node scripts/check-running-version.mjs <commit>
 Run it from a checkout of this repository that has fetched `main`.
 
 - Exit 0: the running build is `<commit>` or contains it.
-- Exit 1: the running build is an older fork commit that doesn't contain `<commit>`.
+- Exit 1: the running build is a commit in this history that doesn't contain `<commit>`: an older build, or one on
+  another branch.
 - Exit 2: unknown. The build is unstamped or dirty, or it isn't in this history, such as the npm release.
 
 ## Before switching to a new fork build
@@ -50,8 +51,8 @@ start and verification steps, and the cases where you stop and hand back. For th
    Install after the stop and before the start, so the old daemon never runs over replaced files.
 3. Run `rig daemon start`.
 
-Seats keep running through the stop, the install and the start. In the drill, the stub seat's pane process stayed the
-same across both switches.
+In the drill, a stub seat's pane process kept the same pid through the stop, the install and the start, both ways.
+That shows a daemon switch doesn't relaunch a seat. Check real seats with the step 9 checks below.
 
 Pick the database:
 
@@ -62,7 +63,9 @@ Pick the database:
   The drill didn't exercise this case: no migrations separate the two builds it used.
 
 If no tarball was kept, rebuild one from the commit in the build worktree: check out the commit, run `npm ci` and
-`npm run build`, then run `npm pack` in `packages/cli`. Nobody has tested a rebuilt tarball in a rollback yet.
+`npm run build:package`, then run `npm pack` in `packages/cli`. `build:package` assembles the daemon, UI and TUI
+into `packages/cli` and stamps the commit. A plain `npm run build` doesn't, and its tarball isn't installable as a
+fork build. The fleet's tarballs were built this way, but nobody has tested a rebuilt tarball in a rollback yet.
 
 ## Verify
 
@@ -83,8 +86,10 @@ as the install. The npm release prints `0.7.30 (6e5b5072)` and doesn't know the 
 
 ## Drill record
 
-On 2026-12-10, dev-build@workshop installed `0dcfc208`, moved to `6937d3c3` and rolled back to `0dcfc208` with these
-steps, using the fleet's own tarballs. The drill ran on a private daemon, tmux socket and home from the repository's
-hermetic scaffold (`packages/daemon/test/helpers/hermetic-env.ts`). Each build went into a private npm prefix. After
-the rollback, the daemon served on `0dcfc208`, a queue row written on each build read back, and the stub seat ran
-through both switches without a relaunch. The transcript is in the pull request that added this section.
+On 2026-12-10, dev-build@workshop installed `0dcfc208`, moved to `6937d3c3` and rolled back to `0dcfc208`, using
+copies of the fleet's own tarballs. The drill ran the stop, install and start sequence on a private daemon, tmux
+socket and home from the repository's hermetic scaffold (`packages/daemon/test/helpers/hermetic-env.ts`). Each build
+went into a private npm prefix, and the daemon listened on a random port. After the rollback, the daemon served on
+`0dcfc208`, a queue row written on each build read back, and the stub seat's pane kept its pid. The drill didn't
+exercise the `~/openrig-builds` step, a global install, the checks on port 7433, a rollback after migrations, or the
+live fleet. The transcript is in the pull request that added this section.
