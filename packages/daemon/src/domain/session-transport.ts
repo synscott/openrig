@@ -1352,6 +1352,11 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** One turn of the event loop. A wait's poll loop takes it after each poll: an injected sleep or a mocked read can
+ *  resolve without one, and a loop of microtasks alone starves every timer, a caller's timeout included. (Under fully
+ *  faked timers this setImmediate is faked too, and advances with them.) */
+const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 function countOccurrences(haystack: string, needle: string): number {
   if (!needle) return 0;
   let count = 0;
@@ -5061,6 +5066,7 @@ export class SessionTransport {
       const remainingMs = deadline - this.monotonicNow();
       if (remainingMs <= 0 || input.singleObservation) return expire();
       await this.sleep(Math.min(this.waitForIdlePollMs, remainingMs));
+      await yieldToEventLoop();
     }
   }
 
