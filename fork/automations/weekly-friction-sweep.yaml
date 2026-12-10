@@ -1,0 +1,4 @@
+policy: periodic-reminder
+target:
+  session: "main-lead@openrig-maintenance"
+message: "Weekly friction and cleanup sweep (fork/runbooks/automations.md). 1. List the open rows: rig queue list -A --tag friction, then rig queue list -A --tag cleanup. 2. Close each row that is already fixed: --state done --closure-reason no-follow-on, with a note that links the PR or commit. Leave the others open, and fix nothing in this sweep. 3. File one row to windows-t3@kernel with tags sweep,friction and a body of at most ten lines: open counts by priority, the rows closed this run, and the three highest-priority open rows. Then run t3-nudge <that row's id>."
