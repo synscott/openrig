@@ -24,6 +24,9 @@ the live daemon). It runs the typecheck and the whole test suite (about 30 minut
 to `.autopilot/gate-lane-verdict.json`. With Actions off, this local gate is the CI (fork/decisions/0002). Know before
 you run it:
 
+- **It runs under a hard memory cap** (`16G`, swap included; `OPENRIG_GATE_MEMORY_MAX` changes it). A vitest
+  worker that grew to 29 GB took WSL and the whole fleet down for 16 hours on 2026-12-10. A run the cap killed ends with
+  `run-capped: MEMORY CAP HIT` and exit 137: find what grew, don't rerun it as a flake.
 - **It is red on this host today**, in the tests listed in `fork/gate-known-failures.json` (temporary rule in
   fork/decisions/0002). Anything else failing is yours.
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
@@ -34,8 +37,15 @@ you run it:
 - **Don't let the suite see your seat.** For a narrow run, remove at least
   `TMUX TMUX_PANE OPENRIG_SESSION_NAME OPENRIG_HOME OPENRIG_DB OPENRIG_URL OPENRIG_PORT` (`env -u NAME ...`).
 
-While you work, run the narrowest thing that proves your change (`npx vitest run <file>` in the package, or
-`node --test scripts/<file>.test.mjs`), then the gate on the head you will ship.
+While you work, run the narrowest thing that proves your change, then the gate on the head you will ship. Every
+test run goes under a memory cap too: vitest, native tests, `node --test`. From the package folder:
+
+```
+../../scripts/run-capped.sh 8G npx vitest run test/<file>.test.ts
+```
+
+or from the repository root, `scripts/run-capped.sh 8G node --test scripts/<file>.test.mjs`. Raise 8G only for a run
+you know needs it, and never beyond the gate's cap.
 
 Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`. It runs `npm run lint`.
 
