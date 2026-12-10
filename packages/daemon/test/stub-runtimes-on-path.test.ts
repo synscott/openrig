@@ -7,7 +7,7 @@ import { probeCodexDaemonSupport } from "../src/domain/codex-daemon-support.js";
 import { prepareHermeticEnv, type HermeticScaffold } from "./helpers/hermetic-env.js";
 import { realRuntimesRequested } from "../../../test/stub-runtimes.js";
 
-// Daemon tests must never run the host's real `codex` or `claude`. Under a fixture HOME the host's
+// Daemon tests must never run the host's real `codex`, `claude`, `pi` or `omp`. Under a fixture HOME the host's
 // ~/.local/bin/codex wrapper can hang (mise use -g), and every daemon start probes `codex --version`.
 // The shared vitest setup and prepareHermeticEnv put stubs first on PATH instead.
 
@@ -19,7 +19,7 @@ function resolveOnPath(binary: string, pathVar: string): string | undefined {
   return undefined;
 }
 
-describe("stub codex and claude on the test PATH", () => {
+describe("stub codex, claude, pi and omp on the test PATH", () => {
   it.each(["seat-handover-model-fidelity-e2e.test.ts", "seat-lifecycle-set-model-resume-e2e.test.ts"])(
     "allows only the opted-in native e2e file %s", name => {
       const testPath = join(import.meta.dirname, name);
@@ -35,9 +35,9 @@ describe("stub codex and claude on the test PATH", () => {
     expect(realRuntimesRequested(env)).toBe(false);
   });
 
-  it("resolves codex and claude inside the fixture root under the vitest setup", () => {
+  it("resolves codex, claude, pi and omp inside the fixture root under the vitest setup", () => {
     const root = realpathSync(process.env["OPENRIG_HOME"]!);
-    for (const binary of ["codex", "claude"]) {
+    for (const binary of ["codex", "claude", "pi", "omp"]) {
       const resolved = resolveOnPath(binary, process.env["PATH"] ?? "");
       expect(resolved, `${binary} on PATH`).toBeDefined();
       expect(resolved!.startsWith(`${root}${sep}`) || resolved!.startsWith(`${root}-`), `${binary} -> ${resolved}`).toBe(true);
@@ -45,7 +45,7 @@ describe("stub codex and claude on the test PATH", () => {
   });
 
   it("answers --version at once with a version the runtime verifier parses", () => {
-    for (const binary of ["codex", "claude"]) {
+    for (const binary of ["codex", "claude", "pi", "omp"]) {
       const out = execFileSync(binary, ["--version"], { encoding: "utf-8", timeout: 5000 });
       expect(out).toMatch(/\d+\.\d+\.\d+/);
     }
@@ -58,7 +58,7 @@ describe("stub codex and claude on the test PATH", () => {
   });
 
   it("exits 0 at once for any other arguments", () => {
-    for (const binary of ["codex", "claude"]) {
+    for (const binary of ["codex", "claude", "pi", "omp"]) {
       const r = spawnSync(binary, ["--resume"], { encoding: "utf-8", timeout: 5000 });
       expect(r.status).toBe(0);
     }
@@ -75,11 +75,11 @@ describe("stub codex and claude on the test PATH", () => {
       for (const s of scaffolds.splice(0)) s.cleanup();
     });
 
-    it("puts codex and claude stubs inside the scaffold root ahead of the host's binaries", () => {
+    it("puts codex, claude, pi and omp stubs inside the scaffold root ahead of the host's binaries", () => {
       const s = prepareHermeticEnv({ baseEnv: { HOME: "/real-home", PATH: "/usr/bin" } });
       scaffolds.push(s);
       const root = realpathSync(s.root);
-      for (const binary of ["codex", "claude"]) {
+      for (const binary of ["codex", "claude", "pi", "omp"]) {
         const resolved = resolveOnPath(binary, s.env["PATH"] ?? "");
         expect(resolved, `${binary} on scaffold PATH`).toBeDefined();
         expect(resolved!.startsWith(`${root}${sep}`), `${binary} -> ${resolved}`).toBe(true);
