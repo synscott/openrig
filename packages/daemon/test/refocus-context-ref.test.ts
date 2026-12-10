@@ -771,9 +771,9 @@ exit 1
     // python (2 s) are fixed, so the config read may only use what is left; a gap is delivered.
     it("delivers within the 5 s hook kill when every rig call hangs", () => {
       const f = fixture();
-      const started = Date.now();
+      const started = performance.now();
       const result = hook(f, { RIG_HANG: "8" });
-      const elapsed = Date.now() - started;
+      const elapsed = performance.now() - started;
       expect(result.status).toBe(0);
       expect(elapsed).toBeLessThan(5_000);
       expect(result.context).toContain("REFOCUS (on demand)");
@@ -787,7 +787,7 @@ exit 1
     // content lookup needs. Without the content reserve this fire took over 5.2 s and was killed.
     it("delivers a slow but successful fire with a content ref inside the 5 s hook kill", () => {
       const f = fixture();
-      const started = Date.now();
+      const started = performance.now();
       const result = hook(f, {
         OPENRIG_REFOCUS_CONTENT_REF: "packs/slow-ref",
         RIG_SLOW_QUEUE_WHOAMI: "0.6",
@@ -795,7 +795,7 @@ exit 1
         RIG_SLOW_RESOLVE: "0.4",
         RIG_SLOW_CONTEXT: "1.5",
       });
-      const elapsed = Date.now() - started;
+      const elapsed = performance.now() - started;
       expect(result.status).toBe(0);
       expect(elapsed).toBeLessThan(5_000);
       expect(result.context).toContain("REFOCUS CONTENT SOURCE: OPENRIG_REFOCUS_CONTENT_REF=packs/slow-ref");
