@@ -172,7 +172,7 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
 `, { mode: 0o755 });
     let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined, server: ReturnType<typeof serve> | undefined;
     const children: ReturnType<typeof spawn>[] = []; let output = "", lostAck = false, lostResult = false, hellos = 0;
-    const savedUrl = process.env.OPENRIG_URL;
+    const savedUrl = process.env.OPENRIG_URL, savedPath = process.env.PATH;
     try {
       // Production startup selects a compiled sibling runner; source-mode startup cannot launch that JS path.
       const { createDaemon: createBuiltDaemon } = await import("../dist/startup.js");
@@ -188,6 +188,11 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       await new Promise<void>(resolve => server!.once("listening", resolve));
       const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
       process.env.OPENRIG_URL = url;
+      // The runner resolves the agent on the daemon's PATH first (OPENRIG_LAUNCH_PATH, "so the seat runs the binary the
+      // daemon checked"), then the pane's. The daemon here is this test process, so the stand-in goes first on its PATH
+      // too: otherwise a host with a real omp installed (~/.local/bin/omp) launches that one, which fails at startup
+      // without a provider configured.
+      process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
       daemon = await createBuiltDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
       const { db, deps } = daemon;
       const rig = deps.rigRepo.createRig("adoption-input"), node = deps.rigRepo.addNode(rig.id, "worker", { runtime, cwd: root });
@@ -248,6 +253,7 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       }
       server?.closeAllConnections(); server?.close(); daemon?.eventLoopMonitor.stop(); daemon?.contextMonitor.stop(); daemon?.deps.seatActivityService?.stop(); daemon?.db.close();
       if (savedUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = savedUrl;
+      if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
       if (runner === 2) fs.rmSync(preset, { force: true }); fs.rmSync(paths.seatRoot, { recursive: true, force: true }); fs.rmSync(root, { recursive: true, force: true });
     }
   }, 30000);
