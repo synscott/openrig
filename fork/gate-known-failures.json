@@ -43,15 +43,6 @@
     },
     {
       "package": "daemon",
-      "file": "test/startup.test.ts",
-      "test": "createDaemon startup composition > the production omp/0 launch consumes private authority and native input through real SSE/RPC",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064748-5c7978a05205d764"
-    },
-    {
-      "package": "daemon",
       "file": "test/successor-cutover-terminal-pin.test.ts",
       "test": "a handover's cutover and its retiree's terminal, on a real tmux server (#3901) > a terminal read that is unreadable after a good one isn't a change: the pane-level stop goes on, reported forced, and the handover continues",
       "kind": "fails-alone",
