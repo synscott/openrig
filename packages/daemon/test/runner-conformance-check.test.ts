@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { CHECK, LATE_TIMERS, check, failing, hasTmux, scaledClock } from "./helpers/runner-conformance.js";
+import { CHECK, LATE_TIMERS, check, failing, hasTmux, scaledClock, wallStep } from "./helpers/runner-conformance.js";
 
 // The contract as a whole, wrapper support, advisory results, declared skips and tolerance of slow machines. Each break
 // in cases 1-9 is in runner-conformance-breaks, case 3b is in runner-conformance-beat, and case 4b's breaks and passing
@@ -29,6 +29,22 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     const { code, report } = await check(["--cases", "1,1b,6,8", "--resume", ...clock.args], "", [], 90_000, clock.env, "sleep 3.5 && ");
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"], ["1b", "pass"], ["6", "pass"], ["8", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
+  // A host's wall clock can be stepped while its timers run on the monotonic clock: WSL2's guest clock runs slow and is
+  // caught up about 2.3 s every 32 s (measured 2026-12-10), so a wait timed on Date.now() ended that much early, 4 times as
+  // much on the scaled clock. Steps of 2.3 s every second, far more often than any host, end any wait still timed on the
+  // wall clock well inside a slow runner's start, at real speed and on the scaled clock alike.
+  it.each([
+    ["at real speed", false],
+    ["on the scaled clock", true],
+  ])("gives a slow-starting runner its full start-up bound while the wall clock steps forward, %s", async (_label, scaled) => {
+    const stepping = wallStep(2_300, 1_000);
+    const clock = scaled ? scaledClock(4, stepping) : stepping;
+    const { code, report } = await check(["--cases", "1", "--resume", ...clock.args], "", [], 90_000, clock.env, "sleep 3.5 && ");
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"]]);
     expect(code).toBe(0);
   }, 90_000);
 

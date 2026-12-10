@@ -67,12 +67,41 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Settling times and per-step bounds grow with --wait-ms on a slow machine; they never shrink below these values. The
 // fake agent's own delays and holds grow by the same factor, so each settle keeps its place against what it measures.
 const scale = (ms) => Math.round(ms * Math.max(1, opts.waitMs / 8000));
+// How far a file's modification time can read behind Date.now() read just before the file was written, found once per
+// folder. The kernel stamps files from its coarse clock, which moves in ticks (4 ms at HZ=250) and lags the fine clock
+// Date.now() reads by up to about two of them (measured on a WSL2 host: 3.7 ms ticks, lags up to 6.6 ms). So a record
+// written just after an answer can carry an earlier time. The tick is measured as the step between successive file times
+// in a quick run of writes, in whatever clock statSync reports (scaled, under a test's scaled clock), and a comparison of a file time with a logged time allows
+// two ticks, and at least 5 ms.
+const fileTimeLags = new Map();
+function fileTimeLag(dir) {
+  let lag = fileTimeLags.get(dir);
+  if (lag === undefined) {
+    const probe = join(dir, ".file-time-probe");
+    const times = [];
+    for (let i = 0; i < 20_000 && times.length < 5; i++) {
+      writeFileSync(probe, "");
+      const time = statSync(probe).mtimeMs;
+      // A time that moved less than 1 ms is the same tick read again (a clock that maps file times can add jitter).
+      if (!times.length || Math.abs(time - times.at(-1)) >= 1) times.push(time);
+    }
+    rmSync(probe, { force: true });
+    const steps = times.slice(1).map((time, i) => time - times[i]).filter((step) => step > 0);
+    lag = steps.length ? 2 * Math.min(...steps) : 0;
+    fileTimeLags.set(dir, lag);
+  }
+  return Math.max(5, Math.ceil(lag));
+}
+
+// A wait's deadline is on the monotonic clock, as its timers are. A host's wall clock can be stepped while the check runs
+// (a VM whose guest clock runs slow and is caught up: WSL2 steps it about 2.3 s every 32 s), and a deadline on Date.now()
+// would then end the wait that much early.
 async function waitFor(read, ms = opts.waitMs) {
-  const deadline = Date.now() + ms;
+  const deadline = performance.now() + ms;
   for (;;) {
     const value = read();
     if (value) return value;
-    if (Date.now() > deadline) return undefined;
+    if (performance.now() > deadline) return undefined;
     await sleep(50);
   }
 }
@@ -301,7 +330,10 @@ const cases = {
     r.check("a launch record arrives after session/new is answered", record, `no record with a nativeRef at ${h.recordPath}`);
     if (!record) return r;
     const answered = h.replyTo(asked);
-    r.check("the record is written after the answer", answered && statSync(h.recordPath).mtimeMs >= answered.at - 5, "the record's time precedes the answer");
+    const recordedAt = statSync(h.recordPath).mtimeMs;
+    const allowed = fileTimeLag(dirname(h.recordPath));
+    r.check("the record is written after the answer", answered && recordedAt >= answered.at - allowed,
+      `the record's time precedes the answer (record ${recordedAt}, answer ${answered?.at}, file times may read up to ${allowed} ms behind)`);
     r.check("format 1, this attempt, this preset", record.format === 1 && record.attempt === h.attempt && record.harness === opts.name,
       `format=${record.format} attempt=${record.attempt} harness=${record.harness}`);
     r.check("nativeRef is the agent's conversation id", record.nativeRef === "fake-session-1", `nativeRef=${record.nativeRef}`);

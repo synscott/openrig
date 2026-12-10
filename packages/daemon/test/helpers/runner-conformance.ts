@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { expect } from "vitest";
 import { shellQuote } from "../../src/adapters/shell-quote.js";
+import { type ClockEnv, monoNowMs, passEnv } from "./wall-step.js";
+export { wallStep } from "./wall-step.js";
 
 // The runner conformance check that ships in docs/reference, run against a test double that keeps the contract, and
 // against copies of it that each break one promise: the check must pass the first and catch every break. The cases are
@@ -39,10 +41,21 @@ export const failing = (report: Report) => report.results.filter((r) => r.status
 // its conversation is such latency, and the check's default bound for it is 8 s: --launch-wait-ms keeps that bound at 8 s of
 // wall time, so a slow or busy machine gets the same time to start a runner as in an unscaled run.
 const DEFAULT_LAUNCH_WAIT_MS = 8_000;
-export function scaledClock(factor = 4): { args: string[]; env: NodeJS.ProcessEnv } {
+export function scaledClock(factor = 4, base?: ClockEnv): ClockEnv {
+  const clock = scaledClockEnv(factor, base);
+  return { args: ["--launch-wait-ms", String(DEFAULT_LAUNCH_WAIT_MS * factor), ...clock.args], env: clock.env };
+}
+
+const passedNames = (args: string[]) => args.filter((_, i) => args[i - 1] === "--pass-env");
+
+/** The scaled clock's environment and the --pass-env flags that carry it to the double and its fake agent. Its start is
+ *  recorded on both the wall clock and the monotonic one, which scaled time is read off. A `base` (wallStep) loads first. */
+export function scaledClockEnv(factor = 4, base?: ClockEnv): ClockEnv {
+  const env = base?.env ?? process.env;
   return {
-    args: ["--launch-wait-ms", String(DEFAULT_LAUNCH_WAIT_MS * factor), "--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
-    env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(SCALED_CLOCK)}`, OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
+    args: passEnv(...passedNames(base?.args ?? []), "NODE_OPTIONS", "OPENRIG_TEST_CLOCK_SCALE", "OPENRIG_TEST_CLOCK_EPOCH", "OPENRIG_TEST_CLOCK_EPOCH_MONO"),
+    env: { ...env, NODE_OPTIONS: [base?.env.NODE_OPTIONS, `--require ${JSON.stringify(SCALED_CLOCK)}`].filter(Boolean).join(" "),
+      OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()), OPENRIG_TEST_CLOCK_EPOCH_MONO: String(monoNowMs()) },
   };
 }
 
