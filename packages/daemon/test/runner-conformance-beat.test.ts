@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SCALED_CLOCK, check, failing, hasTmux } from "./helpers/runner-conformance.js";
+import { check, failing, hasTmux, scaledClockEnv } from "./helpers/runner-conformance.js";
 
 describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // The optional working beat (section 4): a runner that beats in a quiet turn keeps 3b's promises, and each way of
@@ -9,10 +9,7 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // keeps its value in scaled time; a passing run on that clock shows it fails nothing a good runner does. They run together
   // in this file's own group so no other file's CPU work lands inside their timing windows.
   const CASE_3B_MS = 170_000;
-  const scaled = () => ({
-    args: ["--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
-    env: { ...process.env, NODE_OPTIONS: `--require=${SCALED_CLOCK}`, OPENRIG_TEST_CLOCK_SCALE: "4", OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
-  });
+  const scaled = () => scaledClockEnv(4);
   it.concurrent("passes 3b on the scaled clock for the same runner", async () => {
     const clock = scaled();
     const { code, report } = await check(["--cases", "3b", ...clock.args], " --beat", [], CASE_3B_MS, clock.env);
