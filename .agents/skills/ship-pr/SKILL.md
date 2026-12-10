@@ -120,5 +120,6 @@ outcome, anything unresolved, and for high "needs Syn". Then close or hand back 
 ## 7. After the merge
 
 - File friction for anything that slowed you down, or say why there was none (the `friction-log` skill). Not optional.
-- When a fork build is the running copy: `node scripts/check-running-version.mjs <merge sha>`. Until then it exits 2
-  ("not in this checkout's history") and there is nothing to verify.
+- Check whether the running fork build has the merge: `node scripts/check-running-version.mjs <merge sha>`. Exit 1
+  ("behind") means the fleet hasn't moved to a build containing it yet, and 0 means it has. Exit 2 means the running
+  copy isn't a fork build: see fork/runbooks/rollback.md.
