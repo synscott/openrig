@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -20,6 +20,20 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 describe.skipIf(process.platform === "win32")("a handover's cutover and its retiree's terminal, on a real tmux server (#3901)", () => {
   const NAME = "dev-impl@pinned";
   const exec = promisify(execFile);
+  /** A foreground executable named claude that ends on TERM and HUP: it sleeps `ms`; given a file, it ignores TERM and
+   *  writes the file once it does. Compiled, so the OS names the process claude: Node renames its own main thread
+   *  MainThread on Linux, and a process whose OS name and argv[0] disagree isn't identified as Claude. */
+  const AGENT_C = `#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  long ms = argc > 1 ? atol(argv[1]) : 300000;
+  if (argc > 2) { signal(SIGTERM, SIG_IGN); FILE *f = fopen(argv[2], "w"); if (f) { fputs("ready", f); fclose(f); } }
+  sleep((unsigned) ((ms + 999) / 1000));
+  return 0;
+}
+`;
   /** The adapter's terminal identity read (killSession's, and the pin's). */
   const isTerminalRead = (argv: string[]) => argv.includes("display-message") && argv.some((arg) => arg.startsWith("#{session_id}|"));
 
@@ -63,11 +77,11 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
     const rig = rigRepo.createRig("pinned");
     const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", cwd: home });
 
-    // A foreground executable named claude, under the pane's shell (this Node, renamed: it ends on TERM and HUP).
+    // A foreground executable named claude, under the pane's shell.
     const agent = path.join(home, "claude");
-    fs.copyFileSync(fs.realpathSync(process.execPath), agent);
-    fs.chmodSync(agent, 0o755);
-    const runAgent = (ms: number, setup = "") => `${shellQuote(agent)} -e ${shellQuote(`${setup}setTimeout(() => {}, ${ms})`)}`;
+    fs.writeFileSync(`${agent}.c`, AGENT_C);
+    execFileSync("cc", ["-o", agent, `${agent}.c`], { env: { PATH: process.env.PATH }, stdio: "ignore" });
+    const runAgent = (ms: number, ready?: string) => `${shellQuote(agent)} ${ms}${ready ? ` ${shellQuote(ready)}` : ""}`;
     await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, `${runAgent(300_000)}; :`);
     const pane = (await tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_id}")).split("\n")[0]!;
     const session = sessionRegistry.registerSession(node.id, NAME);
@@ -147,8 +161,7 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
     const h = await harness({ before: (argv) => { if (isTerminalRead(argv) && ++reads > 1) throw new Error("tmux: lost server connection"); } });
     try {
       const ready = path.join(h.home, "term-handler-ready");
-      const setup = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(ready)}, 'ready');`;
-      await h.tmux("respawn-pane", "-k", "-t", h.pane, `exec ${h.runAgent(300_000, setup)}`);
+      await h.tmux("respawn-pane", "-k", "-t", h.pane, `exec ${h.runAgent(300_000, ready)}`);
       const deadline = Date.now() + 5_000;
       while (!fs.existsSync(ready) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
       expect(fs.existsSync(ready)).toBe(true);

@@ -52,24 +52,6 @@
     },
     {
       "package": "daemon",
-      "file": "test/successor-cutover-terminal-pin.test.ts",
-      "test": "a handover's cutover and its retiree's terminal, on a real tmux server (#3901) > a terminal read that is unreadable after a good one isn't a change: the pane-level stop goes on, reported forced, and the handover continues",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064747-93436956366a3eca"
-    },
-    {
-      "package": "daemon",
-      "file": "test/successor-cutover-terminal-pin.test.ts",
-      "test": "a handover's cutover and its retiree's terminal, on a real tmux server (#3901) > late unreadable identity still permits the guarded pane stop to escalate from TERM to KILL",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064747-93436956366a3eca"
-    },
-    {
-      "package": "daemon",
       "file": "test/terminal-server-lost-and-back-native.test.ts",
       "test": "a tmux server taken away and brought back > records the loss and the return once each, holds only the lost server's seat, and never starts a server",
       "kind": "load-only",
