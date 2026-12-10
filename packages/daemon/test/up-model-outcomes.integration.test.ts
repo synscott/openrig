@@ -18,6 +18,8 @@ describe("rig up reports launch facts, not model catalog membership", () => {
   beforeAll(async () => {
     bin = mkdtempSync(join(tmpdir(), "up-model-bin-"));
     scaffold = prepareHermeticEnv({ baseEnv: { PATH: bin + delimiter + process.env.PATH, TERM: "xterm-256color", SHELL: "/bin/bash" } });
+    // The scaffold's runtime stubs (a pi that exits at once) go ahead of baseEnv's PATH; this test's own pi goes ahead of them.
+    scaffold.env.PATH = bin + delimiter + scaffold.env.PATH;
     writeFileSync(join(scaffold.home, ".zshrc"), "\n");
     writeFileSync(join(bin, "pi"), String.raw`#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
