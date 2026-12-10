@@ -1,9 +1,14 @@
-// Stub `codex` and `claude` binaries for the test PATH.
+// Stub `codex`, `claude`, `pi` and `omp` binaries for the test PATH.
 //
 // Daemon startup probes `codex --version` (and bootstrap probes `claude --version`). A test that
 // reaches the host's real binary under a fixture HOME can hang there: the ~/.local/bin/codex wrapper
 // runs `mise use -g codex`, which never returns without the real home. On 2026-10-15 that left 102
 // orphaned `codex --version` probes behind a test run.
+//
+// Pi and OMP seats are launched by a runner that looks for the agent on the daemon's PATH first
+// (OPENRIG_LAUNCH_PATH), and the daemon under test is often the vitest process. A test that put its
+// stand-in only on a pane's PATH then started the host's real omp from inside the gate (startup.test.ts,
+// 2026-12-10). Their stubs stand in for the host's binaries, as codex's and claude's do.
 //
 // The stubs answer at once instead of leaving the lookup to fail: a missing binary would change what
 // the runtime verifier records ("not found" instead of "verified"), and so what startup and bootstrap
@@ -22,6 +27,15 @@ const STUBS = {
   claude: {
     version: "2.1.0 (Claude Code)",
     help: ["Usage: claude [options] [prompt]", "", "Options:", "  -h, --help"],
+  },
+  // What a host prints: Pi a bare version, OMP "omp/<version>".
+  pi: {
+    version: "1.3.0",
+    help: ["Usage: pi [options] [prompt]", "", "Options:", "  -h, --help"],
+  },
+  omp: {
+    version: "omp/18.4.2",
+    help: ["Usage: omp [options] [prompt]", "", "Options:", "  -h, --help"],
   },
 } as const;
 
@@ -42,7 +56,7 @@ export function realRuntimesRequested(
 }
 
 /**
- * Write `codex` and `claude` stubs into `<parent>/<stub dir>` and return that directory. A stub prints
+ * Write `codex`, `claude`, `pi` and `omp` stubs into `<parent>/<stub dir>` and return that directory. A stub prints
  * a fixed version for `--version`, a usage text for `--help`, and exits 0 at once for any other arguments.
  * Idempotent.
  */
