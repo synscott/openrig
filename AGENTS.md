@@ -44,6 +44,8 @@ Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`. 
 Use the `ship-pr` skill (`.agents/skills/ship-pr/SKILL.md`): risk tier, pull request body, review, the ship-pr tick,
 and the hand-off to windows-t3@kernel. Merge rules are in `.github/ship-pr.json`; changing that file is high risk.
 Always tick ship-pr with `--input` from `scripts/ship-pr-state.mjs`: its built-in GitHub adapter can't see the gate.
+At the start of each stage (feature, bug fix, unknown cause, tests, commits, pull request body, docs, review, editing
+AGENTS.md or a skill), load the skill its "Skills per stage" table names.
 
 ## Where things are
 
