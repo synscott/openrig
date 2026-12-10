@@ -133,6 +133,9 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
   const runtime = input.runtime!;
   const name = RUNTIME_NAME[runtime] ?? runtime;
   if (input.pin === null) return { state: "not_identified", detail: `${name}'s terminal (its tmux session and server) couldn't be read, so it wasn't sent its own exit.` };
+  const changed = (): RuntimeExitOutcome => ({ state: "terminal_changed",
+    detail: `${name}'s pane is no longer in the tmux session and server it was first read in (the server may have been replaced), so nothing more was sent to it.` });
+  if (input.pin && await input.pin.read(input.pane) === "changed") return changed();
   const read = { target: input.pane, tmux: { getPanePid: (target: string) => tmux.getPanePid(target) }, listProcesses };
   const verified = runtime === "claude-code" ? await verifyClaudePaneRuntime(read) : await verifyCodexPaneProcess(read);
   if (!verified?.process.startedAt) {
@@ -154,8 +157,6 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
   // A signal the check refused, in words: the adapter's own message names only the process.
   const notSent = (result: { message: string }) => lastFailure() === "terminal_unread"
     ? "its terminal (tmux session and server) couldn't be read just before it" : sentence(result.message);
-  const changed = (): RuntimeExitOutcome => ({ state: "terminal_changed",
-    detail: `${name}'s pane is no longer in the tmux session and server it was first read in (the server may have been replaced), so nothing more was sent to it.` });
   const started = Date.now();
   const seconds = () => `${((Date.now() - started) / 1000).toFixed(1)} s`;
 
