@@ -18,7 +18,7 @@ import {
 } from "./pane-binding-observation.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
-import { SessionTransport, type SendResult } from "./session-transport.js";
+import { SessionTransport, monotonicMs, type SendResult } from "./session-transport.js";
 
 /** Describe a failed identity-hint send by what the transport positively reported about the seat's input. Only
  *  `inputPhase: "not_reached"` establishes that nothing was written; an `attempted` write may have landed, a `written`
@@ -184,6 +184,7 @@ export class ClaimService {
     this.ompTuiStateStore = deps.ompTuiStateStore ?? null;
     this.sessionTransport = this.tmuxAdapter ? new SessionTransport({
       db: deps.db, rigRepo: deps.rigRepo, sessionRegistry: deps.sessionRegistry, tmuxAdapter: this.tmuxAdapter, eventBus: deps.eventBus,
+      monotonicNow: monotonicMs,
     }) : null;
   }
 

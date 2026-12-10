@@ -25,7 +25,7 @@ import { readSeatClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { RigRepository } from "./rig-repository.js";
 import { refreshRigClaudeManagedBlockFile } from "./claude-managed-block-source.js";
-import { SessionTransport, inspectStartupStagedText } from "./session-transport.js";
+import { SessionTransport, inspectStartupStagedText, monotonicMs } from "./session-transport.js";
 import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
@@ -389,6 +389,7 @@ export class StartupOrchestrator {
       sessionRegistry: deps.sessionRegistry,
       tmuxAdapter: deps.tmuxAdapter,
       eventBus: deps.eventBus,
+      monotonicNow: monotonicMs,
     });
   }
 
