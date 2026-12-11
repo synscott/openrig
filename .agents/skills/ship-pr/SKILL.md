@@ -27,6 +27,20 @@ seats load by the plugin name; Codex seats by `$name`.
 
 Codex has no `systematic-debugging` or `thermo-nuclear-review`; its column names the closest skill it can load.
 
+## Wait by push
+
+Every turn rereads your whole context, so a turn spent checking on something is the most expensive kind. In the
+fleet's token research (2026-12-10), coordination was 27–62% of the busy seats' spend. Let events wake you:
+
+- **Waiting for work or an answer:** run `rig queue wait --timeout <seconds>` in the background; it exits, and wakes
+  you, when a row for you arrives. To wait on another seat, block your row on their request
+  (`rig queue update <your row> --state blocked --blocked-on <request id>`): it comes back pending when they close it.
+- **Holding work:** `rig queue block <row> --on <blocker> --wake-after <duration>`, so the wake is armed with the park.
+- **Long commands** (a gate, a test run): run them in the background and let the exit wake you.
+- **A peer's screen:** one `rig capture` when a decision needs it, then back to waiting.
+- **Rows** stay short: the claim, the numbers, and links to the evidence (pull request, log path, row ids).
+- **Nudges:** one per pull request at its hand-off, with every update batched into it.
+
 ## 1. Risk tier
 
 - **high**: anything that leaves the fork; the upstream catch-up merge; merge rules (`.github/ship-pr.json`,
