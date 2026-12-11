@@ -28,6 +28,8 @@ async function readRecords(logPath: string): Promise<Array<Record<string, unknow
   return text.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+const HEALTHZ_WITHIN_MS = 60_000;
+
 describe("drainSlowOpRecorderOnShutdown — bounded shutdown drain", () => {
   it("returns exit 0 and persists queued records when a real recorder drains cleanly", async () => {
     const { drainSlowOpRecorderOnShutdown } = await loadIndex();
@@ -128,7 +130,7 @@ describe("drainSlowOpRecorderOnShutdown — bounded shutdown drain", () => {
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
-  }, 30_000);
+  }, HEALTHZ_WITHIN_MS + 20_000);
 
   it("is bounded with no other referenced handles: a hanging close logs and exits nonzero", async () => {
     // No setInterval, no server — the ONLY thing that may keep the process
@@ -175,18 +177,20 @@ function getFreePort(): Promise<number> {
 }
 
 async function waitForHealthz(port: number, child: ReturnType<typeof spawn>, stderr: () => string): Promise<void> {
-  const deadline = Date.now() + 20_000;
+  // Boots the whole daemon through tsx: 10-11 s alone, 17-21 s under 32 CPU hogs, so the old 20 s bound
+  // failed in loaded gates. Timed on the monotonic clock: this host's wall clock steps forward by seconds.
+  const deadline = performance.now() + HEALTHZ_WITHIN_MS;
   let exited = false;
   child.once("exit", () => { exited = true; });
-  while (Date.now() < deadline) {
+  while (performance.now() < deadline) {
     if (exited) throw new Error(`daemon exited before ready: ${stderr()}`);
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(5_000) });
       if (res.status === 200) return;
     } catch {
       // not up yet
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error(`daemon never became healthy: ${stderr()}`);
+  throw new Error(`daemon never became healthy within ${HEALTHZ_WITHIN_MS} ms: ${stderr()}`);
 }
