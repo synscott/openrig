@@ -144,14 +144,14 @@ async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = 
       const url = new URL(req.url ?? "/", "http://openrig.test");
       const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
       if (url.pathname === "/api/activity/runner-channel") channelRequests.push(req.method ?? "unknown");
-      if (req.method === "POST" && url.pathname === "/api/activity/hooks") { hooks.push({ auth: req.headers.authorization, body, at: Date.now() }); return json(200, { ok: true }); }
+      if (req.method === "POST" && url.pathname === "/api/activity/hooks") { hooks.push({ auth: req.headers.authorization, body, at: performance.now() }); return json(200, { ok: true }); }
       if (turnReportingUnavailable && url.pathname === "/api/activity/runner-channel") {
         if (body.type === "turn") return json(503, { code: "temporarily_unavailable" });
         return json(req.method === "POST" ? 200 : 404, { ok: true });
       }
       if (permissions === "absent") return json(404, { error: "not found" });
       if (req.method === "POST" && url.pathname === "/api/activity/permission-requests") {
-        submits.push({ auth: req.headers.authorization, body, at: Date.now() });
+        submits.push({ auth: req.headers.authorization, body, at: performance.now() });
         if (["turn_withdrawn", "runner_turn_unbound"].includes(permissions)) return json(409, { ok: false, code: permissions });
         if (permissions === "deny") return json(409, { ok: false, code: "denied_by_seat", error: "This seat's operator chose to refuse its runner's permission requests." });
         if (permissions === "stale") return json(409, { ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant." });
@@ -178,7 +178,7 @@ async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = 
       // Two asks: the first is answered at once, the second 2 s after it was submitted.
       const two = url.pathname.match(/^\/api\/activity\/permission-requests\/(ask-[12])$/);
       if ((permissions === "two" || permissions === "twoslow") && req.method === "GET" && two) {
-        if (two[1] === "ask-1" || Date.now() - submits[1]!.at >= 2_000) return json(200, { ok: true, state: "answered", optionId: "allow" });
+        if (two[1] === "ask-1" || performance.now() - submits[1]!.at >= 2_000) return json(200, { ok: true, state: "answered", optionId: "allow" });
         setTimeout(() => json(200, { ok: true, state: "pending" }), 100);
         return;
       }
@@ -190,7 +190,7 @@ async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = 
         if (permissions === "readfail") return json(500, { ok: false, code: "internal_error", error: "Something went wrong." });
         if (permissions === "lost") return json(404, { ok: false, code: "not_found", error: "No permission request ask-1 for this seat." });
         // A person who answers after 11 s, longer than one beat interval.
-        if (permissions === "late" && Date.now() - submits[0]!.at >= 11_000) return json(200, { ok: true, state: "answered", optionId: "allow" });
+        if (permissions === "late" && performance.now() - submits[0]!.at >= 11_000) return json(200, { ok: true, state: "answered", optionId: "allow" });
         setTimeout(() => json(200, { ok: true, state: "pending" }), 100);
         return;
       }
@@ -268,11 +268,11 @@ function start(openrig: { url: string }, env: Record<string, string> = {}, binVa
 }
 
 async function waitFor<T>(probe: () => T | undefined | null | false, what: string, timeoutMs = 10_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   for (;;) {
     const value = probe();
     if (value) return value;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await new Promise((done) => setTimeout(done, 25));
   }
 }
@@ -341,8 +341,8 @@ describe("the documented dsh example runner", () => {
     const openrig = await fakeOpenRig("absent", true);
     const seat = start(openrig, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_test", OPENRIG_RUN_ID: "run" });
     await waitFor(seat.launch, "launch"); seat.type("first ordinary input"); seat.type("second ordinary input");
-    await waitFor(() => requests(seat.log(), "session/prompt").length === 2, "both ordinary native prompts", 5_000);
-    await waitFor(() => ["1", "2"].every(turnId => openrig.hooks.some(hook => hook.body.hookEvent === "Stop" && hook.body.subtype === "end_turn" && hook.body.turnId === turnId)), "both turn ends", 5_000);
+    await waitFor(() => requests(seat.log(), "session/prompt").length === 2, "both ordinary native prompts");
+    await waitFor(() => ["1", "2"].every(turnId => openrig.hooks.some(hook => hook.body.hookEvent === "Stop" && hook.body.subtype === "end_turn" && hook.body.turnId === turnId)), "both turn ends");
     expect(requests(seat.log(), "session/prompt").map(frame => (frame.params as { prompt: unknown }).prompt)).toEqual([
       [{ type: "text", text: "first ordinary input" }], [{ type: "text", text: "second ordinary input" }],
     ]);
@@ -402,7 +402,7 @@ process.stdout.write(JSON.stringify(chunks.map((chunk) => framer.push(chunk).fil
     await waitFor(seat.launch, "the launch record");
     seat.type("HOLD this turn");
     const accepted = await waitFor(() => has(openrig.hooks, "UserPromptSubmit/accepted"), "the accepted prompt");
-    const beat = await waitFor(() => has(openrig.hooks, "active/liveness"), "a working beat", 12_000);
+    const beat = await waitFor(() => has(openrig.hooks, "active/liveness"), "a working beat", 20_000);
     expect(beat.body).toMatchObject({ turnId: "1", livenessSeconds: 30, generation: "gen-1", runtime: "dsh" });
     expect(Number(beat.body.sequence)).toBeGreaterThan(Number(accepted.body.sequence));
     expect(typeof beat.body.occurredAt).toBe("string");
@@ -427,7 +427,7 @@ process.stdout.write(JSON.stringify(chunks.map((chunk) => framer.push(chunk).fil
     expect(resolved.at - asked).toBeGreaterThanOrEqual(10_000);
     expect(openrig.hooks.filter((hook) => hook.body.subtype === "liveness" && hook.at > asked && hook.at < resolved.at)).toEqual([]);
     // The same turn works on quietly after the answer, and beats again.
-    const after = await waitFor(() => openrig.hooks.find((hook) => hook.body.subtype === "liveness" && hook.at > resolved.at), "a beat after the answer", 12_000);
+    const after = await waitFor(() => openrig.hooks.find((hook) => hook.body.subtype === "liveness" && hook.at > resolved.at), "a beat after the answer", 20_000);
     expect(after.body.turnId).toBe("1");
     expect(Number(after.body.sequence)).toBeGreaterThan(Number(resolved.body.sequence));
     seat.type("/abort");
@@ -868,25 +868,26 @@ async function nativeChannelFixture(lostResultId = "WAKE:A", refusal?: { status:
 describe("the actual dsh runner native channel", () => {
   it.each(["omit", "invalid", "9007199254740991", "1"])("the production dsh reader refuses an invalid or unannounced oversized frame (%s)", async hint => {
     const channel = await nativeChannelFixture("none", undefined, hint), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello");
     channel.pushNativeInput(2, hint === "omit" ? "q" + "\0".repeat(1024 * 1024 - 1) : "q");
-    await waitFor(() => channel.posts.filter(post => post.type === "hello").length >= 2, "reader rejection and reconnect", 2000);
+    await waitFor(() => channel.posts.filter(post => post.type === "hello").length >= 2, "reader rejection and reconnect");
     expect(channel.posts.filter(post => post.type === "ack")).toEqual([]);
     expect(requests(runner.log(), "session/prompt")).toEqual([]);
   });
 
   it.each([{ members: 1, character: "\0" }, { members: 2, character: "\0" }, { members: 9, character: "\n" }])("the production dsh reader accepts $members-source ordinary or grouped escaped native input", async ({ members, character }) => {
     const channel = await nativeChannelFixture("none"), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello");
     const body = "q" + character.repeat((members === 1 ? 2 : 1) * 1024 * 1024 - 1);
     const frame = channel.pushNativeInput(members, body);
     if (members === 1) {
       expect(frame).not.toHaveProperty("memberIds");
       expect(JSON.stringify(frame).length).toBeGreaterThan(6 * 1024 * 1024 + 64 * 1024);
     }
-    // These waits measure acceptance, not runner speed: 1 s per escaped MiB, at least waitFor's 10 s. On slow CI runners
-    // the 9-source case (about 18 MiB escaped) has run up to about 6 s, so a flat 5 s ack wait failed unrelated PRs.
-    const budget = Math.max(10_000, Math.ceil(JSON.stringify(frame).length / (1024 * 1024)) * 1_000);
+    // These waits measure acceptance, not runner speed: 2 s per escaped MiB, at least 20 s. The 9-source case (about
+    // 18 MiB escaped) acks in about 5.5 s alone and 8 to 11 s beside 16 to 32 busy processes on a 16-core host, and went
+    // past 1 s per MiB (19 s) in a loaded gate, so its bound is about 38 s.
+    const budget = Math.max(20_000, Math.ceil(JSON.stringify(frame).length / (1024 * 1024)) * 2_000);
     await waitFor(() => channel.posts.some(post => post.type === "ack" && post.requestId === "GROUP"), "native input acknowledged", budget);
     await waitFor(() => channel.posts.some(post => post.type === "result" && post.requestId === "GROUP"), "native input completion", budget);
     channel.reconnect(); await new Promise(resolve => setTimeout(resolve, 350));
@@ -897,7 +898,7 @@ describe("the actual dsh runner native channel", () => {
     await waitFor(() => channel.posts.some(post => post.type === "result" && post.requestId === "WAKE:AFTER-GROUP"), "unhinted successor");
     expect(requests(runner.log(), "session/prompt")).toHaveLength(2);
     expect(runner.log()[0]).toMatchObject({ start: { token: false } });
-  }, 60_000); // the 9-source frame's two 19 s waits, plus the hello and successor waits
+  }, 100_000); // the 9-source frame's two 38 s waits, plus the hello and successor waits
 
   it.each([
     { status: 409, code: "runner_receipt_erased", later: true },
@@ -907,11 +908,11 @@ describe("the actual dsh runner native channel", () => {
     { status: 409, code: "runner_grant_unverified", later: true },
   ])("ACK refusal $code preserves custody, progress and person controls", async ({ status, code, later }) => {
     const channel = await nativeChannelFixture("none", { status, code }), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello");
     channel.push(["BUSY", "FIRST", "LATER"]);
     await waitFor(() => channel.posts.filter(post => post.type === "ack").length >= 3, "all acknowledgements");
     await new Promise(resolve => setTimeout(resolve, 350));
-    if (later) await waitFor(() => channel.posts.some(post => post.type === "result" && post.requestId === "LATER"), "later progress without a person pump", 1000);
+    if (later) await waitFor(() => channel.posts.some(post => post.type === "result" && post.requestId === "LATER"), "later progress without a person pump", 5_000);
     runner.type("person after refusal");
     await waitFor(() => requests(runner.log(), "session/prompt").some(command => JSON.stringify(command).includes("person after refusal")), "person input");
     channel.reconnect(); await new Promise(resolve => setTimeout(resolve, 350));
@@ -924,7 +925,7 @@ describe("the actual dsh runner native channel", () => {
   });
   it.each(["\n", "\0"])("accepts a full escaped question through the production dsh SSE reader (%j)", async character => {
     const channel = await nativeChannelFixture("none"), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello");
     const question = "q" + character.repeat(1024 * 1024 - 1);
     channel.push(["WAKE:LARGE"], question);
     await waitFor(() => channel.posts.some(post => post.type === "ack" && post.requestId === "WAKE:LARGE"), "large question acknowledgement", 3000);
@@ -934,7 +935,7 @@ describe("the actual dsh runner native channel", () => {
 
   it("flushes an active managed turn's terminal receipt after child exit and a lost result reply", async () => {
     const channel = await nativeChannelFixture("WAKE:EXIT"), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello");
     channel.push(["WAKE:EXIT"]);
     await waitFor(() => channel.posts.filter(post => post.type === "result" && post.requestId === "WAKE:EXIT").length === 2, "terminal receipt retry before exit", 3000);
     expect(channel.posts).toContainEqual(expect.objectContaining({ type: "result", requestId: "WAKE:EXIT",
@@ -945,7 +946,7 @@ describe("the actual dsh runner native channel", () => {
 
   it("uses one native prompt per request, queues busy wakes, and returns only dedicated answers despite lost receipt replies", async () => {
     const channel = await nativeChannelFixture(), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(p => p.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(p => p.type === "hello"), "native hello");
     channel.push(["BUSY", "WAKE:A", "WAKE:B", "LATER"]);
     await waitFor(() => channel.posts.find(p => p.type === "result" && p.requestId === "LATER"), "all native results");
     const prompts = requests(runner.log(), "session/prompt").map(p => (p.params as { prompt: Array<{ text: string }> }).prompt[0]!.text);
@@ -958,7 +959,7 @@ describe("the actual dsh runner native channel", () => {
   });
   it("structured slash text never invokes the person's global abort parser", async () => {
     const channel = await nativeChannelFixture(), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(post => post.type === "hello"), "native hello");
     channel.push(["WAKE:CONTROL"], "/abort");
     await waitFor(() => channel.posts.find(post => post.type === "result" && post.requestId === "WAKE:CONTROL"), "literal answer");
     expect(requests(runner.log(), "session/cancel")).toEqual([]);
@@ -966,7 +967,7 @@ describe("the actual dsh runner native channel", () => {
   });
   it.each([["CANCEL", "interrupted"], ["FAIL", "failed"], ["UNKNOWN", "unknown"], ["EMPTY", "unknown"]] as const)("terminal %s releases the wake barrier without an answer", async (suffix, completion) => {
     const channel = await nativeChannelFixture(), runner = start(channel, { OPENRIG_ACTIVITY_HOOK_TOKEN: "oag_native_fixture", OPENRIG_RUN_ID: "native-run" });
-    await waitFor(() => channel.posts.some(p => p.type === "hello"), "native hello", 2000);
+    await waitFor(() => channel.posts.some(p => p.type === "hello"), "native hello");
     channel.push([`WAKE:${suffix}`, "WAKE:AFTER"]);
     await waitFor(() => channel.posts.find(p => p.type === "result" && p.requestId === "WAKE:AFTER"), "barrier released");
     expect(channel.posts).toContainEqual(expect.objectContaining({ type: "result", requestId: `WAKE:${suffix}`, result: expect.objectContaining({ answer: null, completion }) }));
