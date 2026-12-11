@@ -72,9 +72,10 @@ AGENTS.md or a skill), load the skill its "Skills per stage" table names.
 
 ## Two OpenRigs
 
-The OpenRig running your session is the npm release, not this checkout (`rig --version`; see
-`node scripts/check-running-version.mjs`). Never restart or upgrade it to test a change, and never write to its home
-(`~/.openrig`). Test with the repository's harnesses, which start a private daemon and tmux server.
+The OpenRig running your session is a fork build installed from a packed tarball, not this checkout. `rig --version`
+names its commit, and `node scripts/check-running-version.mjs <commit>` says whether it contains one. How to tell builds
+apart and return to the previous one: [fork/runbooks/rollback.md](fork/runbooks/rollback.md). Never restart or upgrade
+it to test a change, and never write to its home (`~/.openrig`). Test with the repository's harnesses, which start a private daemon and tmux server.
 
 ## Fork-only files
 
