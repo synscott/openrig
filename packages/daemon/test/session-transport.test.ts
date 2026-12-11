@@ -3435,18 +3435,25 @@ describe("SessionTransport", () => {
     } finally { wallStep.mockRestore(); }
   });
 
-  it("an idle wait whose deadline clock never moves still lets timers run between polls (it fails as a timeout, not a hang)", async () => {
+  it("an idle wait whose deadline clock never moves still lets timers run and ends as a timeout soon after its budget", async () => {
     seedCanonicalRig();
-    // A frozen deadline clock, an instant sleep and an instant busy read: with no real turn of the event loop between polls,
-    // this loop starved every timer (vitest's own timeout too) and grew without bound.
-    const abort = new AbortController();
-    const transport = createTransport(mockTmux({ capturePaneContent: async () => BUSY_PANE }),
-      { sleep: async () => {}, waitForIdlePollMs: 1, monotonicNow: () => 0 });
-    const waiting = transport.waitUntilIdle("dev-impl@my-rig", 1_000, abort.signal);
-    const first = await Promise.race([waiting.then(() => "wait ended"), new Promise((resolve) => setTimeout(() => resolve("timer ran"), 50))]);
-    abort.abort();
-    expect(first).toBe("timer ran");
-    expect(await waiting).toMatchObject({ ok: false });
+    // A frozen deadline clock, an instant sleep and an instant busy read. With no real turn of the event loop between
+    // polls this loop starved every timer (vitest's own timeout too) and grew without bound; with the frozen clock alone
+    // it never ended. Now timers run between polls, and the wait's backstop timer ends it.
+    // A breaker keeps a regression from hanging: a heartbeat timer resets a poll count, so if polls starve the heartbeat
+    // (no yield), the 10,000th poll reads idle and the wait ends ok, failing the assertions at once instead.
+    let pollsSinceBeat = 0;
+    const heartbeat = setInterval(() => { pollsSinceBeat = 0; }, 1);
+    try {
+      const transport = createTransport(mockTmux({ capturePaneContent: async () => (++pollsSinceBeat > 10_000 ? IDLE_PANE : BUSY_PANE) }),
+        { sleep: async () => {}, waitForIdlePollMs: 1, monotonicNow: () => 0 });
+      const started = performance.now();
+      const waiting = transport.waitUntilIdle("dev-impl@my-rig", 300);
+      const first = await Promise.race([waiting.then(() => "wait ended"), new Promise((resolve) => setTimeout(() => resolve("timer ran"), 50))]);
+      expect(first).toBe("timer ran");
+      expect(await waiting).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", waitedMs: 300 });
+      expect(performance.now() - started).toBeLessThan(5_000);
+    } finally { clearInterval(heartbeat); }
   });
 
   it("#1084: idle at a dead budget still sends via one unraced observation", async () => {

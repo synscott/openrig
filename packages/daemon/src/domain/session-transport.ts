@@ -4175,7 +4175,7 @@ export class SessionTransport {
       // an idle seat at a dead budget still sends instead of losing a race
       // against a zero timer.
       const preEvidence = opts.preWaitedIdle;
-      const deadlineRemainingMs = preEvidence.deadlineAt - this.monotonicNow();
+      const deadlineRemainingMs = Math.round(preEvidence.deadlineAt - this.monotonicNow());
       if (deadlineRemainingMs > this.waitForIdlePollMs) {
         const rewait = await this.waitForIdle({
           sessionName,
@@ -5027,46 +5027,58 @@ export class SessionTransport {
         state: "unknown" as const, reason: cancelReason, evidenceSource: "pane_heuristic" as const,
         sampledAt: this.now().toISOString(), evidence: null,
       },
-      waitedMs: Math.max(0, Math.min(input.timeoutMs, input.timeoutMs - (deadline - this.monotonicNow()))),
+      waitedMs: Math.max(0, Math.min(input.timeoutMs, Math.round(input.timeoutMs - (deadline - this.monotonicNow())))),
       attempts,
     });
 
-    while (true) {
-      if (input.signal?.aborted) return cancelled();
-      if (attempts > 0 && this.monotonicNow() > deadline) return expire();
-      attempts++;
-      // A caller's cancellation also ends a pending observation (the abandoned read is ignored, never delivered on).
-      // Managed preparation's wait keeps its own behaviour: it doesn't race the read against its signal.
-      const activity = await this.observeReadinessWithin(input, deadline - this.monotonicNow(), input.cancelledBy === "caller" ? input.signal : undefined);
-      if (input.signal?.aborted) return cancelled();
-      if (activity === null || this.monotonicNow() > deadline) {
-        // A late positive observation still vetoes the explicit unknown-only restore fallback.
-        if (input.allowUnknown && activity) last = activity;
-        return expire();
-      }
-      last = activity;
-      input.onObservation?.(activity);
-      const waitedMs = input.timeoutMs - (deadline - this.monotonicNow());
+    // A backstop independent of the deadline clock: a timer a poll interval and a second past the budget. Timers run on
+    // the process's monotonic clock (and advance with faked ones), so a deadline clock that stops, or that a test freezes,
+    // still ends the wait as a timeout. It never fires before the deadline clock's own end, so that clock alone decides a
+    // wait's ordinary boundary. The poll loop's yield lets the timer fire.
+    let budgetSpent = false;
+    const budget = setTimeout(() => { budgetSpent = true; }, input.timeoutMs + this.waitForIdlePollMs + 1_000);
+    const pastDeadline = () => budgetSpent || this.monotonicNow() > deadline;
+    try {
+      while (true) {
+        if (input.signal?.aborted) return cancelled();
+        if (attempts > 0 && pastDeadline()) return expire();
+        attempts++;
+        // A caller's cancellation also ends a pending observation (the abandoned read is ignored, never delivered on).
+        // Managed preparation's wait keeps its own behaviour: it doesn't race the read against its signal.
+        const activity = await this.observeReadinessWithin(input, deadline - this.monotonicNow(), input.cancelledBy === "caller" ? input.signal : undefined);
+        if (input.signal?.aborted) return cancelled();
+        if (activity === null || pastDeadline()) {
+          // A late positive observation still vetoes the explicit unknown-only restore fallback.
+          if (input.allowUnknown && activity) last = activity;
+          return expire();
+        }
+        last = activity;
+        input.onObservation?.(activity);
+        // Whole milliseconds, as before: the monotonic clock reads fractions, and waitedMs is reported (SendResult, /api/send).
+        const waitedMs = Math.max(0, Math.round(input.timeoutMs - (deadline - this.monotonicNow())));
 
-      if (activity.state === "idle" || (input.allowUnknown && activity.state === "unknown") || (input.allowDraft && this.deliversOverDraft(activity))) {
-        return { ok: true, activity, waitedMs, attempts };
-      }
+        if (activity.state === "idle" || (input.allowUnknown && activity.state === "unknown") || (input.allowDraft && this.deliversOverDraft(activity))) {
+          return { ok: true, activity, waitedMs, attempts };
+        }
 
-      if (activity.state === "needs_input") {
-        return {
-          ok: false,
-          reason: "target_needs_input",
-          error: `Target requires attention (${activity.reason}).${clearAttentionHint(input.sessionName, activity.reason)} No text was sent.`,
-          activity,
-          waitedMs,
-          attempts,
-        };
-      }
+        if (activity.state === "needs_input") {
+          return {
+            ok: false,
+            reason: "target_needs_input",
+            error: `Target requires attention (${activity.reason}).${clearAttentionHint(input.sessionName, activity.reason)} No text was sent.`,
+            activity,
+            waitedMs,
+            attempts,
+          };
+        }
 
-      const remainingMs = deadline - this.monotonicNow();
-      if (remainingMs <= 0 || input.singleObservation) return expire();
-      await this.sleep(Math.min(this.waitForIdlePollMs, remainingMs));
-      await yieldToEventLoop();
+        const remainingMs = deadline - this.monotonicNow();
+        if (remainingMs <= 0 || budgetSpent || input.singleObservation) return expire();
+        await this.sleep(Math.min(this.waitForIdlePollMs, remainingMs));
+        await yieldToEventLoop();
+      }
+    } finally {
+      clearTimeout(budget);
     }
   }
 
