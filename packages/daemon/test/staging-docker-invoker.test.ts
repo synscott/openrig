@@ -214,9 +214,11 @@ describe.skipIf(process.platform === "win32")("makeRealStagingDocker — real pr
       process.stdout.write("step returned\\n");
     `;
     // The parent leads its own process group, so the signal can be sent to the GROUP, as a
-    // terminal's Ctrl-C is. `ulimit -c 0` then exec: a parent that dies by SIGQUIT (whose default
-    // action dumps core) must never leave a core file behind.
-    const parent = spawn("/bin/sh", ["-c", 'ulimit -c 0; exec "$@"', "sh",
+    // terminal's Ctrl-C is. A parent that dies by SIGQUIT (whose default action dumps core) must
+    // never leave a core behind. `ulimit -c 0` is not enough where core_pattern is a pipe (WSL's
+    // crash capture ignores it, and each capture takes seconds, past the bound under load); a core
+    // limit of exactly 1 byte makes the kernel skip the dump, pipe or file. prlimit is Linux-only.
+    const parent = spawn("/bin/sh", ["-c", 'command -v prlimit >/dev/null && exec prlimit --core=1:1 "$@"; ulimit -c 0; exec "$@"', "sh",
       process.execPath, "--import", "tsx", "--input-type=module", "--eval", parentSource], {
       env: {
         ...process.env,
