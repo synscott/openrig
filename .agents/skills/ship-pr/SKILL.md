@@ -137,6 +137,7 @@ outcome, anything unresolved, and for high "needs Syn". Then close or hand back 
 ## 7. After the merge
 
 - File friction for anything that slowed you down, or say why there was none (the `friction-log` skill). Not optional.
-- Check whether the running fork build has the merge: `node scripts/check-running-version.mjs <merge sha>`. Exit 1
-  ("behind") means the fleet hasn't moved to a build containing it yet, and 0 means it has. Exit 2 means the running
-  copy isn't a fork build: see fork/runbooks/rollback.md.
+- Check whether the running fork build has the merge: `node scripts/check-running-version.mjs <merge sha>`. Exit 0
+  means it does. Exit 1 ("behind") means it doesn't, usually because the fleet hasn't moved to a newer build yet.
+  Exit 2 means unknown: read its output for why (an unstamped or dirty build, a commit missing from this checkout, or
+  `rig --version` failing). fork/runbooks/rollback.md says how to tell builds apart.
