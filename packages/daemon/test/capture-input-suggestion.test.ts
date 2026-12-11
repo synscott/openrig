@@ -300,6 +300,7 @@ describe("rig capture reports the input box for agent seats only, leaving the pa
         getSessionMeta: () => ({ runtime, attachmentType: "tmux", nodeId: "n1", pane: "%1", occupant: null, resumeToken: null }),
         absenceProbeTarget: () => null,
         now: () => new Date(),
+        monotonicNow: () => Date.now(),
         recordSessionMissingVerdict: () => {},
         reconcileStartupReadiness: async () => {},
       });
@@ -399,6 +400,7 @@ describe("rig capture reports the input box for agent seats only, leaving the pa
       getSessionMeta: () => ({ runtime: "claude-code", attachmentType: "tmux", nodeId: "n1", pane: "%1", occupant: null, resumeToken: null }),
       absenceProbeTarget: () => null,
       now: () => new Date(),
+      monotonicNow: () => Date.now(),
       recordSessionMissingVerdict: () => {},
       reconcileStartupReadiness: async () => {},
       resolveSessions: async () => ({ ok: true, sessions: seats.map((sessionName) => ({ sessionName })) }),

@@ -324,6 +324,9 @@ interface StartupOrchestratorDeps {
   readFile?: (path: string) => string;
   /** Sleep between paste and submit for tmux-driven TUIs. */
   sleep?: (ms: number) => Promise<void>;
+  /** The clock for the readiness wait's deadline, in ms. The daemon passes `monotonicMs` (a stepped wall clock would end
+   *  the wait early); unwired it reads Date.now(), as before, so tests that fake Date still drive it. */
+  monotonicNow?: () => number;
   readinessSettings?: Pick<SettingsStore, "resolveOne">;
   /** Process observation for a Claude resume launch's own record of its process (#1077). */
   listProcesses?: NativeProcessLister;
@@ -361,6 +364,7 @@ export class StartupOrchestrator {
   private eventBus: EventBus;
   private tmuxAdapter: TmuxAdapter;
   private sleep: (ms: number) => Promise<void>;
+  private monotonicNow: () => number;
   private appliedLaunchStore: AppliedLaunchObservationStore;
   private sessionTransport: SessionTransport;
   private readinessSettings: Pick<SettingsStore, "resolveOne">;
@@ -377,6 +381,7 @@ export class StartupOrchestrator {
     this.tmuxAdapter = deps.tmuxAdapter;
     this.readFile = deps.readFile ?? (() => "");
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.monotonicNow = deps.monotonicNow ?? (() => Date.now());
     this.readinessSettings = deps.readinessSettings ?? new SettingsStore();
     this.listProcesses = deps.listProcesses;
     this.claudeLaunchIo = deps.claudeLaunchIo ?? { readLaunch: readNativeProcessLaunch, readVersion: claudeVersion,
@@ -1477,7 +1482,7 @@ export class StartupOrchestrator {
     input: StartupInput,
     timeoutMs: number,
   ): Promise<import("./runtime-adapter.js").ReadinessResult> {
-    const startTime = Date.now();
+    const startTime = this.monotonicNow();
     let delay = 1000; // Start at 1s
     const maxDelay = 16_000;
 
@@ -1488,7 +1493,7 @@ export class StartupOrchestrator {
         return result;
       }
 
-      const remaining = timeoutMs - (Date.now() - startTime);
+      const remaining = timeoutMs - (this.monotonicNow() - startTime);
       if (remaining <= 0) {
         // The last check's code says what the pane was doing when time ran out (a harness that returned to a shell).
         return { ready: false, reason: result.reason ?? "readiness timeout", ...(result.code ? { code: result.code } : {}) };
