@@ -37,7 +37,9 @@ afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
  *  session state when the request is made (none: no session row). */
 async function fixture({ kernel = true, operator, ownershipUnreadable = false, requester = "requester@far-host", described }: { kernel?: boolean; operator?: "running" | "exited"; ownershipUnreadable?: boolean; requester?: string; described?: Record<string, unknown> } = {}) {
   const home = mkdtempSync(join(tmpdir(), "pair-explicit-"));
-  const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  // In memory: migrating a file-backed database takes 1.5-1.8 s alone (236 migrations, each synced to disk), about
+  // 0.3 s in memory, and several times that under a loaded gate. Nothing here reopens it by path.
+  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   if (operator) {
     db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run("rig-kernel", "kernel");
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES (?, ?, ?)").run("node-operator", "rig-kernel", "operator.agent");
