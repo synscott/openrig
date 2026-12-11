@@ -15,15 +15,6 @@
       "cleanupRow": "qitem-20261209064748-1404251001a91d8a"
     },
     {
-      "package": "daemon",
-      "file": "test/staging-docker-invoker.test.ts",
-      "test": "makeRealStagingDocker — real process groups and parent signals (POSIX only) > parent SIGQUIT mid-step (host handler: none): no descendant of either side survives, parent ends as it would have",
-      "kind": "load-only",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns)",
-      "cleanupRow": "qitem-20261209064749-4dee12fd03a88231"
-    },
-    {
       "package": "cli",
       "file": "test/doctor.test.ts",
       "test": "runDoctorChecks > settles a real listener's held /healthz body the same way, through the real fetch",
