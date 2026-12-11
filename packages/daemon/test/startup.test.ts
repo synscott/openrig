@@ -458,6 +458,38 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     } finally { db.close(); }
   });
 
+  it("the daemon's send transport times its idle wait on a monotonic clock: a wall-clock step doesn't end it early", async () => {
+    // The transport createDaemon assembles (rig send's), not one a test builds. On WSL2 Date.now() steps ~2.3 s about every
+    // 32 s while timers and performance.now() run on; one step right after the first observation must not spend a 1.5 s
+    // wait for a seat that turns idle 0.4 s in. Date (Date.now() and new Date()) is stepped in-process, as the wall-step.cjs
+    // fixture behind wallStep() (#16) steps it in child processes.
+    const { db, deps } = await createDaemon({ tmuxExec: async () => "",
+      cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); } });
+    const RealDate = Date;
+    let stepMs = 0;
+    vi.stubGlobal("Date", class extends RealDate {
+      constructor(...args: unknown[]) { if (args.length === 0) super(RealDate.now() + stepMs); else super(...(args as [number])); }
+      static override now() { return RealDate.now() + stepMs; }
+    });
+    try {
+      const transport = deps.sessionTransport! as unknown as {
+        observeReadinessWithin: (...args: unknown[]) => Promise<unknown>;
+        waitForIdle: (input: Record<string, unknown>) => Promise<{ ok: boolean; reason?: string; attempts: number }>;
+      };
+      const started = performance.now();
+      vi.spyOn(transport, "observeReadinessWithin").mockImplementation(async () => {
+        stepMs = 2_300;
+        const idle = performance.now() - started >= 400;
+        return { state: idle ? "idle" : "running", reason: idle ? "prompt_visible" : "working", evidenceSource: "pane_heuristic",
+          sampledAt: new Date().toISOString(), evidence: null };
+      });
+      const result = await transport.waitForIdle({ sessionName: "worker@clock", runtime: "claude-code", attachmentType: "tmux", timeoutMs: 1_500 });
+      expect(stepMs).toBe(2_300);
+      expect(result).toMatchObject({ ok: true });
+      expect(result.attempts).toBeGreaterThan(1);
+    } finally { vi.unstubAllGlobals(); db.close(); }
+  });
+
   // Slice 51-01 stub-runtime — STEP 2 (Registry-B composition, RED-first): the PRODUCTION runtime-adapter
   // registry assembled by createDaemon must register the "stub" adapter, so a runtime:stub seat resolves at
   // the exposed AppDeps.runtimeAdapters map (NOT only via a test-injected instantiator map). RED now:

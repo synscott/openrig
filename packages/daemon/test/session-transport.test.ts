@@ -20,7 +20,7 @@ import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot
 import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_cli_attachment.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
+import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, SessionTransport, monotonicMs, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
 import { readSendOutcome } from "../src/domain/connection-contract.js";
 import { SeatDeliveryGuard, resolveGuardTarget, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -626,6 +626,7 @@ describe("SessionTransport", () => {
     eventBus?: EventBus;
     runtimeAdapters?: Record<string, TransportReadinessChecker>;
     deliverOverDraft?: () => boolean;
+    monotonicNow?: () => number;
   }) {
     return new SessionTransport({
       db,
@@ -3402,6 +3403,57 @@ describe("SessionTransport", () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("guard_unavailable");
     expect(sendTextSpy).not.toHaveBeenCalled();
+  });
+
+  it("a wall clock that steps forward during the idle wait doesn't end it early: the budget runs on a monotonic clock", async () => {
+    seedCanonicalRig();
+    // On WSL2 Date.now() steps forward ~2.3 s about every 32 s while timers and performance.now() run on. One such step,
+    // right after the first observation, must not spend a 1.5 s budget: the seat turns idle 0.4 s in and gets the text.
+    const realNow = Date.now.bind(Date);
+    let stepMs = 0;
+    const wallStep = vi.spyOn(Date, "now").mockImplementation(() => realNow() + stepMs);
+    try {
+      const started = performance.now();
+      const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
+      const localTmux = mockTmux({
+        capturePaneContent: async () => {
+          stepMs = 2_300;
+          return performance.now() - started >= 400 ? IDLE_PANE : BUSY_PANE;
+        },
+        sendText: sendTextSpy,
+      });
+      attachGuard(localTmux);
+      // The daemon's own clock for wait deadlines (startup.ts, claim-service, startup-orchestrator pass it).
+      const localTransport = createTransport(localTmux, { waitForIdlePollMs: 100, monotonicNow: monotonicMs });
+
+      const result = await localTransport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 1500 });
+
+      expect(stepMs).toBe(2_300);
+      expect(result).toMatchObject({ ok: true, sent: true });
+      expect(result.activity?.state).toBe("idle");
+      expect(sendTextSpy).toHaveBeenCalledTimes(1);
+    } finally { wallStep.mockRestore(); }
+  });
+
+  it("an idle wait whose deadline clock never moves still lets timers run and ends as a timeout soon after its budget", async () => {
+    seedCanonicalRig();
+    // A frozen deadline clock, an instant sleep and an instant busy read. With no real turn of the event loop between
+    // polls this loop starved every timer (vitest's own timeout too) and grew without bound; with the frozen clock alone
+    // it never ended. Now timers run between polls, and the wait's backstop timer ends it.
+    // A breaker keeps a regression from hanging: a heartbeat timer resets a poll count, so if polls starve the heartbeat
+    // (no yield), the 10,000th poll reads idle and the wait ends ok, failing the assertions at once instead.
+    let pollsSinceBeat = 0;
+    const heartbeat = setInterval(() => { pollsSinceBeat = 0; }, 1);
+    try {
+      const transport = createTransport(mockTmux({ capturePaneContent: async () => (++pollsSinceBeat > 10_000 ? IDLE_PANE : BUSY_PANE) }),
+        { sleep: async () => {}, waitForIdlePollMs: 1, monotonicNow: () => 0 });
+      const started = performance.now();
+      const waiting = transport.waitUntilIdle("dev-impl@my-rig", 300);
+      const first = await Promise.race([waiting.then(() => "wait ended"), new Promise((resolve) => setTimeout(() => resolve("timer ran"), 50))]);
+      expect(first).toBe("timer ran");
+      expect(await waiting).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", waitedMs: 300 });
+      expect(performance.now() - started).toBeLessThan(5_000);
+    } finally { clearInterval(heartbeat); }
   });
 
   it("#1084: idle at a dead budget still sends via one unraced observation", async () => {
