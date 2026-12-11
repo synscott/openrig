@@ -1,0 +1,17 @@
+# Antigravity's own terminal UI, on an Antigravity sign-in. Copied from the repo's agy-plain example.
+format: 1
+name: agy-plain
+command: /path/to/openrig-agy-launch --agy-home /path/to/seat-agy-home --agy /path/to/agy --model gemini-4-neon-high --rig-path /path/to/folder-with-rig --dangerously-skip-permissions
+maintainer: Your name or team
+limits:
+  - "agy's own terminal UI on an Antigravity sign-in, agy 1.5.28, first tried 2026-12-11; not a Google-supported integration"
+  - "runs with agy's --dangerously-skip-permissions, matching the rig's yolo policy; nothing is asked"
+  - "a fresh launch spends one small headless model turn to learn the conversation id; a resume doesn't"
+  - "no guidance, skills or startup files are placed, and OpenRig reports the seat's model as unknown"
+  - "activity and prompts are read from the screen only; the seat may read working at rest"
+  - "one agy home, so one agy seat"
+launch_result: true
+resume: true
+startup_assisted: false
+first_input: true
+passes_model: false

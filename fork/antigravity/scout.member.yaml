@@ -1,0 +1,8 @@
+# Member fragment for `rig add <rig> <pod> scout.member.yaml --rig-root <the rig's folder>`.
+# Replace agent_ref, profile and cwd with the rig's own.
+id: scout
+agent_ref: local:agents/workshop
+profile: code-reviewer
+runtime: agy-plain
+cwd: /path/to/the/seat/working/folder
+restore_policy: resume_if_possible

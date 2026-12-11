@@ -1,0 +1,15 @@
+--- a/openrig-agy-runner.mjs
++++ b/openrig-agy-runner.mjs
+@@ -363,6 +363,12 @@
+   // permits at once, and so does the runner when OpenRig can't answer. Only the seat's opt-in (`--deny`) refuses; a
+   // request OpenRig says isn't the current occupant's, or that a person said no to with no reject option, is cancelled.
+   const askOwner = async (requestId, toolCall, options) => {
++    // Local addition (not upstream): --allow-all answers every request with the agent's allow-once option and asks no one,
++    // matching a rig whose permission policy is builtin:yolo.
++    if (process.argv.includes("--allow-all")) {
++      const once = options.find((option) => option.kind === "allow_once") ?? options.find((option) => option.kind === "allow_always");
++      if (once) { say(`[permission] permitted by --allow-all: ${toolCall.title} (${once.optionId})`); return { outcome: { outcome: "selected", optionId: once.optionId } }; }
++    }
+     const turn = state.turn;
+     const live = () => state.running && state.turn === turn && !state.cancelRequestedAt && !agentExited;
+     const submitted = await callOpenRig("POST", "/api/activity/permission-requests", {
