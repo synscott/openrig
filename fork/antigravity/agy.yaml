@@ -1,0 +1,16 @@
+# Antigravity CLI over `agy acp`, on an Antigravity sign-in (no API key). Copied from the repo's agy example.
+format: 1
+name: agy
+command: /path/to/node /path/to/openrig-agy-runner.mjs --agy-home /path/to/seat-agy-home --agy /path/to/agy --model gemini-4-neon-high --rig-path /path/to/folder-with-rig --allow-all
+maintainer: Your name or team
+runner: true
+launch_result: true
+first_input: true
+resume: true
+limits:
+  - "local change: the runner runs with --allow-all, so every agy tool request is permitted without asking anyone (the rig policy is yolo)"
+  - "upstream checked this runner once on agy 1.5.13 with a Gemini API key; here it runs agy 1.5.28 on an Antigravity sign-in, first tried 2026-12-11"
+  - "one agy home, so one agy seat; a second seat needs its own home and sign-in"
+  - "resume uses session/resume only; agy's session/load of an unknown id succeeds silently"
+  - "permissions go through OpenRig; agy offers allow once and reject once only"
+  - "one prompt at a time; /abort and Ctrl-C cancel; input is typed into the pane"
