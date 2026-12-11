@@ -9,7 +9,7 @@ import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain
 import { collectorCommandScriptPath } from "../src/domain/claude-owned-settings.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, onTestFailed } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -146,6 +146,16 @@ function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logica
 }
 
 describe("createDaemon startup composition", () => {
+  // Production startup selects a compiled sibling runner; source-mode startup cannot launch that JS path. The built
+  // daemon loads cold in about 3 s alone and 8 s beside other files, more in a full gate, so it loads here, once and on
+  // its own budget, not inside the first launch test's 30 s.
+  let createBuiltDaemon: typeof import("../dist/startup.js").createDaemon;
+  let resolveAdapter: typeof import("../dist/adapters/community-harness-runtime-adapter.js").seatAdapter;
+  beforeAll(async () => {
+    ({ createDaemon: createBuiltDaemon } = await import("../dist/startup.js"));
+    ({ seatAdapter: resolveAdapter } = await import("../dist/adapters/community-harness-runtime-adapter.js"));
+  }, 120_000);
+
   it.each([["omp", 0], ["adoption-rpc", 2]] as const)("the production %s/%i launch consumes private authority and native input through real SSE/RPC", async (runtime, runner) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-rpc-input-")), bin = path.join(root, "bin"), log = path.join(root, "native.log");
     fs.mkdirSync(bin);
@@ -173,10 +183,11 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
     let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined, server: ReturnType<typeof serve> | undefined;
     const children: ReturnType<typeof spawn>[] = []; let output = "", lostAck = false, lostResult = false, hellos = 0;
     const savedUrl = process.env.OPENRIG_URL, savedPath = process.env.PATH;
+    // A timeout names no step, so a failure prints how long each one took.
+    const started = performance.now(), phases: string[] = [];
+    const phase = (name: string) => phases.push(`${name} +${Math.round(performance.now() - started)}ms`);
+    onTestFailed(() => console.error(`${runtime}/${runner} phases: ${phases.join(", ") || "none reached"}`));
     try {
-      // Production startup selects a compiled sibling runner; source-mode startup cannot launch that JS path.
-      const { createDaemon: createBuiltDaemon } = await import("../dist/startup.js");
-      const { seatAdapter: resolveAdapter } = await import("../dist/adapters/community-harness-runtime-adapter.js");
       server = serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
         const body = request.method === "POST" && new URL(request.url).pathname === "/api/activity/runner-channel" ? await request.clone().json() as { type: string } : null;
         if (body?.type === "hello") hellos += 1;
@@ -194,7 +205,7 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       // without a provider configured.
       process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
       daemon = await createBuiltDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
-      const { db, deps } = daemon;
+      phase("daemon"); const { db, deps } = daemon;
       const rig = deps.rigRepo.createRig("adoption-input"), node = deps.rigRepo.addNode(rig.id, "worker", { runtime, cwd: root });
       const row = deps.sessionRegistry.registerSession(node.id, seat);
       db.prepare("INSERT INTO bindings (id,node_id,tmux_session,tmux_pane) VALUES ('input-binding',?,?,'%1')").run(node.id, seat);
@@ -217,9 +228,9 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       });
       const binding = { ...deps.sessionRegistry.getBindingForNode(node.id)!, cwd: root, model: runtime === "omp" ? "anthropic/fixture" : "openrouter/fixture" };
       expect(await resolveAdapter(deps.runtimeAdapters, runtime, runner === 2 ? runtime : null)!.launchHarness(binding, { name: seat }), output).toMatchObject({ ok: true });
-      const channel = deps.runnerChannel!, outbox = deps.outboxHandler!, transport = deps.sessionTransport!;
+      phase("launched"); const channel = deps.runnerChannel!, outbox = deps.outboxHandler!, transport = deps.sessionTransport!;
       await vi.waitFor(() => expect(channel.capable(node.id, "input"), output).toBe(true), { timeout: 7000 });
-      expect(channel.capable(node.id, "wake")).toBe(false); expect(channel.capable(node.id, "cancel")).toBe(false);
+      phase("input capable"); expect(channel.capable(node.id, "wake")).toBe(false); expect(channel.capable(node.id, "cancel")).toBe(false);
       expect(db.prepare("SELECT agent_app,agent_runner,resume_type FROM sessions WHERE id=?").get(row.id))
         .toMatchObject({ agent_app: runner === 0 ? null : runtime, agent_runner: runner === 0 ? null : 2 });
       await vi.waitFor(() => expect(db.prepare("SELECT resume_type FROM sessions WHERE id=?").get(row.id))
@@ -229,6 +240,7 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       for (const text of ["LOCAL", "SLOW", "BUSY", "REFUSE"]) {
         await transport.send(seat, text, { deliveryId: text, actorSession: "sender" });
         await vi.waitFor(() => expect(outbox.runnerReceipt(text)?.stage, output).toBe(text === "REFUSE" ? "rejected" : "completed"), { timeout: 7000 });
+        phase(`sent ${text}`);
       }
       await transport.send(seat, "BUSY", { deliveryId: "BUSY", actorSession: "sender" });
       expect(prompts()).toEqual(["LOCAL", "SLOW", "BUSY", "REFUSE"]);
@@ -236,7 +248,7 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       const beforeReconnect = hellos;
       server.closeAllConnections();
       await vi.waitFor(() => { expect(hellos).toBeGreaterThan(beforeReconnect); expect(channel.capable(node.id, "input"), output).toBe(true); }, { timeout: 7000 });
-      await transport.send(seat, "BUSY", { deliveryId: "BUSY", actorSession: "sender" });
+      phase("reconnected"); await transport.send(seat, "BUSY", { deliveryId: "BUSY", actorSession: "sender" });
       expect(prompts()).toEqual(["LOCAL", "SLOW", "BUSY", "REFUSE"]);
       const native = JSON.parse(fs.readFileSync(log, "utf8").split("\n")[0]!);
       expect(native).toMatchObject({ childToken: false, childRun: false, childTransfer: false, provider: runtime === "omp" ? "fixture-omp-provider" : "fixture-rpc-provider", providerCount: 1, node: node.id, url });
