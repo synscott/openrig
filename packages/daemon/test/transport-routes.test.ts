@@ -650,10 +650,12 @@ describe("transport routes", () => {
     });
     const app = createApp({ sessionTransport: transport });
 
+    // Sleeps are instant, so the second observation ends the wait; the budget is real time, and beside other files one
+    // observation alone can take more than 50 ms.
     const res = await app.request("/api/transport/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: "dev-impl@my-rig", text: "hello", waitForIdleMs: 50 }),
+      body: JSON.stringify({ session: "dev-impl@my-rig", text: "hello", waitForIdleMs: 5000 }),
     });
     expect(res.status).toBe(200);
     const body = await res.json();
