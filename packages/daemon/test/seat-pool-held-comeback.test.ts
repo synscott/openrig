@@ -77,6 +77,14 @@ function idleState(nodeId: string): ArbitratedSeatState {
 /** A launch never returns: the daemon went away with it. */
 const never = () => new Promise<never>(() => {});
 
+/** A hook where the daemon goes away: it never settles, and `reached` resolves once a call comes to it, so a test
+ * awaits the work done before it rather than polling for that work against a deadline. */
+function goneAt() {
+  let arrive!: () => void;
+  const reached = new Promise<void>((resolve) => { arrive = resolve; });
+  return { hook: () => { arrive(); return never(); }, reached };
+}
+
 function heldWorld(config: { dropSessionCallback?: boolean; waitFailure?: boolean } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "seat-pool-held-")));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -494,10 +502,12 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     const { m, s1 } = await w.twoDrained();
     w.hooks.adapters = (logicalId) => (logicalId === "dev.impl-s1" ? {} : undefined);
     // the launch records its event and returns, and the daemon goes away before the executor reads the result
-    w.hooks.afterLaunch = () => never();
+    const gone = goneAt();
+    w.hooks.afterLaunch = gone.hook;
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await gone.reached;
+    expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1);
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptKind: "comeback", attemptState: "issued", attemptOutcome: null });
 
     w.hooks.afterLaunch = undefined;
@@ -516,10 +526,12 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     const w = heldWorld();
     const { m, s1 } = await w.twoDrained();
     w.hooks.adapters = (logicalId) => (logicalId === "dev.impl-s1" ? {} : undefined);
-    w.hooks.afterLaunch = () => never();
+    const gone = goneAt();
+    w.hooks.afterLaunch = gone.hook;
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await gone.reached;
+    expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1);
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptKind: "comeback", attemptState: "issued", attemptOutcome: null });
 
     // the event recorded `awaiting-decision` for `s1`
@@ -549,10 +561,12 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     const w = heldWorld();
     const { m, s1 } = await w.twoDrained();
     w.hooks.adapters = (logicalId) => (logicalId === "dev.impl-s1" ? {} : undefined);
-    w.hooks.afterLaunch = () => never();
+    const gone = goneAt();
+    w.hooks.afterLaunch = gone.hook;
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await gone.reached;
+    expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1);
 
     w.hooks.afterLaunch = undefined;
     w.restart(m);
@@ -571,10 +585,12 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     const w = heldWorld();
     const { m, s1 } = await w.twoDrained();
     w.hooks.harness = (session) => (session === `dev-impl-s1@${RIG}` ? { ok: false, error: "resume picker is open", recovery: "attention_required" } : undefined);
-    w.hooks.afterLaunch = () => never();
+    const gone = goneAt();
+    w.hooks.afterLaunch = gone.hook;
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await gone.reached;
+    expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1);
     const [event] = w.db.prepare("SELECT payload FROM events WHERE type = 'restore.subset_completed' AND payload LIKE ?").all(`%${s1.nodeId}%`) as Array<{ payload: string }>;
     expect((JSON.parse(event!.payload) as { result: { nodes: unknown[] } }).result.nodes).toContainEqual(
       expect.objectContaining({ nodeId: s1.nodeId, status: "attention_required" }));
@@ -603,11 +619,11 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     w.sessions.updateStartupStatus(session.id, "ready");
     w.panes.set(`dev-impl-s1@${RIG}`, 900);
     // the launch returns `alreadyRunning`, and the daemon goes away before the executor reads it
-    let returned = false;
-    w.hooks.afterLaunch = () => { returned = true; return never(); };
+    const gone = goneAt();
+    w.hooks.afterLaunch = gone.hook;
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(returned).toBe(true));
+    await gone.reached;
     expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toEqual([]);
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptKind: "comeback", attemptState: "issued", attemptOutcome: null });
 
@@ -1467,12 +1483,14 @@ describe("seat-pool held comeback: what a later change is measured from (#3395 P
     const w = heldWorld();
     const m = await w.model({ pool: { max: 1, min: 1 } });
     // the add's call never returns to this process: the daemon goes away once the node and its session exist
-    w.hooks.afterAdd = () => never();
+    const gone = goneAt();
+    w.hooks.afterAdd = gone.hook;
     w.hooks.harness = () => ({ ok: false, error: "resume picker is open", recovery: "attention_required" });
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.nodeOf(m.rigId, "dev.impl-s1")).toBeDefined());
+    await gone.reached;
+    expect(w.nodeOf(m.rigId, "dev.impl-s1")).toBeDefined();
     const node = w.nodeOf(m.rigId, "dev.impl-s1")!.id;
-    await vi.waitFor(() => expect(w.latestOf(node)).toMatchObject({ status: "running", startup: "attention_required" }));
+    expect(w.latestOf(node)).toMatchObject({ status: "running", startup: "attention_required" });
     w.hooks.harness = undefined;
     w.hooks.afterAdd = undefined;
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptState: "issued", attemptOutcome: null });
