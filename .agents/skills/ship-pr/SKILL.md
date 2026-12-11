@@ -43,7 +43,10 @@ Not high only for being AGENTS.md, the catalog, a skill, docs, tests or tooling.
 scripts/gate-clean-env.sh 2>&1 | tee .autopilot/gate.log
 ```
 
-Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). Push only after it. Keep the log at
+Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). It runs under a hard memory cap
+(`scripts/run-capped.sh`, `16G`): a run that ends in `run-capped: MEMORY CAP HIT` (exit 137) is a leak to find and
+report, never a flake to rerun. Narrow runs go under a cap too:
+`scripts/run-capped.sh 8G <command>` (exact commands in `AGENTS.md`, "Verify"). Push only after the gate. Keep the log at
 `.autopilot/gate.log`: the state script reads it. A failure is fixed, or shown to fail the same way on `main` and
 reported; never called green. While `fork/gate-known-failures.json` has entries the gate is red on this host; see the
 temporary rule in fork/decisions/0002.
