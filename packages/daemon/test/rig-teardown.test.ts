@@ -1889,6 +1889,17 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
   const NAME = "dev-impl@owned";
   const exec = promisify(execFile);
 
+  // kill-server returns once the server has been told to exit, not once it has: a client started in between can reach it
+  // as it shuts down and fail with "server exited unexpectedly". A replacement waits for the old server's process to end.
+  async function killServer(tmux: (...a: string[]) => Promise<string>) {
+    const pid = Number(await tmux("display-message", "-p", "#{pid}"));
+    await tmux("kill-server");
+    await vi.waitFor(() => {
+      try { process.kill(pid, 0); } catch { return; }
+      throw new Error(`tmux server ${pid} is still running`);
+    }, { timeout: 10_000, interval: 10 });
+  }
+
   async function harness(hook?: (argv: string[], tmux: (...a: string[]) => Promise<string>) => Promise<void>,
     shell: (command: string) => Promise<string> = async () => { throw new Error("unexpected shell execution"); }) {
     // Short socket path for macOS sockaddr_un, no inherited server, no config.
@@ -1962,7 +1973,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       await h.tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${h.node.id}`, "sleep 300");
       const session = await h.bind();
       expect(h.sessionRegistry.getBindingForNode(h.node.id)?.tmuxPane).toBe("%0");
-      await h.tmux("kill-server");
+      await killServer(h.tmux);
       await h.tmux("new-session", "-d", "-s", NAME, "sleep 301");
       expect(await h.tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{session_id} #{pane_id}")).toBe("$0 %0");
       expectLeftRunning(h, session.id, await h.teardown(), /doesn't carry this seat's OpenRig marker \(OPENRIG_NODE_ID\)/);
@@ -2121,7 +2132,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       // first: that is the next test's window.)
       if (replaced || !argv.includes("show-environment") || !argv.some((arg) => /^\$\d+$/.test(arg)) || ++markerReads < 2) return;
       replaced = true;
-      await tmux("kill-server");
+      await killServer(tmux);
       await tmux("new-session", "-d", "-s", NAME, "sleep 301");
     });
     try {
@@ -2147,7 +2158,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
     const h = await harness(async (argv, tmux) => {
       if (replaced || !argv.includes("show-environment")) return;
       replaced = true;
-      await tmux("kill-server");
+      await killServer(tmux);
       await tmux("new-session", "-d", "-s", NAME, `exec ${shellQuote(agent)} -e ${shellQuote("setTimeout(() => {}, 301000)")}`);
     }, async (command) => {
       signalled.push(command);
