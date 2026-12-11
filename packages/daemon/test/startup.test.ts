@@ -470,6 +470,58 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     } finally { db.close(); }
   });
 
+  // Audit C and D: the daemon's startup readiness wait and its capture input-box budget, timed on the monotonic clock. Date
+  // (Date.now() and new Date()) is stepped in-process, as the wall-step.cjs fixture behind wallStep() (#16) steps it in
+  // child processes; timers and performance.now() run on, as on WSL2 (+2.3 s about every 32 s).
+  function stepWallClock(): { step: () => void } {
+    const RealDate = Date;
+    let stepMs = 0;
+    vi.stubGlobal("Date", class extends RealDate {
+      constructor(...args: unknown[]) { if (args.length === 0) super(RealDate.now() + stepMs); else super(...(args as [number])); }
+      static override now() { return RealDate.now() + stepMs; }
+    });
+    return { step: () => { stepMs = 2_300; } };
+  }
+
+  it("the daemon's startup readiness wait runs on a monotonic clock: a wall-clock step doesn't time a starting seat out", async () => {
+    const { db, deps } = await createDaemon({ tmuxExec: async () => "",
+      cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); } });
+    const wall = stepWallClock();
+    try {
+      const orchestrator = deps.startupOrchestrator! as unknown as {
+        sleep: (ms: number) => Promise<void>;
+        waitForReady: (input: unknown, timeoutMs: number) => Promise<{ ready: boolean; reason?: string }>;
+      };
+      // Shorter backoff than the production 1 s, so the test is quick; the deadline clock is what's under test.
+      orchestrator.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 50)));
+      const started = performance.now();
+      const adapter = { runtime: "codex", checkReady: async () => { wall.step(); return { ready: performance.now() - started >= 400 }; } };
+      const result = await orchestrator.waitForReady({ adapter, binding: {}, skipHarnessLaunch: false, sessionId: "s1" }, 1_500);
+      expect(result).toMatchObject({ ready: true });
+    } finally { vi.unstubAllGlobals(); db.close(); }
+  });
+
+  it("the daemon's capture input-box budget runs on a monotonic clock: a wall-clock step doesn't spend it", async () => {
+    const { db, deps } = await createDaemon({ tmuxExec: async () => "",
+      cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); } });
+    const wall = stepWallClock();
+    try {
+      const transport = deps.sessionTransport! as unknown as {
+        readInputBoxAnnotation: (...args: unknown[]) => Promise<unknown>;
+        captureInputBox: (sessionName: string, runtime: "claude-code", budget: { remainingMs: number }) => Promise<unknown>;
+      };
+      vi.spyOn(transport, "readInputBoxAnnotation").mockImplementation(async () => {
+        wall.step();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { state: "unknown" };
+      });
+      // A 1 s budget (CAPTURE_INPUT_BOX_DEADLINE_MS) and a 0.1 s read: the budget keeps about 0.9 s, not -1.4 s.
+      const budget = { remainingMs: 1_000 };
+      await transport.captureInputBox("worker@clock", "claude-code", budget);
+      expect(budget.remainingMs).toBeGreaterThan(500);
+    } finally { vi.unstubAllGlobals(); db.close(); }
+  });
+
   it("the daemon's send transport times its idle wait on a monotonic clock: a wall-clock step doesn't end it early", async () => {
     // The transport createDaemon assembles (rig send's), not one a test builds. On WSL2 Date.now() steps ~2.3 s about every
     // 32 s while timers and performance.now() run on; one step right after the first observation must not spend a 1.5 s
