@@ -328,6 +328,8 @@ function isTmuxTransportAbsentError(err: unknown): boolean {
   if (/permission denied|operation not permitted|EACCES|EPERM/i.test(msg)) {
     return false;
   }
+  // A client can connect while tmux is shutting down, then lose the server before it answers.
+  if (tmuxDiagnosticStart(msg).trim() === "server exited unexpectedly") return true;
   // tmux's socket-transport failure prefix; the parenthetical names the cause.
   //   "error connecting to /private/tmp/tmux-501/default (No such file or directory)"
   //   "error connecting to /private/tmp/tmux-501/default (Connection refused)"

@@ -24,6 +24,8 @@ import { createFullTestDb } from "./helpers/test-app.js";
 // isTmuxTransportAbsentError):
 const NO_SERVER = () => new Error("no server running on /private/tmp/tmux-501/default");
 const SOCKET_GONE = () => new Error("error connecting to /private/tmp/tmux-501/default (No such file or directory)");
+const SERVER_EXITED = () => Object.assign(new Error("Command failed: tmux has-session"),
+  { execStderr: "server exited unexpectedly\n" });
 const SESSION_GONE = () => new Error("can't find session: dev-impl@my-rig");
 const PERMISSION = () => new Error("permission denied");
 
@@ -42,6 +44,12 @@ describe("adapter gate: probeSession classifies instead of collapsing", () => {
 
   it("socket-gone → transport answer, not absence", async () => {
     const adapter = new TmuxAdapter(failingExec(SOCKET_GONE));
+    const probe = await adapter.probeSession(SEAT);
+    expect(probe.state).toBe("transport_unavailable");
+  });
+
+  it("server exited during the probe → transport answer, not absence", async () => {
+    const adapter = new TmuxAdapter(failingExec(SERVER_EXITED));
     const probe = await adapter.probeSession(SEAT);
     expect(probe.state).toBe("transport_unavailable");
   });
