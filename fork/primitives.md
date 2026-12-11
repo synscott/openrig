@@ -36,7 +36,7 @@ unless it says "fork", so 0001 ("a new file over an upstream edit") applies to a
 
 | Primitive | What it is | Code | Read first | adrs |
 |---|---|---|---|---|
-| Ship loop (fork) | Risk tier, gate, seat review, ship-pr tick, hand-off to windows-t3@kernel | `.agents/skills/ship-pr/`, `.github/ship-pr.json`, `scripts/ship-pr-state.mjs` | the `ship-pr` skill | 0001, 0002, 0003 |
+| Ship loop (fork) | Risk tier, gate, seat review, ship-pr tick, hand-off to windows-t3@kernel | `.agents/skills/ship-pr/`, `.github/ship-pr.json`, `scripts/ship-pr-state.mjs` | the `ship-pr` skill | 0001, 0002, 0003, 0005 |
 | Running-version check (fork) | Whether the running `rig` contains a commit | `scripts/check-running-version.mjs` | fork/runbooks/rollback.md | 0001 |
 | Backup and restore test (fork) | Live-safe backup of `~/.openrig` and a restore into a temporary home | `scripts/backup-openrig.mjs`, `scripts/restore-test.mjs` | fork/runbooks/backup-restore.md | 0001 |
 | Friction and cleanup cards (fork) | Queue rows filed after work, triaged P0 to P3 | `.agents/skills/friction-log/` | the `friction-log` skill | 0004 |
