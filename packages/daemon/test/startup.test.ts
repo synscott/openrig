@@ -27,6 +27,7 @@ import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import type { OmpResumeAdapter } from "../src/adapters/omp-resume.js";
 import { OPENRIG_HOME } from "../src/openrig-compat.js";
 import * as codexActivityRelay from "../src/adapters/codex-activity-relay.js";
+import { stepWallClockInProcess } from "./helpers/wall-step.js";
 
 const startupDnsFixture = vi.hoisted(() => ({
   discoveredNames: [] as string[],
@@ -470,23 +471,12 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     } finally { db.close(); }
   });
 
-  // Audit C and D: the daemon's startup readiness wait and its capture input-box budget, timed on the monotonic clock. Date
-  // (Date.now() and new Date()) is stepped in-process, as the wall-step.cjs fixture behind wallStep() (#16) steps it in
-  // child processes; timers and performance.now() run on, as on WSL2 (+2.3 s about every 32 s).
-  function stepWallClock(): { step: () => void } {
-    const RealDate = Date;
-    let stepMs = 0;
-    vi.stubGlobal("Date", class extends RealDate {
-      constructor(...args: unknown[]) { if (args.length === 0) super(RealDate.now() + stepMs); else super(...(args as [number])); }
-      static override now() { return RealDate.now() + stepMs; }
-    });
-    return { step: () => { stepMs = 2_300; } };
-  }
-
+  // Audit C and D: the daemon's startup readiness wait and its capture input-box budget, timed on the monotonic clock while
+  // stepWallClockInProcess() steps Date, as on WSL2 (+2.3 s about every 32 s).
   it("the daemon's startup readiness wait runs on a monotonic clock: a wall-clock step doesn't time a starting seat out", async () => {
     const { db, deps } = await createDaemon({ tmuxExec: async () => "",
       cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); } });
-    const wall = stepWallClock();
+    const wall = stepWallClockInProcess();
     try {
       const orchestrator = deps.startupOrchestrator! as unknown as {
         sleep: (ms: number) => Promise<void>;
@@ -504,7 +494,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
   it("the daemon's capture input-box budget runs on a monotonic clock: a wall-clock step doesn't spend it", async () => {
     const { db, deps } = await createDaemon({ tmuxExec: async () => "",
       cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); } });
-    const wall = stepWallClock();
+    const wall = stepWallClockInProcess();
     try {
       const transport = deps.sessionTransport! as unknown as {
         readInputBoxAnnotation: (...args: unknown[]) => Promise<unknown>;
