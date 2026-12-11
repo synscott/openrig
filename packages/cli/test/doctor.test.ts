@@ -704,13 +704,16 @@ describe("runDoctorChecks", () => {
     expect(signals.every(signal => signal.aborted)).toBe(true);
   });
 
+  // The bound covers the connect and the headers too, before the held body, so it's the shipped 2 s: under a loaded
+  // gate a worker's event loop stalls past 100 ms and the headers read as late, the wrong branch. The body never
+  // finishes, so the cell always takes the whole bound.
   it("settles a real listener's held /healthz body the same way, through the real fetch", async () => {
     const { createServer } = await import("node:http");
     const server = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.write('{"ok":true,'); });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as { port: number }).port;
     try {
-      const deps = makeDeps({ checkPort: async () => false, callerUid: 1002, ownerReportTimeoutMs: 100,
+      const deps = makeDeps({ checkPort: async () => false, callerUid: 1002, ownerReportTimeoutMs: 2000,
         configStore: { resolve: () => ({ ...defaultConfig, daemon: { port, host: "127.0.0.1" } }) } as DoctorDeps["configStore"] });
       delete deps.fetch;
       const result = await runDoctorChecks(deps).portCheck;
