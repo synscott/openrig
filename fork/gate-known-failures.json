@@ -4,15 +4,5 @@
     "scripts/ship-pr-state.mjs reads it: a red gate whose every failing test is listed here reads as pending for a human to judge, never as green.",
     "Removing an entry is ordinary work (its Cleanup row says when). Adding one is high risk: it widens what can merge red."
   ],
-  "entries": [
-    {
-      "package": "daemon",
-      "file": "test/staging-docker-invoker.test.ts",
-      "test": "makeRealStagingDocker — real process groups and parent signals (POSIX only) > parent SIGQUIT mid-step (host handler: none): no descendant of either side survives, parent ends as it would have",
-      "kind": "load-only",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns)",
-      "cleanupRow": "qitem-20261209064749-4dee12fd03a88231"
-    }
-  ]
+  "entries": []
 }
