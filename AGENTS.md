@@ -27,6 +27,7 @@ you run it:
 - **It runs under a hard memory cap** (`16G`, swap included; `OPENRIG_GATE_MEMORY_MAX` changes it). A vitest
   worker that grew to 29 GB took WSL and the whole fleet down for 16 hours on 2026-12-10. A run the cap killed ends with
   `run-capped: MEMORY CAP HIT` and exit 137: find what grew, don't rerun it as a flake.
+  Where the cap can't be set it refuses to start (exit 2); `OPENRIG_GATE_ALLOW_SOFT_CAP=1` overrides that.
 - **It is red on this host today**, in the tests listed in `fork/gate-known-failures.json` (temporary rule in
   fork/decisions/0002). Anything else failing is yours.
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
