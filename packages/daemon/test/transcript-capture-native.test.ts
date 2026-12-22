@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
@@ -53,7 +53,13 @@ it.skipIf(!nativeAvailable)("retains active native output before a normal stop d
   const exec = promisify(execFile);
   const run = async (...args: string[]) => (await exec("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Each rotation tick lists the windows once before it decides to capture, so listings count ticks. Bounds in ticks hold
+  // on a loaded host, where the tmux calls a fixed wait has to cover can take longer than the wait.
+  let ticks = 0;
+  let lastCaptureTick = 0;
   const adapter = new TmuxAdapter(async () => { throw new Error("expected argv transport"); }, undefined, async (argv) => {
+    if (argv[1] === "list-windows") ticks += 1;
+    if (argv[1] === "capture-pane") lastCaptureTick = ticks;
     const result = await run(...argv.slice(1));
     // Exercise a nonzero capture duration, retaining the actual tmux bytes.
     if (argv[1] === "capture-pane") await wait(100);
@@ -63,11 +69,19 @@ it.skipIf(!nativeAvailable)("retains active native output before a normal stop d
   try {
     await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "30", "cat");
     startTranscriptRotation(adapter, "seat", file, { lines: 1000, pollIntervalMs: 2000 }, () => ({ lines: 1000, pollIntervalMs: 2000 }));
-    await wait(1100);
+    const holds = (text: string) => existsSync(file) && readFileSync(file, "utf8").includes(text);
     await run("send-keys", "-t", "seat", "-l", "first activity"); await run("send-keys", "-t", "seat", "Enter");
-    await wait(2000);
+    const firstBy = Date.now() + 20_000;
+    while (!holds("first activity") && Date.now() < firstBy) await wait(20);
+    expect(holds("first activity"), "the first activity landed within 20 s").toBe(true);
+    // Let the tick between two captures pass, so the final output lands just before the next capture is due.
+    const between = lastCaptureTick + 1;
+    while (ticks < between) await wait(20);
     await run("send-keys", "-t", "seat", "-l", "final active output αβ"); await run("send-keys", "-t", "seat", "Enter");
-    await wait(1300);
+    // An active seat is captured every second tick (2 s poll, 1 s timer step). Typing that outlasted the due tick waits
+    // for the one after it. One tick more without the output means the capture slipped: stop there, as a stop would.
+    const dueTick = Math.max(lastCaptureTick, ticks >= lastCaptureTick + 2 ? ticks : 0) + 2;
+    while (!holds("final active output αβ") && ticks <= dueTick) await wait(20);
     stopTranscriptRotation("seat");
     expect(readFileSync(file, "utf8")).toContain("final active output αβ");
   } finally {
@@ -75,7 +89,7 @@ it.skipIf(!nativeAvailable)("retains active native output before a normal stop d
     await run("kill-server").catch(() => {});
     rmSync(root, { recursive: true, force: true });
   }
-}, 15_000);
+}, 40_000);
 
 
 it.skipIf(!nativeAvailable)("keeps real idle transcript health fresh across a variable 4.2s capture", async () => {
