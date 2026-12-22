@@ -57,6 +57,15 @@ Always tick ship-pr with `--input` from `scripts/ship-pr-state.mjs`: its built-i
 At the start of each stage (feature, bug fix, unknown cause, tests, commits, pull request body, docs, review, editing
 AGENTS.md or a skill), load the skill its "Skills per stage" table names.
 
+## Facts in briefs and reports: checked or unchecked
+
+Someone acts on what you write in a queue row, brief, report, pull request or message to Syn. When it states a fact
+about a file, repository or tool, first run the command that would show it wrong, and name that command beside the
+fact: "clean clone of fork main (`git status -sb`)". If you didn't run one, write "unchecked" beside it.
+
+- **A file is cut off or incomplete:** `tail` it. Output that stops early is usually your tool's limit, not the file's end.
+- **One tool replaces or duplicates another:** run both on a case the old one catches.
+
 ## Where things are
 
 - How the code fits together: `ARCHITECTURE.md`, then `docs/as-built/`.
