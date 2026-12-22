@@ -105,8 +105,7 @@ When it stops a command, write `<name>` in place of the name and run it again. T
 way; there, rewrite the unpushed commit that holds the name. If it says the name can't be read, look for the name yourself
 before posting.
 
-Leave upstream's
-`.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
+Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
 
 - **Intent**: what a user or seat gets.
 - **Why**: the problem, with evidence.
