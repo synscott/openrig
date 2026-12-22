@@ -256,9 +256,9 @@ describe("round 2 through the CLI", () => {
 
   it("a registry larger than the view's deadline allows: a partial view naming the late hosts, exit 0", async () => {
     const hub = await nineSlowEntries();
-    const started = Date.now();
+    const started = performance.now();
     const got = await run(["status", "--all-hosts"], hub);
-    const took = Date.now() - started;
+    const took = performance.now() - started;
     expect(took).toBeGreaterThan(VIEW_DEADLINE_MS - 100);
     expect(took).toBeLessThan(VIEW_DEADLINE_MS + 3_000);
     expect([got.exitCode, got.err]).toEqual([undefined, ""]);

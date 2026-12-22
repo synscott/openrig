@@ -58,9 +58,9 @@ describe("waitForKernelReady deadline bounds", () => {
     const port = (server.address() as { port: number }).port;
     const baseUrl = `http://127.0.0.1:${port}`;
 
-    const start = Date.now();
+    const start = performance.now();
     const result = await waitForKernelReady(baseUrl, 150, 20);
-    const elapsed = Date.now() - start;
+    const elapsed = performance.now() - start;
 
     server.close();
 
@@ -82,9 +82,9 @@ describe("waitForKernelReady deadline bounds", () => {
     const port = (server.address() as { port: number }).port;
     const baseUrl = `http://127.0.0.1:${port}`;
 
-    const start = Date.now();
+    const start = performance.now();
     const result = await waitForKernelReady(baseUrl, 150, 20);
-    const elapsed = Date.now() - start;
+    const elapsed = performance.now() - start;
 
     server.close();
 

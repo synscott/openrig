@@ -151,9 +151,9 @@ describe("#1524 (b): a Codex resume is resumed only when the launched process's 
     // The launch's own update-prompt check and the first poll capture quickly, and that poll's read is unknown; every
     // later capture takes 400 ms. The window is 80 ms: the check must end near it, not after several slow captures.
     const { a } = adapter({ resumeProofWindowMs: 80, slowCapturesAfter: 4, slowCaptureMs: 400, evidence: () => ({ reason: "no_log_row" }) });
-    const started = Date.now();
+    const started = performance.now();
     const r = await resume(a);
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     expect(r).toMatchObject({ ok: false, recovery: "attention_required" });
     expect(r.ok === false && r.error).toContain("no_log_row");
     // It reached the slow capture and stopped at the deadline (not before it, and not after the 400 ms capture).

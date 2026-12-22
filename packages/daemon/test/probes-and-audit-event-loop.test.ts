@@ -14,10 +14,10 @@ import { discoverSkillsWithProvenance } from "../src/domain/skill-discovery.js";
 
 /** The value, and the longest the event loop went without running a 10 ms timer while it was being produced. */
 async function withLongestTickGap<T>(run: () => Promise<T>): Promise<{ value: T; gap: number }> {
-  const ticks = [Date.now()];
-  const interval = setInterval(() => ticks.push(Date.now()), 10);
+  const ticks = [performance.now()];
+  const interval = setInterval(() => ticks.push(performance.now()), 10);
   const value = await run().finally(() => clearInterval(interval));
-  ticks.push(Date.now());
+  ticks.push(performance.now());
   return { value, gap: Math.max(...ticks.slice(1).map((t, i) => t - ticks[i]!)) };
 }
 

@@ -142,9 +142,9 @@ describe("readCodexEffectiveModel — window-wide lines", () => {
     // a record bigger than the WINDOW, not bigger than the overlap.
     appendFileSync(p, JSON.stringify({ type: "event_msg", filler: "x".repeat(2 * 1024 * 1024) }) + "\n");
     for (let i = 0; i < 300; i++) appendFileSync(p, JSON.stringify({ type: "event_msg", filler: "x".repeat(1000) }) + "\n");
-    const t0 = Date.now();
+    const t0 = performance.now();
     const model = readCodexEffectiveModel(p);
-    const ms = Date.now() - t0;
+    const ms = performance.now() - t0;
     expect(model).toBe("gpt-5.6-luna"); // the signal beyond the giant line is still reached
     // NOTE (r1): if this test HANGS, that IS the regression firing — the grind is synchronous, so
     // no timer (including vitest's own testTimeout) can interrupt it and the bound below is never
