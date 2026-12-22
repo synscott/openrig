@@ -65,6 +65,32 @@ report, never a flake to rerun. Narrow runs go under a cap too:
 reported; never called green. While `fork/gate-known-failures.json` has entries the gate is red on this host; see the
 temporary rule in fork/decisions/0002.
 
+### Scenario preview (daemon or CLI code)
+
+When the diff touches `packages/daemon/src/` or `packages/cli/src/`, run one stub scenario on the head too: the fork's
+stand-in for a preview deployment. It drives the real CLI, a scratch daemon, real tmux and SQLite, with scripted
+seats (`fork/primitives.md`). Pick the scenario nearest the change:
+
+| Change touches | Scenario |
+|---|---|
+| `rig transcript` or transcript capture | `transcript-reads-addressed-seat` |
+| `rig capture` or pane reads | `capture-returns-addressed-seat` |
+| `rig down`, teardown, seat stop | `down-stops-every-seat` |
+| anything else | `send-renders-in-addressed-pane` (up, `rig ps`, `rig send` into a pane, down) |
+
+These four pass in host mode on main (e15201b, 2026-12-11). The others are not runnable checks there: for example,
+`queue-baton-survives-restart` stops at its unbound `seed_regression` step. From your worktree, build first, because
+the runner uses `packages/cli/dist`, and an old build tests old code:
+
+```
+scripts/run-capped.sh 8G sh -c 'npm run build -w packages/daemon && npm run build -w packages/cli'
+scripts/run-capped.sh 4G node --import tsx packages/daemon/scripts/run-scenarios.mjs packages/test-system/scenarios/<scenario>.yaml 2>&1 | tee .autopilot/scenario.log
+```
+
+Paste into **Testing**: the head SHA, the scenario command, the printed `[PASS]` or `[FAIL] … step <n>: <diff>`
+lines with the `n/n scenarios passed` total, and the wall time. A `[FAIL]` is handled like a gate failure: fix it, or
+show it fails the same way on `main` and report it.
+
 ## 3. Open the pull request
 
 `gh pr create --repo synscott/openrig --base main --head <branch> --body-file <file>`. Leave upstream's
@@ -74,7 +100,8 @@ temporary rule in fork/decisions/0002.
 - **Why**: the problem, with evidence.
 - **Door**: one-way or two-way, and how to undo it.
 - **Cleanup**: `Cleanup:` rows filed for anything left temporary (the `friction-log` skill), or "none".
-- **Testing**: exact commands and results: the gate verdict (`gate`, `candidateSha`), narrow tests, and for medium/high
+- **Testing**: exact commands and results: the gate verdict (`gate`, `candidateSha`), narrow tests, the scenario
+  preview for daemon or CLI code (step 2), and for medium/high
   the private-harness proof (the `control-openrig` skill; stub scenarios for arteries).
 - **Risk tier** and why.
 - **Review**: filled in by the reviewer seat (medium/high).

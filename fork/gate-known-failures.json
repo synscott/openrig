@@ -4,24 +4,5 @@
     "scripts/ship-pr-state.mjs reads it: a red gate whose every failing test is listed here reads as pending for a human to judge, never as green.",
     "Removing an entry is ordinary work (its Cleanup row says when). Adding one is high risk: it widens what can merge red."
   ],
-  "entries": [
-    {
-      "package": "daemon",
-      "file": "test/rig-teardown.test.ts",
-      "test": "rig down leaves a terminal it can't show to be the seat's > a server replaced just after the agent exit's first marker read leaves the new terminal's agent alone",
-      "kind": "fails-alone",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns); also fails on plain upstream 07f7a2bc3",
-      "cleanupRow": "qitem-20261209064748-1404251001a91d8a"
-    },
-    {
-      "package": "cli",
-      "file": "test/doctor.test.ts",
-      "test": "runDoctorChecks > settles a real listener's held /healthz body the same way, through the real fetch",
-      "kind": "load-only",
-      "firstSeen": "2026-12-09, fork main 84bc8403d",
-      "evidence": ".autopilot/gate-run-2/REPORT.md and alone/ in the main checkout (main.lead's clean per-file reruns)",
-      "cleanupRow": "qitem-20261209064749-ab89f6d96774fbbe"
-    }
-  ]
+  "entries": []
 }

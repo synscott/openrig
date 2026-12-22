@@ -286,7 +286,8 @@ export async function aggregateFleetScopes(deps: FleetScopesDeps): Promise<Fleet
     return true;
   });
 
-  const deadline = Date.now() + (deps.viewDeadlineMs ?? FLEET_SCOPES_VIEW_DEADLINE_MS);
+  // Monotonic: a stepped wall clock (WSL2 steps Date.now() ahead about 2.3 s every 32 s) must not spend the deadline.
+  const deadline = performance.now() + (deps.viewDeadlineMs ?? FLEET_SCOPES_VIEW_DEADLINE_MS);
   const cap = deps.concurrency ?? FLEET_SCOPES_CONCURRENCY;
   let cursor = 0;
   const outcomes: Array<{ hostId: string; label: string; outcome: HostOutcome | null }> = entries.map((h) => ({ hostId: h.id, label: h.id, outcome: null }));
@@ -296,7 +297,7 @@ export async function aggregateFleetScopes(deps: FleetScopesDeps): Promise<Fleet
       const i = cursor++;
       if (i >= entries.length) return;
       const entry = entries[i]!;
-      const remaining = deadline - Date.now();
+      const remaining = deadline - performance.now();
       // A leg that cannot start inside the view deadline reports honestly
       // instead of stretching the read — stale when last-known rows exist.
       if (remaining <= 0) {

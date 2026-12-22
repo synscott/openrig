@@ -9,10 +9,11 @@
 //    marked stale with honest last-success times — never a fresh-looking
 //    empty result.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { aggregateFleetScopes } from "../src/domain/hosts/fleet-scopes.js";
 import type { FleetScopesDeps, FleetScopesPayload } from "../src/domain/hosts/fleet-scopes.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
+import { stepWallClockInProcess } from "./helpers/wall-step.js";
 
 const REGISTRY: HostRegistry = {
   hosts: [
@@ -220,6 +221,23 @@ describe("the cache follows the resolved address, not the registry alias", () =>
     // The served rows carry the CURRENT id, so the view still groups them.
     expect(payload.missions.filter((m) => m.mission === "m-old").map((m) => m.hostId)).toEqual(["new-name"]);
     expect(payload.missions.filter((m) => m.mission === "m-old")[0]!.hostLabel).toBe("new-name");
+  });
+
+  it("the view deadline runs on a monotonic clock: a wall-clock step during one host's read doesn't skip the next host", async () => {
+    // One leg at a time, so host-b starts after host-a's read, during which Date steps +2.3 s, as on WSL2.
+    const wall = stepWallClockInProcess();
+    try {
+      const p = await aggregateFleetScopes(deps({
+        concurrency: 1,
+        viewDeadlineMs: 1_500,
+        fetchImpl: (async (url: string | URL | Request) => {
+          if (String(url).includes("host-a")) wall.step();
+          return scopesCountsResponse([]);
+        }) as typeof fetch,
+      }));
+      expect(p.hosts.find(okHost("host-a"))?.status).toBe("ok");
+      expect(p.hosts.find(okHost("host-b"))).toMatchObject({ status: "ok" });
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("a deadline-skipped host finds its warm entry under the resolved address and re-stamps it", async () => {

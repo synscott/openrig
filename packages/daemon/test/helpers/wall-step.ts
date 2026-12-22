@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { vi } from "vitest";
 
 // A host whose wall clock is stepped while its monotonic clock runs smoothly, for tests of code that must not time its
 // waits or durations on Date.now(). WSL2's guest clock runs slow and is caught up by about 2.3 s every 32 s (measured
@@ -23,4 +24,16 @@ export function wallStep(stepMs: number, everyMs: number): ClockEnv {
     env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(WALL_STEP)}`, OPENRIG_TEST_WALL_STEP_START: String(monoNowMs()),
       OPENRIG_TEST_WALL_STEP_MS: String(stepMs), OPENRIG_TEST_WALL_STEP_EVERY_MS: String(everyMs) },
   };
+}
+
+/** Steps Date (Date.now() and new Date()) in this process, as WALL_STEP steps it in child processes; timers and
+ *  performance.now() run on. Each step() moves the wall clock `stepMs` further ahead. Undo with vi.unstubAllGlobals(). */
+export function stepWallClockInProcess(stepMs = 2_300): { step: () => void } {
+  const RealDate = Date;
+  let offsetMs = 0;
+  vi.stubGlobal("Date", class extends RealDate {
+    constructor(...args: unknown[]) { if (args.length === 0) super(RealDate.now() + offsetMs); else super(...(args as [number])); }
+    static override now() { return RealDate.now() + offsetMs; }
+  });
+  return { step: () => { offsetMs += stepMs; } };
 }
