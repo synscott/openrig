@@ -6,10 +6,15 @@
 # MemorySwapMax=0, and keeps its environment, working directory and output. The exit code is the command's own, or
 # 137 with a "MEMORY CAP HIT" line when the cap killed one of its processes: that is a leak to find, not a test to rerun.
 # Without systemd user scopes it warns and caps each Node process's heap instead (NODE_OPTIONS=--max-old-space-size),
-# which does not bound the total.
+# which does not bound the total. With --require-hard-cap before <max>, it refuses instead (exit 2).
 set -u
+require_hard_cap=
+if [ "${1:-}" = "--require-hard-cap" ]; then
+  require_hard_cap=1
+  shift
+fi
 if [ $# -lt 2 ]; then
-  echo "usage: scripts/run-capped.sh <max, e.g. 8G> <command> [args...]" >&2
+  echo "usage: scripts/run-capped.sh [--require-hard-cap] <max, e.g. 8G> <command> [args...]" >&2
   exit 2
 fi
 max="$1"
@@ -31,8 +36,18 @@ if [ -n "${OPENRIG_RUN_CAPPED_SCOPE:-}" ]; then
   exit "$code"
 fi
 
-if systemd-run --user --scope -q -p MemoryMax=64M true >/dev/null 2>&1; then
-  OPENRIG_RUN_CAPPED_SCOPE=1 exec systemd-run --user --scope -q -p MemoryMax="$max" -p MemorySwapMax=0 -p OOMPolicy=continue "$0" "$max" "$@"
+# OpenRig gives seats DBUS_SESSION_BUS_ADDRESS=disabled:, which systemd-run can't connect to. Without the variable it
+# finds the user's systemd through XDG_RUNTIME_DIR. The inner `env` gives the command its caller's value back.
+if why=$(env -u DBUS_SESSION_BUS_ADDRESS systemd-run --user --scope -q -p MemoryMax=64M true 2>&1); then
+  OPENRIG_RUN_CAPPED_SCOPE=1 exec env -u DBUS_SESSION_BUS_ADDRESS \
+    systemd-run --user --scope -q -p MemoryMax="$max" -p MemorySwapMax=0 -p OOMPolicy=continue \
+    env ${DBUS_SESSION_BUS_ADDRESS+"DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"} "$0" "$max" "$@"
+fi
+
+if [ -n "$require_hard_cap" ]; then
+  echo "run-capped: REFUSING to run without the hard $max memory cap: no systemd user scope here ($why)." >&2
+  echo "run-capped: a leak could take the machine down. To run a gate anyway: OPENRIG_GATE_ALLOW_SOFT_CAP=1" >&2
+  exit 2
 fi
 
 mb=$(echo "$max" | awk '/[Gg]$/ { print int($0) * 1024; next } /[Mm]$/ { print int($0); next } { print int($0 / 1048576) }')
