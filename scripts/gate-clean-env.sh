@@ -8,8 +8,12 @@
 # worker grew to 29 GB that day and took WSL down. A run the cap killed ends with
 # "run-capped: MEMORY CAP HIT" and exit 137. Where that cap can't be set, the gate doesn't start (exit 2);
 # OPENRIG_GATE_ALLOW_SOFT_CAP=1 runs it anyway, with only each Node process's heap capped.
+# Its temporary files live in memory (a new folder under $OPENRIG_GATE_TMP_ROOT, default /dev/shm) and count against the
+# cap. Hundreds of tests each build a database there, and every migration waits for a disk sync: queue-transfer-staging
+# alone took 41 s on disk and 8.5 s in memory (2026-12-22), and in a gate such tests ran into their 20 s limit.
 verdict="${OPENRIG_GATE_VERDICT:-.autopilot/gate-lane-verdict.json}"
 memory_max="${OPENRIG_GATE_MEMORY_MAX:-16G}"
+tmp_root="${OPENRIG_GATE_TMP_ROOT:-/dev/shm}"
 require=--require-hard-cap
 [ "${OPENRIG_GATE_ALLOW_SOFT_CAP:-}" = 1 ] && require=
 for name in $(env | sed -n 's/^\(OPENRIG_[A-Za-z0-9_]*\|RIGGED_[A-Za-z0-9_]*\|TMUX[A-Za-z0-9_]*\|CLAUDE_CODE_[A-Za-z0-9_]*\)=.*/\1/p'); do
@@ -19,4 +23,24 @@ OPENRIG_GATE_VERDICT="$verdict"
 export OPENRIG_GATE_VERDICT
 # The first line binds the log to a commit: scripts/ship-pr-state.mjs reads a log only for its verdict's candidateSha.
 echo "gate-clean-env: HEAD $(git rev-parse HEAD)"
-exec "$(dirname "$0")/run-capped.sh" $require "$memory_max" npm run gate
+# A gate holds a lock on its folder while it runs. A folder without one was left by a killed gate and still uses memory.
+for old in "$tmp_root"/openrig-gate.*; do
+  [ -d "$old" ] && flock -n "$old" rm -rf "${old:?}"
+done
+if ! tmp=$(mktemp -d "$tmp_root/openrig-gate.XXXXXX") || ! exec 9<"$tmp" || ! flock -n 9; then
+  echo "gate-clean-env: REFUSING to run: can't make the gate's temporary folder in $tmp_root." >&2
+  echo "gate-clean-env: OPENRIG_GATE_TMP_ROOT=<folder> puts it elsewhere; on a disk, tests may run into their limits." >&2
+  exit 2
+fi
+trap 'rm -rf "${tmp:?}"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR="$tmp"
+"$(dirname "$0")/run-capped.sh" $require "$memory_max" npm run gate
+code=$?
+if [ "$code" = 137 ]; then
+  # Files in memory outlive the process that wrote them, so a full folder gets run-capped.sh killed before it can say so.
+  echo "gate-clean-env: MEMORY CAP HIT: the gate was killed; its temporary folder held $(du -sh "$tmp" | cut -f1) of the $memory_max cap." >&2
+fi
+exit "$code"
