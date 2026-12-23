@@ -421,11 +421,12 @@ function findCurrentClaudeQuestion(paneContent: string): string | null {
 }
 
 /** A prompt or menu the program shows in place of its input box, where Enter picks the highlighted answer. Only the readers
- *  that recognize one whole, at the bottom of the screen: a message that quotes a prompt isn't one. */
+ *  that recognize one whole, at the bottom of the screen: a message that quotes a prompt isn't one.
+ *  Claude's resume picker is left out: it only shows at a launch, and its reader looks at the whole screen. */
 function promptInPlaceOfInput(paneContent: string, runtime: "claude-code" | "codex"): string | null {
   return runtime === "codex" ? currentCodexCommandApproval(paneContent) ?? currentCodexModelPicker(paneContent)
     : currentClaudePermissionDialog(paneContent) ?? findCurrentClaudeQuestion(paneContent) ?? currentClaudeModelMenu(paneContent)
-      ?? currentClaudeThemeMenu(paneContent) ?? currentClaudeMcpMenu(paneContent) ?? currentClaudeResumePicker(paneContent);
+      ?? currentClaudeThemeMenu(paneContent) ?? currentClaudeMcpMenu(paneContent);
 }
 
 // Current Claude status rows need not end in "thinking)" or show "esc to interrupt".
