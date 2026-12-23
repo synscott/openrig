@@ -3317,13 +3317,19 @@ export class QueueRepository {
   /** Seats with a wake refused for a draft, each with its newest try's time, for the periodic offer. Read from the rows, so
    *  a restart keeps them. */
   draftRefusedWakeSeats(): Array<{ session: string; newest: string }> {
+    return this.newestBySeat(this.promptRefusedWakes().filter(row => row.draft).map(row => ({ address: row.destination_session, at: row.last_nudge_attempt ?? "" })))
+      .map(([session, newest]) => ({ session, newest }));
+  }
+
+  /** Each seat's newest time, for the periodic offers, by its tmux session's name: a row can name the seat by its other
+   *  address, but its activity and its pane are known by this one, and each pass takes the rows of every address. */
+  private newestBySeat(rows: ReadonlyArray<{ address: string; at: string }>): Array<[session: string, at: string]> {
     const newest = new Map<string, string>();
-    for (const row of this.promptRefusedWakes()) {
-      if (!row.draft) continue;
-      const at = row.last_nudge_attempt ?? "";
-      if (at >= (newest.get(row.destination_session) ?? "")) newest.set(row.destination_session, at);
+    for (const { address, at } of rows) {
+      const session = physicalSessionName(this.db, address);
+      if (at >= (newest.get(session) ?? "")) newest.set(session, at);
     }
-    return [...newest].map(([session, at]) => ({ session, newest: at }));
+    return [...newest];
   }
 
   /** Why this wake is owed after a refusal: a holder's notice by its own tag, or by its row's result if it was refused
@@ -3563,14 +3569,14 @@ export class QueueRepository {
     // Only this wake's tries count, those after the row's last meaningful transition, as the pass counts them: a try from
     // an earlier wake of the same row doesn't stand for a new hold that has had none.
     const since = lastMeaningfulTransitionMany(this.db, rows.map(row => row.qitemId));
-    const lastTry = new Map<string, string>();
+    const tries: Array<{ address: string; at: string }> = [];
     for (const row of rows) {
       const tried = (this.db.prepare(`SELECT MAX(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND transition_id > ?
         AND transition_note LIKE '${LADDER_ATTEMPT_PREFIX}%'`).get(row.qitemId, since.get(row.qitemId)?.id ?? 0) as { ts: string | null }).ts;
       const at = tried ?? row.heldAt;
-      if (at !== null && at > (lastTry.get(row.session) ?? "")) lastTry.set(row.session, at);
+      if (at) tries.push({ address: row.session, at });
     }
-    return [...lastTry].map(([session, at]) => ({ session, lastTry: at }));
+    return this.newestBySeat(tries).map(([session, lastTry]) => ({ session, lastTry }));
   }
 
   /** Seats with a draft-held delivery pass running, so overlapping idle observations don't race each other. */
@@ -3584,7 +3590,8 @@ export class QueueRepository {
 
   /** The seats holding draft-held messages, for the periodic offer (createDraftHeldReoffer); none without an outbox. */
   draftHeldSeats(): Array<{ session: string; newest: string }> {
-    return this.outbox?.draftHeldSeats() ?? [];
+    return this.newestBySeat((this.outbox?.draftHeldSeats() ?? []).map(({ session, newest }) => ({ address: session, at: newest })))
+      .map(([session, newest]) => ({ session, newest }));
   }
 
   /** Messages held only for a draft in the seat's input (tagged {@link DRAFT_HELD_ELIGIBLE_TAG} when first held) go once the
