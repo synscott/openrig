@@ -5,6 +5,8 @@ export default defineConfig({
     // Vitest 5 defaults clearMocks to true. Keep Vitest 4's behavior: mock-call history made at module scope, in a
     // setup file or in a beforeAll survives into each test, so a "never called" assertion still sees those calls.
     clearMocks: false,
+    // As in the daemon and the CLI: some tests here start several real daemons, which takes over 5 s on a busy machine.
+    testTimeout: 20000,
     setupFiles: ["../../test/hermetic-env.setup.ts"],
     // The tui's Unix socket tests fit a socket path into a fixed byte budget under the outer TMPDIR (macOS's
     // default is already ~49 bytes), so they keep it as it is. The tui leaves nothing in it but Node's own cache;

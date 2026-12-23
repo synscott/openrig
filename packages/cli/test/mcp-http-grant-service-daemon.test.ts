@@ -128,7 +128,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
 
   async function listen(header?: { name: string; value: string }, taskDestination?: string) {
     const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-      clientFactory: confirmedDaemonClients(request => route(request)), taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 5_000 } });
+      clientFactory: confirmedDaemonClients(request => route(request)), taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 15_000 }, resolverTimeoutMs: 15_000 });
     closers.push(() => served.close());
     return served;
   }

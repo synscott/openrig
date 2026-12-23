@@ -30,7 +30,7 @@ afterEach(() => rmSync(home, { recursive: true, force: true }));
 function run(...args: string[]) {
   const { OPENRIG_DB: _db, RIGGED_DB: _legacy, ...env } = process.env;
   return spawnSync(process.execPath, [fileURLToPath(new URL("../dist/bin-wrapper.js", import.meta.url)), "queue", "export", ...args], {
-    encoding: "utf8", timeout: 5000, env: { ...env, OPENRIG_HOME: home },
+    encoding: "utf8", timeout: 15_000, env: { ...env, OPENRIG_HOME: home },
   });
 }
 

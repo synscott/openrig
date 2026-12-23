@@ -128,7 +128,6 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
 // #2429: Claude may still be redrawing a fresh paste when the guard reads before Enter; this frame has no composer yet.
 const redrawing = (): ComposerSnapshot => ({ screen: "Ready\n❯ [Pasted text #1 +2 lines]\n", cursor: { x: 27, y: 1, width: 240, height: 60 }, inMode: false });
 
-
 // A wake whose Enter was refused on an unreadable input, leaving its paste behind.
 async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
   let unreadable = false;

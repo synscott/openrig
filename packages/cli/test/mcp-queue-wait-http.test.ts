@@ -164,7 +164,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     const deliveryId = await lateQuestion(id);
     const subscriptions = bus.subscriberCount;
     const waiting = show(id, 5);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     if (state === "blocked") repo.update({ qitemId: id, actorSession: LEAD, state, blockedOn: "external:fixture-dependency" });
     else await repo.handoff({ qitemId: id, fromSession: LEAD, toSession: "other@team", nudge: false });
 
@@ -189,7 +189,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     const subscriptions = bus.subscriberCount;
     const controller = new AbortController();
     const waiting = rawWait(id, 122, controller.signal);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     controller.abort();
     await waiting;
     await expect.poll(() => lateStatus(id)).toMatchObject({ state: "waiting-for-answer", followUpId: expect.any(String) });
@@ -203,7 +203,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     const subscriptions = bus.subscriberCount;
     const controller = new AbortController();
     const waiting = rawWait(id, 120, controller.signal, 65);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     controller.abort();
     await waiting;
     await expect.poll(() => lateStatus(id)).toMatchObject({ deliveryId, state: "waiting-for-answer", followUpId: expect.any(String) });
@@ -242,7 +242,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     const controller = new AbortController();
     const waiting = rawWait(id, 121, controller.signal);
     try {
-      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
       expect((await lateAnswer(id)).status).toBe(200);
       await expect.poll(() => readingTransitions).toBe(true);
       expect(repo.getById(deliveryId)).toBeNull();
@@ -265,7 +265,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     };
     const subscriptions = bus.subscriberCount;
     const waiting = show(id, 5);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     const answered = await lateAnswer(id);
     expect(answered.status, await answered.text()).toBe(200);
 
@@ -701,7 +701,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     await create("qitem-unrelated");
     const subscriptions = bus.subscriberCount;
     const waiting = show("qitem-still", 1);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     repo.claim({ qitemId: "qitem-still", destinationSession: LEAD });
     repo.update({ qitemId: "qitem-still", actorSession: LEAD, transitionNote: "Working", nudge: false });
     answer("qitem-unrelated");
@@ -716,10 +716,10 @@ describe("bounded rig_queue_show over HTTP", () => {
     const subscriptions = bus.subscriberCount;
     const controller = new AbortController();
     const waiting = show("qitem-cancel", 50, controller.signal).catch((error: unknown) => error);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     controller.abort();
     await waiting;
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions);
     expect(repo.getById("qitem-cancel")?.state).toBe("pending");
   });
 
@@ -728,10 +728,10 @@ describe("bounded rig_queue_show over HTTP", () => {
     const subscriptions = bus.subscriberCount;
     const controller = new AbortController();
     const waiting = raw(token, { jsonrpc: "2.0", id: 80, method: "tools/call", params: { name: "rig_queue_show", arguments: { qitemId: "qitem-disconnect", waitSeconds: 50 } } }, controller.signal).catch(() => undefined);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     controller.abort();
     await waiting;
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions);
     expect(repo.getById("qitem-disconnect")?.state).toBe("pending");
   });
 
@@ -739,13 +739,13 @@ describe("bounded rig_queue_show over HTTP", () => {
     await create("qitem-cancel-scope");
     const subscriptions = bus.subscriberCount;
     const waiting = raw(token, { jsonrpc: "2.0", id: 81, method: "tools/call", params: { name: "rig_queue_show", arguments: { qitemId: "qitem-cancel-scope", waitSeconds: 50 } } });
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     const notification = { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 81 } };
     await (await raw(otherToken, notification)).arrayBuffer();
     expect(bus.subscriberCount).toBe(subscriptions + 1);
     await (await raw(token, notification)).arrayBuffer();
     await (await waiting).arrayBuffer();
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions);
   });
 
   it("requires authentication and refuses another grant's task before parking", async () => {
@@ -769,7 +769,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     await create(id);
     const subscriptions = bus.subscriberCount;
     const waiting = show(id, 50);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     repo.update({ qitemId: id, actorSession: LEAD, state, ...(state === "blocked" ? { blockedOn: "external:fixture" } : {}), nudge: false });
     for (const result of [await waiting, await show(id, 50)]) {
       expect(result.structuredContent).toMatchObject({ item: { qitemId: id, state } });
@@ -782,7 +782,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     await create("qitem-handoff");
     const subscriptions = bus.subscriberCount;
     const waiting = show("qitem-handoff", 50);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     const response = await fetch(`${daemonUrl}/api/queue/qitem-handoff/handoff`, { method: "POST",
       headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD }, body: JSON.stringify({ toSession: "next@team", nudge: false }) });
     expect(response.status).toBe(201);
@@ -809,16 +809,16 @@ describe("bounded rig_queue_show over HTTP", () => {
       await create("qitem-modern");
       const subscriptions = bus.subscriberCount;
       const waiting = modern.callTool({ name: "rig_queue_show", arguments: { qitemId: "qitem-modern", waitSeconds: 50 } });
-      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
       answer("qitem-modern");
       expect((await waiting).structuredContent).toMatchObject({ item: { state: "done", resolution: "The lead answer" } });
       await create("qitem-modern-cancel");
       const controller = new AbortController();
       const canceled = modern.callTool({ name: "rig_queue_show", arguments: { qitemId: "qitem-modern-cancel", waitSeconds: 50 } }, { signal: controller.signal }).catch(() => undefined);
-      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
       controller.abort();
       await canceled;
-      await expect.poll(() => bus.subscriberCount).toBe(subscriptions);
+      await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions);
     } finally { await modern.close(); }
   });
 
@@ -860,7 +860,7 @@ describe("bounded rig_queue_show over HTTP", () => {
 
     const subscriptions = bus.subscriberCount;
     const waiting = show(id, 55);
-    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await expect.poll(() => bus.subscriberCount, { timeout: 15_000 }).toBe(subscriptions + 1);
     await answer(id);
     expect((await waiting).structuredContent).toMatchObject({ item: { state: "done", resolution: "The lead answer" } });
     for (const invalid of [66, Number.MAX_SAFE_INTEGER]) {

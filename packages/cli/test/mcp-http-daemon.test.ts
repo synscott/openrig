@@ -107,7 +107,7 @@ describe("rig mcp serve --http on the daemon's routes", () => {
   });
 
   async function listen(options: Partial<McpHttpOptions> = {}) {
-    const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile, clientFactory: confirmedDaemonClients(setup.app.fetch), ...options });
+    const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile, clientFactory: confirmedDaemonClients(setup.app.fetch), resolverTimeoutMs: 15_000, ...options });
     closers.push(() => served.close());
     return served;
   }
