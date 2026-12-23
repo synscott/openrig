@@ -1329,7 +1329,7 @@ async function runFanOutSend(params: {
   // Neither a staged-unresolved recipient nor an unconfirmed typed submission is confirmed delivery.
   const deliveredCount = Math.max(0, ((data["sent"] as number) ?? 0) - unresolvedCount - typedUnconfirmedCount);
   const reportedUnconfirmedCount = unconfirmedCount + typedUnconfirmedCount;
-  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${reportedUnconfirmedCount > 0 ? `, ${reportedUnconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}`);
+  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${reportedUnconfirmedCount > 0 ? `, ${reportedUnconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}${notRunningSuffix(data)}`);
   // S2 (OPR.0.5.4.3): surface additive advisories (e.g. the unknown-sender
   // sign-it notice) — an env-less operator must see it, not "sent" lines alone.
   const fanoutAdvisory = data["warning"] as string | undefined;
@@ -1346,6 +1346,12 @@ async function runFanOutSend(params: {
 export function heldSuffix(results: Array<{ outcome?: string }>): string {
   const held = results.filter((r) => r.outcome === "retained").length;
   return held > 0 ? `, ${held} held` : "";
+}
+
+/** The seats of a rig, pod or global send that were left out because they weren't running. An older daemon doesn't name them. */
+export function notRunningSuffix(data: Record<string, unknown>): string {
+  const seats = (data["notRunning"] as Array<{ sessionName: string; status: string }> | undefined) ?? [];
+  return seats.length > 0 ? `; not running: ${seats.map((seat) => `${seat.sessionName} (${seat.status})`).join(", ")}` : "";
 }
 
 function parseWaitForIdleMs(value: string | undefined): number | undefined | null {

@@ -1543,8 +1543,11 @@ export type TargetSpec =
   | { pod: string; rig?: string }
   | { global: true };
 
+/** A seat of the addressed group that a group send leaves out, and why: its session's status, or that it has none. */
+export interface SkippedSeat { sessionName: string; status: string }
+
 export type ResolveResult =
-  | { ok: true; sessions: Array<{ sessionName: string; rigName: string; nodeLogicalId: string }> }
+  | { ok: true; sessions: Array<{ sessionName: string; rigName: string; nodeLogicalId: string }>; notRunning?: SkippedSeat[] }
   | { ok: false; code: "not_found" | "ambiguous"; error: string };
 
 /** The existing submit-only identity check, also used to inspect startup's own paste.
@@ -2550,6 +2553,8 @@ export interface BroadcastResult {
   retained?: number;
   failed: number;
   results: SendResult[];
+  /** A rig, pod or global send: the seats it left out because they weren't running. `total` doesn't count them. */
+  notRunning?: SkippedSeat[];
 }
 
 export interface TransportReadinessChecker {
@@ -2812,17 +2817,11 @@ export class SessionTransport {
     if (allRigs.length === 0) {
       return { ok: false, code: "not_found", error: "No rigs found. Check status with: rig ps" };
     }
-    const sessions: ResolvedTarget[] = [];
-    const seenRigIds = new Set<string>();
-    for (const rig of allRigs) {
-      if (seenRigIds.has(rig.id)) continue;
-      seenRigIds.add(rig.id);
-      sessions.push(...this.collectTransportTargetsForRig(rig.id, rig.name));
-    }
-    if (sessions.length === 0) {
+    const group = this.collectTransportTargets(allRigs);
+    if (group.sessions.length === 0) {
       return { ok: false, code: "not_found", error: "No running sessions found. Check status with: rig ps" };
     }
-    return { ok: true, sessions };
+    return { ok: true, ...group };
   }
 
   private resolveBySessionName(sessionName: string): ResolveResult {
@@ -2911,12 +2910,8 @@ export class SessionTransport {
       };
     }
 
-    const sessions: ResolvedTarget[] = [];
-    for (const rig of rigs) {
-      sessions.push(...this.collectTransportTargetsForRig(rig.id, rig.name));
-    }
-
-    if (sessions.length === 0) {
+    const group = this.collectTransportTargets(rigs);
+    if (group.sessions.length === 0) {
       return {
         ok: false,
         code: "not_found",
@@ -2924,7 +2919,7 @@ export class SessionTransport {
       };
     }
 
-    return { ok: true, sessions };
+    return { ok: true, ...group };
   }
 
   private resolveByPod(podName: string, rigName?: string): ResolveResult {
@@ -2943,22 +2938,8 @@ export class SessionTransport {
       };
     }
 
-    // Collect running sessions across all matching rigs, deduplicated by rig ID
-    const sessions: ResolvedTarget[] = [];
-    const seenRigIds = new Set<string>();
-    for (const rig of rigs) {
-      if (seenRigIds.has(rig.id)) continue;
-      seenRigIds.add(rig.id);
-
-      for (const target of this.collectTransportTargetsForRig(rig.id, rig.name)) {
-        const podPart = target.nodeLogicalId.split(".")[0];
-        if (podPart === podName) {
-          sessions.push(target);
-        }
-      }
-    }
-
-    if (sessions.length === 0) {
+    const group = this.collectTransportTargets(rigs, podName);
+    if (group.sessions.length === 0) {
       return {
         ok: false,
         code: "not_found",
@@ -2966,10 +2947,24 @@ export class SessionTransport {
       };
     }
 
-    return { ok: true, sessions };
+    return { ok: true, ...group };
   }
 
-  private collectTransportTargetsForRig(rigId: string, rigName: string): ResolvedTarget[] {
+  /** The running seats of these rigs (of one pod, when named), deduplicated by rig ID, and the seats left out. A rig with
+   *  no running seat in the group is stopped, so its seats aren't listed as left out. */
+  private collectTransportTargets(rigs: Array<{ id: string; name: string }>, podName?: string): { sessions: ResolvedTarget[]; notRunning?: SkippedSeat[] } {
+    const sessions: ResolvedTarget[] = [];
+    const notRunning: SkippedSeat[] = [];
+    for (const [id, name] of new Map(rigs.map((rig) => [rig.id, rig.name]))) {
+      const found = this.collectTransportTargetsForRig(id, name, podName);
+      if (found.targets.length === 0) continue;
+      sessions.push(...found.targets);
+      notRunning.push(...found.notRunning);
+    }
+    return { sessions, ...(notRunning.length > 0 ? { notRunning } : {}) };
+  }
+
+  private collectTransportTargetsForRig(rigId: string, rigName: string, podName?: string): { targets: ResolvedTarget[]; notRunning: SkippedSeat[] } {
     const rigSessions = this.sessionRegistry.getSessionsForRig(rigId);
     const latestByNode = new Map<string, typeof rigSessions[0]>();
     for (const session of rigSessions) {
@@ -2980,10 +2975,10 @@ export class SessionTransport {
     }
 
     const rig = this.rigRepo.getRig(rigId);
-    if (!rig) return [];
-
     const targets: ResolvedTarget[] = [];
-    for (const node of rig.nodes) {
+    const notRunning: SkippedSeat[] = [];
+    for (const node of rig?.nodes ?? []) {
+      if (podName !== undefined && node.logicalId.split(".")[0] !== podName) continue;
       const binding = this.sessionRegistry.getBindingForNode(node.id);
       const latestSession = latestByNode.get(node.id);
 
@@ -3002,10 +2997,16 @@ export class SessionTransport {
           rigName,
           nodeLogicalId: node.logicalId,
         });
+        continue;
       }
+
+      notRunning.push({
+        sessionName: latestSession?.sessionName ?? `${node.logicalId.replace(".", "-")}@${rigName}`,
+        status: !latestSession ? "never launched" : latestSession.status === "running" ? "no terminal" : latestSession.status,
+      });
     }
 
-    return targets;
+    return { targets, notRunning };
   }
 
   deliveryTarget(sessionName: string) { return this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName) ?? null; }
@@ -6108,6 +6109,7 @@ export class SessionTransport {
       retained: results.filter(r => r.outcome === "retained").length,
       failed: results.filter((r) => !r.ok).length,
       results,
+      ...(resolved.notRunning ? { notRunning: resolved.notRunning } : {}),
     };
   }
 
