@@ -147,7 +147,9 @@ answer one. Some actions have hard lines:
      on purpose. Ask only if you can't tell.
   3. Restart each via `rig up <rig-name> --existing`, which restores it from its
      automatically selected snapshot (`rig up <spec>` would start a new team in place
-     of the stopped one).
+     of the stopped one). That can also start seats someone stopped or released on
+     purpose. If the rig has any, start only the others:
+     `rig launch <rig-name> --seats <a,b>` (`--plan` previews it).
   4. Confirm healthy via `rig ps --nodes --rig <name>`, and say what you restarted.
 - Inspect topology, transcript, attention queue state, mission
   control views.
