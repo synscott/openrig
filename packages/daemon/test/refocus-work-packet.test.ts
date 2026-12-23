@@ -634,6 +634,8 @@ describe("a parked row with a note and no continuation", () => {
     add("q-note", "blocked", "wait for the gates");
     add("q-note", "blocked", "gates done, then run the tests");
     add("q-note", "blocked", "parked-owner episode closed", "watchdog@system"); // OpenRig's own bookkeeping
+    add("q-note", "blocked", "blocker custody moved q-gate -> q-gate-2", "other@rig"); // and under another seat's name
+    add("q-note", "blocked", "wake sent", "daemon@kernel");
     add("q-note", "blocked", null);
     add("q-both", "blocked", "continuation: resume the build");
     add("q-both", "blocked", "still waiting");
