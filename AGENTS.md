@@ -8,8 +8,8 @@ and catches up with upstream by merge. Read this file first, then the pages it l
 - Nothing outside this fork: no pull requests, issues or comments on `mvschwarz/openrig` or any other repository.
 - GitHub Actions stays off, and nothing is published to npm.
 - Never force-push or rewrite `main`. Work on a branch and open a pull request into `main`. **You never merge**:
-  operator-agent@kernel does, as synscott, once the ship loop reports ready. High risk also waits for Syn
-  (fork/decisions/0006).
+  operator-agent@kernel does, as synscott, once the ship loop reports ready. High risk needs two
+  reviews and a written way back first (fork/decisions/0006).
 - Prefer a new file over editing an upstream-owned one. Edit an upstream file only when no new file can do the job,
   and say why in the pull request.
 - Don't touch tokens, permissions, repository settings or daemon auth.
@@ -31,8 +31,8 @@ you run it:
   Where the cap can't be set it refuses to start (exit 2); `OPENRIG_GATE_ALLOW_SOFT_CAP=1` overrides that.
   Its temporary files live in memory under `/dev/shm` and count against the cap (`OPENRIG_GATE_TMP_ROOT` moves them).
 - **It runs 10 Vitest workers**, not one per core, so timing tests get a CPU (`VITEST_MAX_WORKERS` changes it).
-- **A red gate is a real failure**: find its cause, don't rerun for luck. Only tests listed in
-  `fork/gate-known-failures.json` are excused (temporary rule in fork/decisions/0002); the list is empty now.
+- **A red gate is a real failure**: find its cause and fix it, don't rerun for luck. It isn't merged, and
+  `fork/gate-known-failures.json` stays empty (fork/decisions/0006).
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
 - **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
   counts as dirty (exit 3), and often an untracked `.mcp.json`. Exclude them, and the verdict folder, once per clone:

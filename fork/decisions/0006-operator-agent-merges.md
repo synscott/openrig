@@ -1,44 +1,50 @@
-# 0006. operator-agent merges low and medium-risk pull requests
+# 0006. operator-agent merges, after reviews that depend on risk
 
-Status: accepted, 2026-12-23 (operator-agent's reading of Syn's instruction, told to Syn).
+Status: accepted, 2026-12-23 (Syn's instruction, summarized below).
 
 ## Context
 
-Under 0001 and 0005, finished pull requests went to windows-t3@kernel to merge, and daemon and CLI code went to Syn as
-well. windows-t3 can't be woken by a queue row, so finished work waited.
+Under 0001 and 0005, finished pull requests went to windows-t3@kernel to merge. High risk, daemon and CLI code went to
+Syn as well. windows-t3 can't be woken by a queue row, and Syn was asked about fork merges several times, so finished
+work waited.
 
-Syn didn't rule on merges separately. After being asked about fork merges several times, Syn said that ordinary work
-needn't wait for Syn. operator-agent read that as covering low and medium-risk merges, using the risk tiers in 0001. It
-then told Syn exactly that, and Syn approved the update as a whole.
+On 2026-12-23 Syn told every seat that Syn gives the first instructions and corrections, and is otherwise not part of
+giving permission. So the seats decide merges themselves. Instructions Syn has already given still stand.
 
 ## Decision
 
-- **Low and medium risk:** operator-agent@kernel merges the pull request, as synscott, once the review has passed and
-  the gate is green, both on the exact commit being merged. Nobody asks Syn first.
-- **Low risk needs a review too**, which 0003 didn't ask for. The ship loop doesn't check it for low risk, so the
-  hand-off row must name the review row.
-- **Daemon and CLI code still gets an independent Codex review** (0005, unchanged), on the exact commit, as well as the
-  seat review. The ship loop doesn't check it, so the hand-off row must name it too.
-- **High risk**, as 0001 defines it, waits for Syn. So do additions to the known-failures list
-  (`fork/gate-known-failures.json`) and deletions, which 0005 keeps with Syn.
-  Once Syn has said yes, operator-agent merges it.
-- **A red gate isn't covered.** It still needs a person (0002). Its ship summary goes to operator-agent, which puts it
-  to Syn.
-- **No other agent merges.** Everything else 0001 forbids stays forbidden.
+operator-agent@kernel merges, as synscott, when everything in this table holds for the exact commit being merged. No
+other agent merges, and nobody asks Syn first.
 
-This replaces the parts of 0001 and 0005 that name windows-t3@kernel as the one who merges, the red-gate hand-off to
-windows-t3 in 0002 and 0005, and 0005's rule that daemon and CLI code goes to Syn. It adds low risk to the
-reviews in 0003.
+| Risk (0001) | Gate | Seat review | Independent Codex review | Written way back |
+|---|---|---|---|---|
+| Low | green | yes | for daemon and CLI code | no |
+| Medium | green | yes | for daemon and CLI code | no |
+| High | green | yes | yes | yes |
+
+- **Seat review:** by a seat that didn't write the change (0003).
+- **Way back:** how to undo the change, in the pull request's Door section. Where data is at risk, that means a backup or a
+  test on a copy, made before the merge.
+- **A red gate isn't merged.** The cause gets found and fixed. The known-failures list
+  (`fork/gate-known-failures.json`) is empty and doesn't grow to get a gate through.
+- **What Syn has ruled out stays ruled out:** the list in 0001 of what agents never do, with Actions off and no changes to
+  repository settings, tokens or permissions. The only exceptions are ones Syn has asked for. Nobody asks again in case
+  the answer has changed.
+
+Where 0001 to 0005 say that windows-t3@kernel merges, that Syn decides, or that a person can let a red gate through, this
+replaces it.
 
 ## Consequences
 
-- Ready pull requests, and red-gate ship summaries, go to operator-agent@kernel as queue rows (the `ship-pr` skill,
-  step 6).
-- A new commit after the gate or the review needs both again, but not a new yes from Syn, unless Syn would get
-  something materially different.
-- `.github/ship-pr.json` still names windows-t3 in a comment. Its rules are still right: the ship loop itself has no
-  merge authority. Changing that file is high risk, so the comment waits for a change that needs the file anyway.
+- Ready pull requests go to operator-agent@kernel as queue rows (the `ship-pr` skill, step 6). The ship loop checks only the
+  gate, and the seat review for medium and high. The row names the other reviews.
+- A new commit after the gate or a review needs both again.
+- `needs-decision` rows (0004) are for main-lead.
+- `humanApprovalFor` in `.github/ship-pr.json` is empty. A high-risk pull request still stops at "park" like every other
+  tier, because no tier has merge authority.
+- The backup and automations runbooks still name Syn and windows-t3@kernel as owners of the Windows backup task. That
+  is who runs it, not who may merge.
 
 ## Revisit if
 
-Syn withdraws this or rules on merges differently, operator-agent stops running, or a merge made under it has to be undone.
+Syn corrects this, operator-agent stops running, or a merge made under it has to be undone.

@@ -59,7 +59,8 @@ Pick the database:
 - **The restore test showed 0 pending, or the new build never started:** keep the live database.
 - **The new build applied migrations:** start the previous build against the live database first. Check
   `rig daemon status`, `rig ps --nodes -A --json` and a queue read. Restore the pre-switch backup only if the previous
-  build fails against the live database. A restore loses everything recorded since the backup, so it is Syn's decision.
+  build fails against the live database. A restore loses everything recorded since the backup, so back up the live
+  database first, and have a second seat agree.
   The drill didn't exercise this case: no migrations separate the two builds it used.
 
 If no tarball was kept, rebuild one from the commit in the build worktree: check out the commit, run `npm ci` and

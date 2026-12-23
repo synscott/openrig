@@ -1,7 +1,7 @@
 # 0002. The local gate replaces CI
 
-Status: accepted, 2026-12-09 (Syn). A red-gate summary goes to operator-agent@kernel, not windows-t3@kernel, since
-[0006](0006-operator-agent-merges.md).
+Status: accepted, 2026-12-09 (Syn). Since [0006](0006-operator-agent-merges.md), a red gate is never
+merged and the known-failures list, now empty, doesn't grow, so the temporary rule below no longer applies.
 
 ## Context
 
@@ -9,6 +9,9 @@ GitHub Actions is off on the fork by Syn's choice (2026-12-09); a workflow dispa
 workflow files are upstream's and stay as they are, so pull requests report no checks. The repository already has a
 local gate, `npm run gate` (`scripts/gate-lane.mjs`): typecheck and the full test suite, with a verdict bound to the
 commit it ran on.
+
+GitHub's API still says `enabled: true` for Actions here, and no run has appeared since 2026-10-21. The check that Actions
+is really off is that a push starts no new run.
 
 ## Decision
 

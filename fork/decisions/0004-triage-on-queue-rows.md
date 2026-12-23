@@ -1,6 +1,7 @@
 # 0004. Triage on OpenRig queue rows
 
-Status: accepted, 2026-12-09 (Syn, autopilot interview).
+Status: accepted, 2026-12-09 (Syn, autopilot interview). Since [0006](0006-operator-agent-merges.md), `needs-decision` rows
+are for main-lead, not Syn.
 
 ## Context
 

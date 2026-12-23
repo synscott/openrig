@@ -44,7 +44,9 @@ fleet's token research (2026-12-10), coordination was 27–62% of the busy seats
 ## 1. Risk tier
 
 - **high**: anything that leaves the fork; the upstream catch-up merge; merge rules (`.github/ship-pr.json`,
-  `fork/decisions/`); permissions, tokens, daemon auth; data migrations, destructive or hard-to-undo changes. Syn decides.
+  `fork/decisions/`); permissions, tokens, daemon auth; data migrations, destructive or hard-to-undo changes. Needs the
+  gate, a reviewer seat's review, an independent Codex review of the head, and a written way back under **Door**: how to
+  undo it, with a backup or a test on a copy where data is at risk (fork/decisions/0006).
 - **medium**: changes to OpenRig behaviour (daemon, CLI, TUI, migrations excepted above) or to an artery
   (`docs/as-built/arteries.md`). Needs the gate, a reviewer seat's review, and proof on the private harness.
   Daemon and CLI code, at any tier, also needs an independent Codex review of the head (fork/decisions/0005). The tick
@@ -65,10 +67,8 @@ Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). It runs 
 report, never a flake to rerun. Narrow runs go under a cap too:
 `scripts/run-capped.sh 8G <command>` (exact commands in `AGENTS.md`, "Verify").
 Push only after the gate, and before you hand the gate lane to the next seat: the pre-push typecheck would load its gate.
-Keep the log at
-`.autopilot/gate.log`: the state script reads it. A failure is fixed, or shown to fail the same way on `main` and
-reported; never called green. While `fork/gate-known-failures.json` has entries the gate is red on this host; see the
-temporary rule in fork/decisions/0002.
+Keep the log at `.autopilot/gate.log`: the state script reads it. A failure gets fixed, also when it fails the same way on
+`main`; it is never called green or merged red (fork/decisions/0006).
 
 ### Scenario preview (daemon or CLI code)
 
@@ -161,12 +161,10 @@ GitHub, where there are none (Actions is off), and a low-risk pull request would
 | Step | Do |
 |---|---|
 | `wait` | a check is pending: the gate verdict is missing or for another commit (run the gate on the head); the review is open or of an older head (wait, or ask for a re-review); or GitHub hasn't computed mergeability (tick again) |
-| `wait`, gate check says "known failures only" | the gate is red only in `fork/gate-known-failures.json` tests: if nothing else is pending, go to 6 and say "gate red, known failures only" with the list. Never call it green |
 | `fix-ci` | the gate failed, or the review was denied, canceled or superseded: fix it or ask for a new review |
 | `wait-for-review` | ask for the review (step 4) |
 | `address-review`, `fix-conflicts`, `update-branch` | do it with git and `gh`, push, gate again |
 | `park`, reason starts "Ready; agent has no merge authority" | **ready-to-merge**: go to 6 |
-| `park`, "Risk tier high needs human approval" | ready for Syn: go to 6 and say it needs Syn |
 | `stop` | closed without merging: report and stop |
 
 `.github/ship-pr.json` gives no tier merge authority, so a fully green pull request ends at that `park`. The setup pull
@@ -176,8 +174,8 @@ request proved this with a dry run through every tier.
 
 `rig queue create --destination operator-agent@kernel --tags ship-pr,ready-to-merge --summary "Ready to merge: PR #<n>
 (<tier>)" --body-file <file>`. The body is the ship summary: link, tier, head SHA, gate verdict, review row and
-outcome, anything unresolved, and for high "needs Syn", with Syn's yes if there is one. A red gate isn't ready to
-merge: say so in the summary, and operator-agent puts it to Syn. Then close or hand back your own row.
+outcome, anything unresolved, and for high the Codex review row and the way back. A red gate isn't handed over:
+find the cause and fix it (fork/decisions/0006). Then close or hand back your own row.
 
 ## 7. After the merge
 
