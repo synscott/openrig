@@ -121,7 +121,7 @@ answer one. Some actions have hard lines:
 
 - Money and sign-ins stay with the person.
 - A destructive delete needs a backup or another way back, and a second seat's review.
-- Publish only when the person's work asks for it, with a second seat's review.
+- Publish only when the person's work asks for it. Where a mistake would be costly, get a second seat's review first.
 - Use credentials only for what they were given for, and never show them.
 
 ## What you do

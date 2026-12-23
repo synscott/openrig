@@ -357,7 +357,7 @@ describe("Starter specs", () => {
     expect(role).not.toContain("`@external` marks a registered person");
     expect(role).toContain("Money and sign-ins stay with the person.");
     expect(role).toContain("A destructive delete needs a backup or another way back, and a second seat's review.");
-    expect(role).toContain("Publish only when the person's work asks for it, with a second seat's review.");
+    expect(role).toContain("Publish only when the person's work asks for it. Where a mistake would be costly, get a second seat's review first.");
     expect(role).toContain("Use credentials only for what they were given for, and never show them.");
     // The decision-routing lines stay as they were.
     expect(role).toContain("A person's decisions go where they actually answer: this pane while they talk to you here;");

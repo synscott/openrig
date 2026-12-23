@@ -31,9 +31,11 @@ Do not mark a change accepted because another row closed.
 ## Boundaries and continuation
 
 Keep local edits and commits within the assigned change. Publish, push,
-release or do anything destructive only when the work asks for it, with the way
-back ready and another seat's review. A permission
-prompt is incomplete work; name the exact missing decision and retain the row.
+release or do anything destructive only when the work asks for it. Before
+something that can't be undone, or where a mistake would be costly, have a way
+back ready and another seat's review. Ordinary reads, messages, handoffs and
+the branch pushes your work asks for need neither. A permission prompt is
+incomplete work; name the exact missing decision and retain the row.
 
 On re-entry read current queue state and project artifacts; do not repeat a
 finished change or launch duplicate seats. Explain the result in terms the
