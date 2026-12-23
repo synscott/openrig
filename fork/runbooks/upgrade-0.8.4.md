@@ -3,9 +3,13 @@
 **Done on 2026-12-23**: `0.8.4 (c4d257d9)` has run since 03:15Z. [What happened](#what-happened-on-2026-12-23) has the
 details. The steps below include what that install taught us. Use them for the next build with new migrations, and for going back.
 
-Syn says yes first. operator-agent@kernel runs it. It adds to [rollback](rollback.md); it doesn't replace it.
+Syn says yes first. The operator seat runs it. It adds to [rollback](rollback.md); it doesn't replace it.
 
-Set these once, in the shell that runs the steps:
+It covers one setup only: the default home (`~/.openrig`), database and port (7433), started by `rig daemon start`. Step 6
+checks that. A daemon with another home or database needs its own steps: the backup script copies only
+`<home>/openrig.sqlite`.
+
+Run everything in one shell. Set these first:
 
 ```
 OLD=6937d3c3
@@ -60,15 +64,7 @@ KEEP=~/openrig-builds
    cd ~/code/openrig-fork && git pull --ff-only && npm ci && npm run build -w packages/work-rules && npm run build -w packages/daemon
    ```
 
-6. Save the running daemon's environment. A daemon started from a seat's shell takes on that seat's `OPENRIG_*` and
-   `CLAUDE_*` variables, so start it with the old daemon's environment instead. The file can hold secrets: keep it
-   private and delete it when you're done.
-
-   ```
-   PID=$(ss -ltnp | grep '127.0.0.1:7433 ' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
-   (umask 077; cat "/proc/$PID/environ" > "$KEEP/daemon-env.bin")
-   ```
-
+6. Save the running daemon's environment, as in [The daemon's environment](#the-daemons-environment). Stop here if a check fails.
 7. Write down what is running: `rig ps --nodes -A --json > "$KEEP/seats-before.json"` and
    `tmux list-panes -a -F '#{session_name} #{pane_pid}' | sort > "$KEEP/panes-before.txt"`.
 
@@ -81,19 +77,16 @@ Never use `rig down`: it stops the seats.
 
    ```
    cd "$SRC"
-   node scripts/backup-openrig.mjs --target "$KEEP/backups"
-   node scripts/restore-test.mjs --backup "$KEEP/backups/<the new folder>"
+   B=$(node scripts/backup-openrig.mjs --home ~/.openrig --target "$KEEP/backups" | node -p 'JSON.parse(require("fs").readFileSync(0)).folder')
+   echo "$B" && node scripts/restore-test.mjs --backup "$B"
    ```
 
-   Exit 0 from both, or start the old build again and stop here. The backup holds private messages: keep it local.
+   Go on only if it prints the new folder and `"ok": true`. If not, start the old build again and stop here. The backup holds private messages: keep it local.
 3. `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz`
    `rig` is missing for a moment while npm replaces it, so a seat's `rig` command can fail until the daemon is back up.
    Tell the seats first.
-4. Start the daemon with the saved environment. It took about 5 s, including the 26 migrations.
-
-   ```
-   python3 -c 'import os,subprocess,sys; e=dict(x.split(b"=",1) for x in open(sys.argv[1],"rb").read().split(b"\0") if b"=" in x); sys.exit(subprocess.run([sys.argv[2],"daemon","start"],cwd=os.path.expanduser("~"),env={k:v for k,v in e.items() if not k.startswith(b"OPENRIG_")}).returncode)' "$KEEP/daemon-env.bin" "$(npm prefix -g)/bin/rig"
-   ```
+4. Start the daemon with the command in [The daemon's environment](#the-daemons-environment). It took about 5 s,
+   including the 26 migrations.
 
 ## Check that it worked
 
@@ -103,9 +96,10 @@ Never use `rig down`: it stops the seats.
 - `rig ps --nodes -A --json` lists the same seats as `seats-before.json`; a queue read and `rig watchdog list` work.
 - `rig config get ui.enabled` prints `false`.
 - One `rig send` to a seat that expects it arrives.
+- Then delete the saved environment: `rm -f "$ENVF"`. Do that after giving up or going back too.
 
 Expected, not faults: the Operator may get one task saying its guidance changed, and a seat can get an old message again,
-marked "Recovered queue notification". In the rehearsal windows-t3 and operator-teams-t3 did.
+marked "Recovered queue notification".
 
 **A seat shows detached right after the start:** look at pull request #25 first; the old build doesn't have it. At start,
 the daemon now marks a seat detached when tmux answers `server exited unexpectedly` and it finds no matching process.
@@ -114,17 +108,52 @@ The rehearsal's starts detached none.
 
 ## Go back
 
-1. `rig daemon stop`
-2. `npm install -g "$KEEP/$OLD/openrig-cli-0.7.30.tgz"`
-3. Start it as in step 4 of the switch, then run the checks above, with `rig --version` showing `6937d3c3`.
+1. Save the running daemon's environment again ([how](#the-daemons-environment)), while it still runs.
+2. `rig daemon stop`. Go on only if it prints `Daemon stopped` and nothing listens on 7433 (`ss -ltn`).
+3. `npm install -g "$KEEP/$OLD/openrig-cli-0.7.30.tgz"`
+4. Start it with the saved environment, then run the checks above, with `rig --version` showing `6937d3c3`.
 
-Keep the live database: the old build opened the upgraded copy, read a row 0.8.4 had written, and created, claimed and
-closed a row of its own. Nothing written since the upgrade is lost this way. Not shown: running the fleet on it for
-days. Upstream calls this route "not established", so use it to get back to work, then plan the next step.
+This keeps the live database, so nothing is replaced with an older copy. It has only been tried on a copy, where the old
+build:
+
+- started on the upgraded database, and the integrity check passed;
+- listed the same rigs, seats, queue rows and watchdogs, and read one queue row that 0.8.4 had written;
+- created, claimed and closed one queue row, and sent one message to a stand-in seat.
+
+That doesn't show that the old build understands or keeps everything 0.8.4 writes, or that it can run the fleet for days.
+Upstream calls this route "not established". Use it to get back to work, then plan the next step.
 
 Restore the backup only if the old build fails on the live database. Everything written after the backup is then lost
-(queue rows, messages, notes), so that is Syn's decision. Move the live `openrig.sqlite`, `-wal` and `-shm` aside with
-the daemon stopped, don't delete them, and copy the backup's `openrig.sqlite` in their place. This restore wasn't rehearsed.
+(queue rows, messages, notes), so that is Syn's decision. This restore wasn't rehearsed. With the daemon stopped and nothing
+listening on 7433, move the live `openrig.sqlite`, `-wal` and `-shm` aside, don't delete them, and copy the backup's
+`openrig.sqlite` in their place.
+
+## The daemon's environment
+
+A daemon started from a seat's shell takes on that seat's `OPENRIG_*` and `CLAUDE_*` variables. Start it with the previous
+daemon's environment instead. Save that **while the daemon still runs**. It can hold secrets, so it goes into a new private
+folder:
+
+```
+PID=$(ss -ltnp | grep '127.0.0.1:7433 ' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+ENVF=$(mktemp -d "$KEEP/env.XXXXXX")/daemon-env.bin
+(umask 077; cat "/proc/${PID:?no daemon on 7433}/environ" > "$ENVF"); test -s "$ENVF" && echo saved || echo "NOT SAVED: stop here"
+```
+
+The start command drops the `OPENRIG_*` settings, because the new daemon sets its own. That is only right when they are the
+defaults. This must print nothing:
+
+```
+tr '\0' '\n' < "$ENVF" | grep -E '^(OPENRIG|RIGGED)_' | grep -vxE "OPENRIG_(PORT=7433|DB=$HOME/.openrig/openrig.sqlite|HOME=$HOME/.openrig|DAEMON_STATE_BY_LAUNCHER=1|TRANSCRIPTS_ENABLED=true|TRANSCRIPTS_PATH=$HOME/.openrig/transcripts)" | cut -d= -f1
+```
+
+A name it prints is a setting the restart would lose: stop, and work out how to keep it.
+
+After the stop and the install, start the daemon:
+
+```
+python3 -c 'import os,subprocess,sys; e=dict(x.split(b"=",1) for x in open(sys.argv[1],"rb").read().split(b"\0") if b"=" in x); sys.exit(subprocess.run([sys.argv[2],"daemon","start"],cwd=os.path.expanduser("~"),env={k:v for k,v in e.items() if not k.startswith((b"OPENRIG_",b"RIGGED_"))}).returncode)' "$ENVF" "$(npm prefix -g)/bin/rig"
+```
 
 ## Before joining a network
 
@@ -135,7 +164,7 @@ the daemon stopped, don't delete them, and copy the backup's `openrig.sqlite` in
   `rig network sharing <network> off`. The first upload may already have gone out by then.
 - Enrolling sends this computer's host name. To send another name: `rig config set host.name <name>` first.
 - A connected seat's name needs exactly one dash before the `@`, with only lowercase letters and digits around it.
-  `operator-agent@kernel` fits; `main-projects-implementer@openrig-maintenance` doesn't.
+  `dev-build@myrig` fits; `dev-build-two@myrig` doesn't.
 
 ## Turn Studio on
 
@@ -145,11 +174,11 @@ and stop the ones nobody wants. Studio has no sign-in: any program on this PC ca
 
 ## What happened on 2026-12-23
 
-- operator-agent@kernel ran the steps. The service was down for 78 seconds: stop at 03:13:53Z, the backup and its
+- The operator seat ran the steps. The service was down for 78 seconds: stop at 03:13:53Z, the backup and its
   restore test 41 s, the install 31 s, the start 5 s.
 - Every seat kept its process, none showed as detached, and all 22 seats read back.
-- One thing differed from the steps: the daemon was started with the old daemon's environment (now step 6).
-- Studio was then turned on. It added 8 reminders and operator-agent stopped 4. The rehearsal had said 5, because it
+- One thing differed from the steps: the daemon was started with the old daemon's environment (now [its own section](#the-daemons-environment)).
+- Studio was then turned on. It added 8 reminders, and the operator seat stopped 4. The rehearsal had said 5, because it
   stopped looking 15 seconds after the start.
 - Going back wasn't needed, so it is still only rehearsed.
 

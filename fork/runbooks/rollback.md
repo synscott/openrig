@@ -25,12 +25,12 @@ Run it from a checkout of this repository that has fetched `main`.
 ## Before switching to a new fork build
 
 1. Keep the tarball of the build that runs now, in a folder named for its commit. Packing writes
-   `openrig-cli-0.7.30.tgz` for every build, so the next pack overwrites the previous one:
+   `openrig-cli-<version>.tgz`, so the next build on the same OpenRig release overwrites the previous one:
 
    ```
    mkdir -p ~/openrig-builds/<running commit>
    cp <its tarball> ~/openrig-builds/<running commit>/
-   sha256sum ~/openrig-builds/<running commit>/openrig-cli-0.7.30.tgz
+   sha256sum ~/openrig-builds/<running commit>/openrig-cli-*.tgz
    ```
 
    On 2026-12-10 the tarball for `0dcfc208` was `~/openrig-stage/openrig-cli-0.7.30.tgz` (SHA-256 `f7d95199…`), and
@@ -48,11 +48,12 @@ Run it from a checkout of this repository that has fetched `main`.
 Follow the `openrig-upgrade` skill ("Agent-led continuity upgrade", then "Rollback is also agent-led"). It owns the stop,
 start and verification steps, and the cases where you stop and hand back. For this fork, the steps are:
 
-1. Run `rig daemon stop`. Check that the listener on 7433 and the daemon process are gone.
-2. Install the previous build: `npm install -g ~/openrig-builds/<previous commit>/openrig-cli-0.7.30.tgz`.
+1. While the daemon still runs, save its environment ([how](upgrade-0.8.4.md#the-daemons-environment)).
+2. Run `rig daemon stop`. Check that the listener on 7433 and the daemon process are gone.
+3. Install the previous build: `npm install -g ~/openrig-builds/<previous commit>/openrig-cli-<its version>.tgz`.
    Install after the stop and before the start, so the old daemon never runs over replaced files.
-3. Run `rig daemon start`. From a seat's shell, start it with the old daemon's environment instead
-   ([how](upgrade-0.8.4.md#the-switch), step 4).
+4. Start the daemon with the saved environment (same section). A plain `rig daemon start` from a seat's shell would give
+   the daemon that seat's identity.
 
 In the drill, a stub seat's pane process kept the same pid through the stop, the install and the start, both ways.
 That shows a daemon switch doesn't relaunch a seat. Check real seats with the step 9 checks below.
@@ -73,7 +74,7 @@ fork build. The fleet's tarballs were built this way, but nobody has tested a re
 
 ## Verify
 
-- `rig --version` prints `0.7.30 (<previous commit>)`.
+- `rig --version` prints `<its version> (<previous commit>)`.
 - `node scripts/check-running-version.mjs <previous commit>` exits 0.
 - `node scripts/check-running-version.mjs <commit you rolled back from>` exits 1.
 - `rig daemon status` reports the daemon running on 7433.
