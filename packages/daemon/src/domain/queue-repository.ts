@@ -4150,8 +4150,12 @@ export class QueueRepository {
         const canClose = ask.state === "pending" && !ask.blockedOn;
         const sameWords = (answer: { by: string; text: string; optionId?: string }) =>
           answer.by === input.actorSession && answer.text === text && answer.optionId === optionId;
+        // Words match only what was said since the latest reopen: a reopen asks again, so the same words then are a new answer.
+        const transitions = this.transitionLog.listForQitem(ask.qitemId);
+        const reopenedAt = transitions.filter((transition, index) => index > 0 && isBlockerLive(transition.state)
+          && !isBlockerLive(transitions[index - 1]!.state)).at(-1)?.ts ?? "";
         const replay = eventId ? history.find(answer => answer.eventId === eventId)
-          : history.filter(answer => closing ? sameWords(answer)
+          : history.filter(answer => answer.at >= reopenedAt).filter(answer => closing ? sameWords(answer)
             && ((answer.kind === "direct-answer" && answer.questionId === null) || (!canClose && answer.kind === "unplaced-reply"))
             : named ? answer.questionId === named.id
             : answer.questionId === null || (submission.questionId === undefined && "placement" in answer && answer.placement === "first-unanswered"))
