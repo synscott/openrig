@@ -1,6 +1,7 @@
 # 0001. What the fork never does
 
-Status: accepted, 2026-12-09 (Syn, autopilot interview).
+Status: accepted, 2026-12-09 (Syn, autopilot interview). Who merges (item 3) was replaced by
+[0006](0006-operator-agent-merges.md) on 2026-12-23: operator-agent@kernel, not windows-t3@kernel.
 
 ## Context
 

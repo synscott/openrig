@@ -75,7 +75,7 @@ fork build. The fleet's tarballs were built this way, but nobody has tested a re
 - `rig daemon status` reports the daemon running on 7433.
 - The seat checks from the `openrig-upgrade` skill, step 9, pass across every rig (`-A`).
 
-Report the result, the build you are back on and the backup folder to windows-t3@kernel as a queue row.
+Report the result, the build you are back on and the backup folder to operator-agent@kernel as a queue row.
 
 ## Back to the npm release
 

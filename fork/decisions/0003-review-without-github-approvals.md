@@ -1,6 +1,6 @@
 # 0003. Review by a seat, not by GitHub approvals
 
-Status: accepted, 2026-12-09 (Syn).
+Status: accepted, 2026-12-09 (Syn). Since [0006](0006-operator-agent-merges.md), low risk is reviewed too.
 
 ## Context
 

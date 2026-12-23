@@ -1,6 +1,9 @@
 # 0005. windows-t3 merges red-gate pull requests on Syn's authority
 
-Status: accepted, 2026-12-11 (Syn, ruling in the windows-t3 thread).
+Status: replaced by [0006](0006-operator-agent-merges.md), 2026-12-23, for who merges and which changes go to
+Syn. The independent Codex review of daemon and CLI code still holds. So do the list of what stays with Syn regardless and
+the record of the earlier merges. Accepted 2026-12-11 (Syn,
+ruling in the windows-t3 thread).
 
 ## Context
 

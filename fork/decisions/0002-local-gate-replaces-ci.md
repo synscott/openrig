@@ -1,6 +1,7 @@
 # 0002. The local gate replaces CI
 
-Status: accepted, 2026-12-09 (Syn).
+Status: accepted, 2026-12-09 (Syn). A red-gate summary goes to operator-agent@kernel, not windows-t3@kernel, since
+[0006](0006-operator-agent-merges.md).
 
 ## Context
 
