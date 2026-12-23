@@ -12,15 +12,25 @@
 // read its auth store and fetch managed policy. The read and the launch are not atomic.
 
 import { spawn } from "node:child_process";
+import { killWindowsChildTree } from "./windows-child-tree.js";
+import { resolveCodexCommand } from "./windows-provider-command.js";
+import { spawnWindowsJobProcess } from "./windows-job-process.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { codexGuidanceSettings, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
+import type { CodexConfiguredWorkspaceWrite } from "./codex-thread-roots.js";
 
 /** The override added to an eligible launch. */
 export const CODEX_NETWORK_DEFAULT_OVERRIDE = "sandbox_workspace_write.network_access=true";
 
 export type CodexNetworkDecision = { apply: true } | { apply: false; reason: string };
-export type CodexNetworkDefault = CodexNetworkDecision & { elapsedMs: number };
+export type CodexNetworkDefault = CodexNetworkDecision & {
+  elapsedMs: number;
+  /** #5016: the workspace-write values Codex's configuration gives a `-s workspace-write` launch that doesn't override
+   *  them, when its answers show them and no requirement that could change them. A fork on Codex 0.178.0 or later, which
+   *  can't carry those overrides, runs with these. */
+  configuredWorkspaceWrite?: CodexConfiguredWorkspaceWrite;
+};
 /** Reads the network default for a seat that would run in `cwd`. */
 /** `codexHome` is the seat's own home when it has one; it wins over the reader's own. */
 export type CodexNetworkDefaultReader = (cwd: string, codexHome?: string, guidance?: CodexGuidanceObservation) => Promise<CodexNetworkDefault>;
@@ -55,7 +65,16 @@ export function decideCodexNetworkDefault(configRead: unknown, requirementsRead:
     return no("the effective sandbox is not OpenRig's workspace-write launch flag");
   }
   if (config.profile != null) return no("a Codex configuration profile is selected");
-  if (config.default_permissions != null) return no("a Codex permission profile is selected");
+  // A configured `default_permissions` does not select the launch's permissions: in Codex 0.175.0 an
+  // explicit `-s workspace-write` takes precedence over it and selects the legacy sandbox. The
+  // person's written network-off choice in that profile is still respected.
+  if (config.default_permissions != null) {
+    const permissions = isRecord(config.permissions) ? config.permissions : {};
+    const named = typeof config.default_permissions === "string" ? permissions[config.default_permissions] : undefined;
+    if (isRecord(named) && isRecord(named.network) && named.network.enabled === false) {
+      return no("the default_permissions profile turns network off");
+    }
+  }
   if ("sandbox_workspace_write.network_access" in origins || "sandbox_workspace_write" in origins) {
     return no("network access is set explicitly in Codex configuration");
   }
@@ -67,19 +86,45 @@ export function decideCodexNetworkDefault(configRead: unknown, requirementsRead:
       return no("config/read returned an unrecognized network_access value");
     }
   }
+  const restriction = requirementRestriction(requirementsRead);
+  return restriction ? no(restriction) : { apply: true };
+}
+
+/** Why the requirements answer may restrict network inside workspace-write, or undefined when it can't. */
+function requirementRestriction(requirementsRead: unknown): string | undefined {
   if (!isRecord(requirementsRead) || !("requirements" in requirementsRead)) {
-    return no("configRequirements/read returned an unrecognized shape");
+    return "configRequirements/read returned an unrecognized shape";
   }
   const requirements = requirementsRead.requirements;
-  if (requirements !== null) {
-    if (!isRecord(requirements)) return no("configRequirements/read returned an unrecognized shape");
-    for (const [key, value] of Object.entries(requirements)) {
-      if (value == null || UNRELATED_REQUIREMENTS.has(key)) continue;
-      if (key === "allowedSandboxModes" && Array.isArray(value) && value.includes("workspace-write")) continue;
-      return no(`a managed requirement (${key}) may restrict network access`);
-    }
+  if (requirements === null) return undefined;
+  if (!isRecord(requirements)) return "configRequirements/read returned an unrecognized shape";
+  for (const [key, value] of Object.entries(requirements)) {
+    if (value == null || UNRELATED_REQUIREMENTS.has(key)) continue;
+    if (key === "allowedSandboxModes" && Array.isArray(value) && value.includes("workspace-write")) continue;
+    return `a managed requirement (${key}) may restrict network access`;
   }
-  return { apply: true };
+  return undefined;
+}
+
+/** #5016: the effective `sandbox_workspace_write` values from the same two answers (each false when no layer sets it), or
+ *  undefined when the answers don't show them or a requirement could change them. */
+export function configuredWorkspaceWrite(configRead: unknown, requirementsRead: unknown): CodexConfiguredWorkspaceWrite | undefined {
+  if (!isRecord(configRead) || !isRecord(configRead.config) || requirementRestriction(requirementsRead) !== undefined) return undefined;
+  const table = configRead.config.sandbox_workspace_write;
+  if (table != null && !isRecord(table)) return undefined;
+  const read = (key: keyof CodexConfiguredWorkspaceWrite): boolean | undefined => {
+    const value = table?.[key];
+    return value == null ? false : typeof value === "boolean" ? value : undefined;
+  };
+  const values = { network_access: read("network_access"), exclude_tmpdir_env_var: read("exclude_tmpdir_env_var"),
+    exclude_slash_tmp: read("exclude_slash_tmp") };
+  return Object.values(values).every((value) => value !== undefined) ? values as CodexConfiguredWorkspaceWrite : undefined;
+}
+
+/** Whether a launch is the plain `-s workspace-write` floor, the only launch whose network choice the reader decides:
+ *  a named profile, YOLO, full bypass and every permission envelope (which sends -a) are not. */
+export function codexNetworkDefaultApplies(appliedLaunch: AppliedLaunchObservation): boolean {
+  return appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write" && appliedLaunch.approvalPolicy == null;
 }
 
 /**
@@ -95,7 +140,7 @@ export async function codexNetworkDefaultArg(
   guidance?: CodexGuidanceObservation,
   codexHome?: string,
 ): Promise<string> {
-  if (!read || appliedLaunch.state !== "observed" || appliedLaunch.value !== "workspace-write" || appliedLaunch.approvalPolicy != null) {
+  if (!read || !codexNetworkDefaultApplies(appliedLaunch)) {
     return "";
   }
   let result: CodexNetworkDefault;
@@ -133,7 +178,8 @@ export function codexNetworkDefaultReader(options: CodexNetworkReaderOptions = {
       args: ["-c", 'sandbox_mode="workspace-write"', "-c", "features.plugins=false", "-c", "features.apps=false"] });
     const decision = result.ok ? decideCodexNetworkDefault(result.configRead, result.requirementsRead) : no(result.reason);
     if (guidance) guidance.configuration = result.ok ? codexGuidanceSettings(result.configRead) : { reason: result.reason };
-    return { ...decision, elapsedMs: Math.round(performance.now() - started) };
+    const configured = result.ok ? configuredWorkspaceWrite(result.configRead, result.requirementsRead) : undefined;
+    return { ...decision, elapsedMs: Math.round(performance.now() - started), ...(configured ? { configuredWorkspaceWrite: configured } : {}) };
   };
 }
 
@@ -174,7 +220,8 @@ export async function readCodexConfiguration(options: CodexNetworkReaderOptions 
   let child: ReturnType<typeof spawn>;
   try {
     // Its own process group, so cleanup reaches the reader's descendants and nothing else.
-    child = spawn("codex", args, { cwd, env, stdio: ["pipe", "pipe", "ignore"], detached: true });
+    const executable = resolveCodexCommand(env, cwd);
+    child = (process.platform === "win32" ? spawnWindowsJobProcess : spawn)(executable.command, [...executable.prefix, ...args], { cwd, env, stdio: ["pipe", "pipe", "ignore"], detached: true });
   } catch (error) {
     return unread(`codex app-server could not start: ${firstLine(error)}`);
   }
@@ -242,6 +289,15 @@ export async function stopGroup(child: ReturnType<typeof spawn>, graceMs: number
     if (child.exitCode !== null || child.signalCode !== null) resolve();
     else child.once("exit", () => resolve());
   });
+  if (process.platform === "win32") {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([reaped, new Promise((resolve) => { timer = setTimeout(resolve, graceMs); })]);
+    clearTimeout(timer);
+    await killWindowsChildTree(child);
+    await Promise.race([reaped, new Promise((resolve) => { timer = setTimeout(resolve, graceMs); })]);
+    clearTimeout(timer);
+    return;
+  }
   for (const signal of [null, "SIGTERM", "SIGKILL"] as const) {
     if (signal) {
       try { process.kill(-pid, signal); } catch { break; }

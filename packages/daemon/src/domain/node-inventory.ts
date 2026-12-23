@@ -17,7 +17,7 @@ import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { buildOrientedMap } from "./startup-proof.js";
-import { getLatestStartupFailedEvent } from "./startup-orchestrator.js";
+import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startup-orchestrator.js";
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
@@ -27,6 +27,7 @@ import type { SeatActivityService } from "./seat-activity-service.js";
 import { deriveDisplayActivity, type ArbitratedSeatState, type EvidenceRungId } from "./activity-taxonomy.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { probeSessionActivity, mapPaneState } from "./session-transport.js";
+import { isCodexCommandApprovalEvidence } from "./codex-command-approval.js";
 import { DEFAULT_STRUCTURAL_STALE_MS, type StructuralObservation } from "./seat-structural-activity-service.js";
 import { RigRepository, findLatestUsableSnapshot, findLatestUsableSnapshotsForAllRigs } from "./rig-repository.js";
 import { hasCompleteGuidanceBlock, seatGuidanceFile } from "./restore-guidance.js";
@@ -36,6 +37,7 @@ import {
   buildCodexResumeDisplay,
   buildNativeResumeCommand,
   buildNativeResumeDisplay,
+  codexResumeDisplayNotes,
   type CodexResumeDisplayInput,
 } from "./native-resume-probe.js";
 import { AppliedLaunchObservationStore, type StoredAppliedLaunchObservation } from "./applied-launch-observation-store.js";
@@ -46,16 +48,18 @@ import {
   resolvePersistedRestorePosture,
 } from "./permission-policy/persisted-restore-posture.js";
 import { readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
-import { daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
+import { daemonTmuxAttachCommand, daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { communityHarnessLabel } from "./community-harness-presets.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { operatorShellWord, shellQuote } from "../adapters/shell-quote.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { powershellQuote } from "../adapters/windows-launch.js";
+import { providerRecoveryCommand } from "./provider-recovery-command.js";
 
 // -- Row types for SQL results --
 
@@ -101,6 +105,8 @@ interface InventoryRow {
   resolved_spec_name: string | null;
   resolved_spec_version: string | null;
   resolved_spec_hash: string | null;
+  agent_summary: string | null;
+  label: string | null;
   occupant_lifecycle: string | null;
   continuity_outcome: string | null;
   handover_result: string | null;
@@ -126,6 +132,7 @@ interface InventoryRow {
   binding_attachment_type: string | null;
   binding_id: string | null;
   binding_tmux_pane: string | null;
+  binding_tmux_session: string | null;
 }
 
 interface EventRow {
@@ -227,7 +234,7 @@ function resolveBasePolicyPosture(
 }
 
 type PermissionSelectionsLookup =
-  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string }> }
+  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string; actor?: string; reason?: string }> }
   | { state: "unavailable"; error: unknown };
 
 type CodexResumeResolution =
@@ -286,14 +293,16 @@ function resolveCodexResumeResolution(
 
 function readPermissionSelectionsMap(db: Database.Database): PermissionSelectionsLookup {
   try {
-    const rows = db.prepare("SELECT node_id, runtime, mode FROM node_permission_selections").all() as Array<{
+    const rows = db.prepare("SELECT node_id, runtime, mode, actor, reason FROM node_permission_selections").all() as Array<{
       node_id: string;
       runtime: string;
       mode: string;
+      actor: string;
+      reason: string;
     }>;
     return {
       state: "available",
-      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode }])),
+      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode, actor: row.actor, reason: row.reason }])),
     };
   } catch (error) {
     return { state: "unavailable", error };
@@ -302,6 +311,10 @@ function readPermissionSelectionsMap(db: Database.Database): PermissionSelection
 
 const CODEX_DAEMON_CHOICE_NOT_RECORDED = "Not recorded whether this seat's last managed launch used --no-daemon. If `codex --help` lists --no-daemon, "
   + "add it right after `codex`, as the managed launch does.";
+
+function recoveryDirectoryCommand(cwd: string): string {
+  return process.platform === "win32" ? `Set-Location -LiteralPath ${powershellQuote(cwd)}` : `cd ${operatorShellWord(cwd)}`;
+}
 
 function computeRecoveryGuidance(input: {
   runtime: string | null;
@@ -325,7 +338,7 @@ function computeRecoveryGuidance(input: {
       if (cmd) commands.push(cmd);
     }
     if (cwd) {
-      commands.push(`cd ${cwd}`);
+      commands.push(recoveryDirectoryCommand(cwd));
     }
     commands.push(["claude --resume", ...claudeMcpArgs(claudeMcp).map(shellQuote)].join(" "));
 
@@ -338,7 +351,7 @@ function computeRecoveryGuidance(input: {
       summary: resumeToken
         ? "Try native Claude resume first, then fall back to the workspace-local picker if needed."
         : "No stored Claude resume token. Use the workspace-local Claude picker fallback.",
-      commands,
+      commands: commands.map(command => providerRecoveryCommand(command)!),
       notes,
     };
   }
@@ -368,7 +381,7 @@ function computeRecoveryGuidance(input: {
       commands.push(primaryDisplay.command);
     }
     if (cwd) {
-      commands.push(`cd ${cwd}`);
+      commands.push(recoveryDirectoryCommand(cwd));
     }
     if (!resumeToken) {
       commands.push(primaryDisplay.command);
@@ -387,12 +400,13 @@ function computeRecoveryGuidance(input: {
     if (effectiveDaemonChoice === undefined) {
       notes.push(CODEX_DAEMON_CHOICE_NOT_RECORDED);
     }
+    notes.push(...codexResumeDisplayNotes(displayInput));
 
     return {
       summary: resumeToken
         ? `Try native Codex resume first (${primaryDisplay.command}).`
         : `No stored Codex resume token. Try ${primaryDisplay.command} from the seat workspace.`,
-      commands,
+      commands: commands.map(command => providerRecoveryCommand(command)!),
       notes,
     };
   }
@@ -788,6 +802,32 @@ function deriveHeldReason(db: Database.Database, rigId: string, nodeId: string, 
   }
 }
 
+/** SQLite's `YYYY-MM-DD HH:MM:SS` (UTC) as ISO; anything else as given. */
+function isoUtc(value: string): string {
+  const ms = Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? `${value.replace(" ", "T")}Z` : value);
+  return Number.isNaN(ms) ? value : new Date(ms).toISOString();
+}
+
+/** A session that has ended (the vocabulary seat-lifecycle-service's clean verb and the watchdog share). */
+const ENDED_SESSION_STATUSES = new Set(["superseded", "detached", "exited"]);
+
+/** Whether this session's owed startup can be continued: the continue route's first check (a binding with a tmux session, and Core
+ *  holding its startup context for `rig seat continue`), and a session that hasn't ended, which the route's live pane check would
+ *  refuse. The route then checks the seat is ready, signed in included. A stop or clean removes the binding and leaves the startup
+ *  record as it was, so that record alone isn't enough. Null when no startup is owed; false with the reason Core recorded, or a
+ *  plain one. */
+function startupContinue(db: Database.Database, row: { node_id: string; session_id: string | null; startup_status: string | null;
+  session_status: string | null; binding_tmux_session: string | null }): { startupContinuable: boolean | null; startupContinuableReason?: string } {
+  if (!row.session_id || (row.startup_status !== "attention_required" && row.startup_status !== "failed")) return { startupContinuable: null };
+  if (!row.binding_tmux_session || ENDED_SESSION_STATUSES.has(row.session_status ?? "")) {
+    return { startupContinuable: false, startupContinuableReason: "the seat's session has ended, so its startup can't be continued; launch the seat to start it again" };
+  }
+  if (readPendingStartupContext(db, row.node_id, row.session_id)) return { startupContinuable: true };
+  const event = getLatestStartupFailedEvent(db, row.node_id, row.session_id);
+  return { startupContinuable: false, startupContinuableReason: event?.notContinuable
+    ?? (event ? "this start didn't keep its startup context for continuing" : "this session has no startup failure of its own on record") };
+}
+
 function getLatestError(db: Database.Database, rigId: string, nodeId: string): string | null {
   const row = db.prepare(
     "SELECT payload FROM events WHERE rig_id = ? AND node_id = ? AND type = 'node.startup_failed' ORDER BY seq DESC LIMIT 1"
@@ -907,7 +947,7 @@ export function nodeExecutorConfirmedStopped(db: Database.Database, nodeId: stri
 
 // -- Public API --
 
-function projectRigInventoryItems(db: Database.Database, rigId: string): ProjectedNodeInventoryItem[] {
+function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?: string): ProjectedNodeInventoryItem[] {
   // Resolve the rig's latest usable snapshot once for the whole projection so per-node
   // recoverability checks share the same source of truth without N extra queries.
   const usableSnapshot = findLatestUsableSnapshot(db, rigId);
@@ -928,7 +968,9 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
 
-  const rows = queryInventoryRows(db, rigId);
+  const rows = nodeId === undefined
+    ? queryInventoryRows(db, rigId)
+    : runInventoryRowQuery(db, "WHERE n.rig_id = ? AND n.id = ?", "n.created_at", [rigId, nodeId]);
 
   return rows.map((row) =>
     buildInventoryItem(db, row, {
@@ -953,6 +995,11 @@ export function getNodeInventory(db: Database.Database, rigId: string): NodeInve
   return projectRigInventoryItems(db, rigId).map((item) => item.entry);
 }
 
+/** Project a seat whose node identity is already known, using the same rig context as the inventory. */
+export function getNodeInventoryEntry(db: Database.Database, rigId: string, nodeId: string): NodeInventoryEntry | undefined {
+  return projectRigInventoryItems(db, rigId, nodeId)[0]?.entry;
+}
+
 /**
  * FS-1 W1.2 — the shared inventory-row query. Extracted verbatim from the prior
  * inline `getNodeInventory` SELECT so the single-rig and all-rigs paths run the
@@ -965,24 +1012,45 @@ export function getNodeInventory(db: Database.Database, rigId: string): NodeInve
  * The latest-session subquery (`s2.node_id = n.id ORDER BY id DESC LIMIT 1`)
  * rides the W1.1 index (051, idx_sessions_node_created_id).
  */
+interface InventorySchemaCacheEntry {
+  schemaVersion: number;
+  nodeColumns: Set<string>;
+  rigColumns: Set<string>;
+  keepAliveBudget: boolean;
+  hasSessionStopAttempt: boolean;
+}
+
+const inventorySchemaCache = new WeakMap<Database.Database, InventorySchemaCacheEntry>();
+
+function getInventorySchemaFlags(db: Database.Database): InventorySchemaCacheEntry {
+  const schemaVersion = Number(db.pragma("schema_version", { simple: true }) ?? 0);
+  const cached = inventorySchemaCache.get(db);
+  if (cached && cached.schemaVersion === schemaVersion) return cached;
+  const nodeColumns = new Set(db.prepare("PRAGMA table_info(nodes)").all()
+    .map((row) => (row as { name?: string }).name)
+    .filter((name): name is string => typeof name === "string"));
+  const rigColumns = new Set(db.prepare("PRAGMA table_info(rigs)").all()
+    .map((row) => (row as { name?: string }).name)
+    .filter((name): name is string => typeof name === "string"));
+  const keepAliveBudget = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_keep_alive_budget'").get();
+  const hasSessionStopAttempt = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>)
+    .some((column) => column.name === "stop_attempt");
+  const entry = { schemaVersion, nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt };
+  inventorySchemaCache.set(db, entry);
+  return entry;
+}
+
 function runInventoryRowQuery(db: Database.Database, whereClause: string, orderClause: string, params: readonly string[]): InventoryRow[] {
   // Join nodes with newest session (max ULID = max session.id string comparison)
   // and the rig name
   // Older databases predate some node columns. Select NULL for a missing one so
   // the projection keeps its pre-column behaviour instead of failing the read.
-  const nodeColumns = new Set(db.prepare("PRAGMA table_info(nodes)").all()
-    .map((row) => (row as { name?: string }).name));
+  const { nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt } = getInventorySchemaFlags(db);
   const nodeColumnOrNull = (name: string) => nodeColumns.has(name) ? `n.${name}` : "NULL";
-  const rigColumns = new Set(db.prepare("PRAGMA table_info(rigs)").all()
-    .map((row) => (row as { name?: string }).name));
   const rigColumnOrNull = (name: string) => rigColumns.has(name) ? `r.${name}` : "NULL";
   const codexConfigProfileSelect = nodeColumnOrNull("codex_config_profile");
-  // #2940: a keep_alive seat's recovery incident, on a database that has the budget table.
-  const keepAliveBudget = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_keep_alive_budget'").get();
   const keepAliveColumn = (name: string) => keepAliveBudget ? `kb.${name}` : "NULL";
-  // #2940: the attempt that recorded a session's stop request, on a database that has it.
-  const sessionStopAttemptSelect = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>)
-    .some((column) => column.name === "stop_attempt") ? "s.stop_attempt" : "NULL";
+  const sessionStopAttemptSelect = hasSessionStopAttempt ? "s.stop_attempt" : "NULL";
   const stmt = db.prepare(`
     SELECT
       n.id as node_id,
@@ -1026,6 +1094,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       n.resolved_spec_name,
       n.resolved_spec_version,
       n.resolved_spec_hash,
+      ${nodeColumnOrNull("agent_summary")} as agent_summary,
+      ${nodeColumnOrNull("label")} as label,
       n.occupant_lifecycle,
       n.continuity_outcome,
       n.handover_result,
@@ -1049,7 +1119,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.startup_completed_at,
       b.attachment_type as binding_attachment_type,
       b.id as binding_id,
-      b.tmux_pane as binding_tmux_pane
+      b.tmux_pane as binding_tmux_pane,
+      b.tmux_session as binding_tmux_session
     FROM nodes n
     JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN pods p ON p.id = n.pod_id
@@ -1265,6 +1336,8 @@ function buildInventoryItem(
     handoverResult: row.handover_result as NodeInventoryEntry["handoverResult"] ?? null,
     previousOccupant: row.previous_occupant,
     handoverAt: row.handover_at,
+    ...(row.binding_attachment_type === "tmux" && row.session_name
+      ? { tmuxCommand: daemonTmuxAttachCommand() } : {}),
     tmuxAttachCommand: row.binding_attachment_type === "tmux" && row.session_name ? tmuxAttachCommand(row.session_name) : null,
     ...(row.binding_attachment_type === "tmux" && row.session_name && daemonTmuxServerArgs().length
       ? { tmuxServerArgs: [...daemonTmuxServerArgs()] } : {}),
@@ -1283,6 +1356,10 @@ function buildInventoryItem(
     // attention never inherits an earlier session's stage.
     latestErrorStage: row.startup_status === "attention_required" && row.session_id
       ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
+    sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
+    // The effective session status, as reported above: a stored running whose tmux session the identity check found
+    // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.
+    ...startupContinue(db, { ...row, session_status: sessionStatus }),
     // Extended fields
     model: row.model,
     // Configured launch effort only; an observed level is reported by the
@@ -1295,6 +1372,8 @@ function buildInventoryItem(
     resolvedSpecName: row.resolved_spec_name,
     resolvedSpecVersion: row.resolved_spec_version,
     resolvedSpecHash: row.resolved_spec_hash,
+    agentSummary: row.agent_summary ?? null,
+    label: row.label ?? null,
     cwd: row.cwd,
     restorePolicy: row.restore_policy,
     resumeType: row.resume_type,
@@ -1887,10 +1966,10 @@ export function arbitratedNeedsInputSignal(
  */
 export function attachTerminalActivityAndWork(
   entries: NodeInventoryEntry[],
-  deps: { db: Database.Database; seatActivity?: SeatActivityService; agentActivity?: AgentActivityStore; now?: Date },
+  deps: { db: Database.Database; seatActivity?: SeatActivityService; agentActivity?: AgentActivityStore; now?: Date; assignedByDest?: Map<string, AssignedWorkCounts> },
 ): NodeInventoryEntry[] {
   const seatActivity = deps.seatActivity ?? null;
-  const assignedByDest = readAssignedWorkBySession(deps.db);
+  const assignedByDest = deps.assignedByDest ?? readAssignedWorkBySession(deps.db);
   const now = deps.now ?? new Date();
   return entries.map((entry) => {
     const sessionMissing = identityVerdictConfirmsExecutorStopped(entry.identityVerdict);
@@ -2032,7 +2111,8 @@ export function deriveCanonicalFromEntry(entry: NodeInventoryEntry): string | nu
 }
 
 export function readAssignedWorkBySession(db: Database.Database): Map<string, AssignedWorkCounts> {
-  // The aggregate and notice subtraction must observe one snapshot, including with another connection writing.
+  // The aggregate and notice subtraction must observe one snapshot, including with another connection writing. A read
+  // only, so deferred: it takes no writer.
   return db.transaction(() => {
     const rows = db.prepare(`
       SELECT destination_session,
@@ -2078,7 +2158,7 @@ export function readAssignedWorkBySession(db: Database.Database): Map<string, As
       });
     }
     return out;
-  })();
+  }).deferred();
 }
 
 /**
@@ -2098,7 +2178,7 @@ export function hookOrPaneActivity(
   const newerHookReview = runtime === "codex" && structural?.state === "attention" && structural.reason === "hook_trust_gate"
     && Date.parse(structural.captureStartedAt ?? "") > Date.parse(hookActivity?.eventAt ?? "");
   if (hookActivity && hookActivity.state !== "unknown" && !(hookActivity.state === "idle" && (idleYieldsToFrame || newerHookReview))) {
-    return { source: "hook", activity: hookActivity };
+    return { source: "hook", activity: withCodexApprovalCommand(hookActivity, structural, runtime) };
   }
 
   // A typed provider-interruption row (Codex at_limit or Claude StopFailure/rate_limit) is positive evidence
@@ -2140,6 +2220,16 @@ export function hookOrPaneActivity(
     };
   }
   return null;
+}
+
+/** A Codex seat's pane-confirmed permission names the command it asks about, as the pane reading does: the confirmation
+ *  records only that a prompt is on screen. Only a pane reading taken at or after the confirmation, recognized in full as
+ *  Codex's command approval, lends its evidence; an earlier one may be an earlier prompt. */
+function withCodexApprovalCommand(hook: AgentActivity, structural: StructuralObservation | null, runtime?: string | null): AgentActivity {
+  if (runtime !== "codex" || hook.rawEvent !== "PermissionPromptConfirmed" || structural?.state !== "attention"
+    || structural.reason !== "permission_prompt" || !isCodexCommandApprovalEvidence(structural.evidence)
+    || !(Date.parse(structural.observedAt) >= Date.parse(hook.eventAt ?? hook.sampledAt))) return hook;
+  return { ...hook, evidence: structural.evidence };
 }
 
 /** A seat's activity now from a live hook, else the cached pane reading (hookOrPaneActivity), without terminal motion.

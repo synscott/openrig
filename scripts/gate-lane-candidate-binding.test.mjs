@@ -29,6 +29,8 @@ function makeRepo(t) {
   const root = tempDir(t, "gate-candidate-");
   write(join(root, ".gitignore"), "node_modules/\npackages/cli/daemon/\n");
   write(join(root, "tracked.txt"), "one\n");
+  write(join(root, "package.json"), '{"private":true,"workspaces":["packages/cli"]}\n');
+  write(join(root, "packages/cli/package.json"), '{"name":"@openrig/cli"}\n');
   write(join(root, "packages/cli/index.js"), "export {};\n");
   const packages = {
     "": { workspaces: ["packages/cli"] },
