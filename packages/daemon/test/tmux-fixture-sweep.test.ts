@@ -182,6 +182,35 @@ describe("tmux fixture sweep", () => {
     }
   });
 
+  // Each dead socket used to cost a 2 s wait for a server that had already gone, so a folder with hundreds of them stalled
+  // the run. The names are the runner conformance check's as well as the fixtures': both go through killServer.
+  it.runIf(available && deadPid !== undefined)("clears dead sockets without waiting on each, and leaves a live server whose pid is live", async () => {
+    const dir = path.join(socketRoot, `tmux-${process.getuid?.()}`);
+    const swept = [1, 2, 3].map((n) => tmuxFixtureNameFor(deadPid!, `dead-${n}`));
+    const runnerChecks = [`openrig-runner-check-${deadPid}`, `openrig-runner-check-${deadPid! - 1}`];
+    const holder = spawn("sleep", ["300"], { stdio: "ignore" });
+    const live = tmuxFixtureNameFor(holder.pid!, "live");
+    try {
+      await startServer(live);
+      for (const name of [...swept, ...runnerChecks]) {
+        await startServer(name);
+        const pid = Number((await tmux(name, "display-message", "-p", "#{pid}")).stdout.trim());
+        process.kill(pid, "SIGKILL"); // a killed server can't remove its socket
+        await expect.poll(() => { try { process.kill(pid, 0); return "alive"; } catch { return "dead"; } }, { timeout: 5_000 }).toBe("dead");
+        expect(fs.existsSync(path.join(dir, name))).toBe(true);
+      }
+      const started = performance.now();
+      sweepStaleTmuxServers();
+      for (const name of runnerChecks) killServer(name, dir);
+      expect(performance.now() - started).toBeLessThan(5_000); // five waits of 2 s took at least 10 s
+      expect(fs.readdirSync(dir)).toEqual([live]);
+      expect(await serverAlive(live)).toBe(true);
+    } finally {
+      holder.kill("SIGKILL");
+      await cleanup(live, ...swept, ...runnerChecks);
+    }
+  }, 30_000);
+
   it.runIf(available)("leaves another worker's live fixture alone when this worker exits", async () => {
     const holder = spawn("sleep", ["300"], { stdio: "ignore" });
     const other = tmuxFixtureNameFor(holder.pid, "other");

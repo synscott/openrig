@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -187,6 +187,20 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
       expect(report.results.map(r => [r.id, r.status])).toEqual([["4", "pass"], ["4b", "pass"]]);
       expect(code).toBe(0);
     } finally { rmSync(bin, { recursive: true, force: true }); }
+  }, 90_000);
+
+  // tmux leaves its socket file behind when its server ends, so a check that didn't remove its own would add one per run.
+  it("leaves no tmux socket behind", async () => {
+    const root = mkdtempSync(join("/tmp", "rcs-")); // short: a socket path has a small length limit
+    const clock = scaledClock();
+    try {
+      const { report } = await check(["--cases", "1", ...clock.args], "", [], 90_000, { ...clock.env, TMUX_TMPDIR: root });
+      expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"]]);
+      const [folder, ...others] = readdirSync(root);
+      expect(folder).toMatch(/^tmux-\d+$/); // the check's server did use this folder
+      expect(others).toEqual([]);
+      expect(readdirSync(join(root, folder!))).toEqual([]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   }, 90_000);
 
   it("keeps long reads awake when a scripted answer timer fires before its deadline", async () => {

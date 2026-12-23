@@ -2409,7 +2409,10 @@ describe("RestoreOrchestrator", () => {
     expect(snapshotRepo.listSnapshots(rig.id)).toHaveLength(snapshotCountBefore);
   });
 
-  it("production TmuxAdapter probe error reaches restore fail-closed path (end-to-end)", async () => {
+  it.each([
+    ["permission denied", "error connecting to /tmp/tmux-501/default (Permission denied)"],
+    ["a server that exited during the probe", "server exited unexpectedly"],
+  ])("production TmuxAdapter probe error reaches restore fail-closed path (end-to-end): %s", async (_label, diagnostic) => {
     // Uses a REAL TmuxAdapter with a mock exec — not a mocked hasSession vi.fn.
     // Proves the actual adapter error-classification contract propagates through
     // classifyRunningSessions to produce rig_not_stopped on unexpected errors.
@@ -2420,10 +2423,10 @@ describe("RestoreOrchestrator", () => {
     const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
     const snapshotCountBefore = snapshotRepo.listSnapshots(rig.id).length;
 
-    // Real TmuxAdapter with exec that throws Permission denied for has-session
+    // Real TmuxAdapter with exec that throws the diagnostic for has-session
     const realTmux = new TmuxAdapter(async (cmd: string) => {
       if (cmd.includes("has-session")) {
-        throw new Error("error connecting to /tmp/tmux-501/default (Permission denied)");
+        throw new Error(diagnostic);
       }
       return "";
     });

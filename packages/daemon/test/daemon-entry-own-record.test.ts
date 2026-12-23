@@ -67,7 +67,7 @@ describe("the daemon run as the entry (#4101)", () => {
     expect(Number.isFinite(Date.parse(record.startedAt))).toBe(true);
     if (process.platform === "linux") expect(record.pidNamespace).toBe(readlinkSync("/proc/self/ns/pid"));
     entry.child.kill("SIGTERM");
-    expect((await entry.exited).code).toBe(0);
+    expect(await entry.exited, entry.output()).toEqual({ code: 0, signal: null });
     expect(existsSync(join(scaffold!.openrigHome, "daemon.json")), "a cleanly stopped foreground daemon left its record").toBe(false);
   }, 120_000);
 
@@ -83,7 +83,7 @@ describe("the daemon run as the entry (#4101)", () => {
       const command = [process.execPath, resolve(HERE, "../../cli/dist/bin-wrapper.js")];
       expect(JSON.parse(readFileSync(file, "utf8")).rigCommand).toEqual(command);
       entry.child.kill("SIGTERM");
-      expect((await entry.exited).code).toBe(0);
+      expect(await entry.exited, entry.output()).toEqual({ code: 0, signal: null });
       expect(JSON.parse(readFileSync(file, "utf8")).rigCommand).toEqual(command);
     }, 120_000);
 
@@ -110,7 +110,7 @@ describe("the daemon run as the entry (#4101)", () => {
     expect((await fetch(`${base}/healthz`)).status).toBe(200);
     expect((await fetch(`${base}/api/views/list`)).status).not.toBe(401);
     entry.child.kill("SIGTERM");
-    expect((await entry.exited).code).toBe(0);
+    expect(await entry.exited, entry.output()).toEqual({ code: 0, signal: null });
     for (const token of [operator, terminal]) {
       expect(raw, "a token reached daemon.json").not.toContain(token);
       expect(entry.output(), "a token reached the daemon's output").not.toContain(token);
@@ -125,7 +125,7 @@ describe("the daemon run as the entry (#4101)", () => {
     const replacement = JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), startedAt: "2000-01-01T00:00:00.000Z" });
     writeFileSync(file, replacement);
     entry.child.kill("SIGTERM");
-    expect((await entry.exited).code).toBe(0);
+    expect(await entry.exited, entry.output()).toEqual({ code: 0, signal: null });
     expect(readFileSync(file, "utf8")).toBe(replacement);
   }, 120_000);
 
@@ -135,7 +135,7 @@ describe("the daemon run as the entry (#4101)", () => {
     await ready(entry, port);
     expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
     entry.child.kill("SIGTERM");
-    expect((await entry.exited).code).toBe(0);
+    expect(await entry.exited, entry.output()).toEqual({ code: 0, signal: null });
   }, 120_000);
 
   it("on a port another process holds, it exits 69 with the listen-failure line before it opens its database", async () => {

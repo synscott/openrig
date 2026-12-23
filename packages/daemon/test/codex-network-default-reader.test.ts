@@ -104,9 +104,10 @@ describe("#275 codexNetworkDefaultReader (fake codex)", () => {
 
   it("no answer by the deadline adds nothing, and the reader is gone", async () => {
     const f = fakeCodex({ hang: true });
-    const result = await codexNetworkDefaultReader({ launchPath: f.launchPath, deadlineMs: 300, graceMs: 200 })(f.cwd);
-    expect(result).toMatchObject({ apply: false, reason: "codex app-server did not answer within 300 ms" });
-    expect(result.elapsedMs).toBeGreaterThanOrEqual(300);
+    // Long enough for the fake to start and record its pid on a busy machine; it never answers, so the deadline still ends it.
+    const result = await codexNetworkDefaultReader({ launchPath: f.launchPath, deadlineMs: 2_000, graceMs: 200 })(f.cwd);
+    expect(result).toMatchObject({ apply: false, reason: "codex app-server did not answer within 2000 ms" });
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(2_000);
     expect(alive(f.read("seen.json").pid)).toBe(false);
   });
 

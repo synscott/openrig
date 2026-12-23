@@ -193,7 +193,8 @@ describe("startLifecycleHeartbeat: shutdown before the worker is ready", () => {
     // A stand-in that would say ready only after 2 s, as a worker opening the file on a stalled disk might.
     const heartbeat = startLifecycleHeartbeat(db, onMain, 20, {
       spawn: (_source, options) => (spawned = new Worker(
-        `const { parentPort } = require("node:worker_threads"); setTimeout(() => parentPort.postMessage({ type: "ready" }), 2000);`,
+        `const { parentPort } = require("node:worker_threads"); setTimeout(() => parentPort.postMessage({ type: "ready" }), 2000);
+         parentPort.on("message", (m) => { if (m === "stop") process.exit(0); });`,
         { ...options, eval: true },
       )),
     });
