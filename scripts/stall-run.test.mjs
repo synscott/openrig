@@ -14,6 +14,7 @@ test("finds test files that start child processes themselves or through a helper
   file("helpers/through.ts", 'export * from "./daemon.js";');
   assert.equal(startsProcesses(file("a.test.ts", 'import { execFile } from "node:child_process";')), true);
   assert.equal(startsProcesses(file("b.test.ts", 'import { start } from "./helpers/through.js";')), true);
+  assert.equal(startsProcesses(file("e.test.ts", 'const { start } = await import("./helpers/through.js");')), true);
   assert.equal(startsProcesses(file("c.test.ts", 'vi.mock("node:child_process", () => ({}));')), false);
   assert.equal(startsProcesses(file("d.test.ts", 'import { rows } from "./helpers/rows.js";')), false);
 });

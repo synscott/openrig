@@ -29,26 +29,28 @@ export function startsProcesses(file, seen = new Set()) {
   seen.add(file);
   const text = readFileSync(file, "utf8");
   if (STARTS.test(text.replace(MOCKED, ""))) return true;
-  return [...text.matchAll(/from\s+["'](\.[^"']+)["']/g)].some(([, path]) => {
+  return [...text.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'](\.[^"']+)["']/g)].some(([, path]) => {
     const base = resolve(dirname(file), path);
     const helper = [base, base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx")].find((name) => /\.\w+$/.test(name) && existsSync(name));
     return helper !== undefined && helper.includes("/test/") && startsProcesses(helper, seen);
   });
 }
 
-/** The runs in progress: scope name to its temporary folder. */
+/** The runs in progress: scope name to its temporary folder and the process that starts it. */
 const running = new Map();
 
-/** Stopped from outside: a frozen scope would otherwise stay frozen, with all its processes and memory. SIGKILL ends
- *  frozen processes too, so a freeze that is still on its way changes nothing. */
-function endRuns(env, signal) {
+/** Stopped early, from outside or by an error: a frozen scope would otherwise stay frozen, with all its processes and
+ *  memory. SIGKILL ends frozen processes too, so a freeze that is still on its way changes nothing. */
+function endRuns(env, code) {
+  // First the starters: one that has no scope yet would make it after this script is gone.
+  for (const { child } of running.values()) child?.kill("SIGKILL");
   const units = [...running.keys()];
   if (units.length) {
     spawnSync("systemctl", ["--user", "kill", "--signal=SIGKILL", ...units], { env, stdio: "ignore" });
     spawnSync("systemctl", ["--user", "stop", ...units], { env, stdio: "ignore" });
   }
-  for (const tmp of running.values()) rmSync(tmp, { recursive: true, force: true });
-  process.exit({ SIGHUP: 129, SIGINT: 130, SIGTERM: 143 }[signal]);
+  for (const { tmp } of running.values()) rmSync(tmp, { recursive: true, force: true });
+  process.exit(code);
 }
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -61,11 +63,12 @@ function cleanEnv() {
 async function runStalled({ name, file }, out, env) {
   const unit = `stall-${process.pid}-${file.replace(/[^a-zA-Z0-9]+/g, "-").slice(-80)}`;
   const tmp = mkdtempSync("/dev/shm/openrig-stall.");
-  running.set(`${unit}.scope`, tmp);
+  const run = { tmp };
+  running.set(`${unit}.scope`, run);
   const log = join(out, `${file.replaceAll("/", "_")}.log`);
   writeFileSync(log, "");
   const began = Date.now();
-  const child = spawn("systemd-run", ["--user", "--scope", "--quiet", `--unit=${unit}`, "-p", "MemoryMax=3G", "-p", "MemorySwapMax=0",
+  const child = run.child = spawn("systemd-run", ["--user", "--scope", "--quiet", `--unit=${unit}`, "-p", "MemoryMax=3G", "-p", "MemorySwapMax=0",
     "timeout", "900", "npx", "vitest", "run", file.slice(`packages/${name}/`.length)],
   { cwd: join(root, "packages", name), env: { ...env, TMPDIR: tmp, VITEST_MAX_WORKERS: "1" }, stdio: ["ignore", "pipe", "pipe"] });
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => appendFileSync(log, chunk));
@@ -82,6 +85,7 @@ async function runStalled({ name, file }, out, env) {
   }
   // A test that failed can leave processes in its scope.
   await systemctl("stop");
+  if (await systemctl("is-active")) console.log(`could not stop ${unit}.scope: stop it by hand`);
   rmSync(tmp, { recursive: true, force: true });
   running.delete(`${unit}.scope`);
   const output = readFileSync(log, "utf8").replace(/\x1b\[[0-9;]*m/g, "");
@@ -92,6 +96,8 @@ async function runStalled({ name, file }, out, env) {
 async function main([folder, ...rest]) {
   const known = ["cli", "daemon", "tui"];
   if (!folder) { console.error("usage: node scripts/stall-run.mjs <results folder> [cli|daemon|tui] [part of a file name]"); return 2; }
+  const lanes = Number(process.env.OPENRIG_STALL_LANES || 5);
+  if (!Number.isInteger(lanes) || lanes < 1) { console.error("OPENRIG_STALL_LANES must be a whole number of at least 1"); return 2; }
   const packages = known.includes(rest[0]) ? [rest.shift()] : known;
   const part = rest[0] ?? "";
   const files = packages.flatMap((name) => globSync(`packages/${name}/test/**/*.test.{ts,tsx}`, { cwd: root }).sort().map((file) => ({ name, file })))
@@ -105,7 +111,8 @@ async function main([folder, ...rest]) {
   const env = cleanEnv();
   // What the files start has been let through with this run.
   env.OPENRIG_BESIDE_GATE = "1";
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => endRuns(env, signal));
+  for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]]) process.on(signal, () => endRuns(env, code));
+  for (const event of ["uncaughtException", "unhandledRejection"]) process.on(event, (error) => { console.error(error); endRuns(env, 1); });
   const total = files.length;
   let failures = 0, done = 0;
   const next = async () => {
@@ -118,7 +125,7 @@ async function main([folder, ...rest]) {
       if (code) console.log(failed.length ? failed.map((line) => `  ${line}`).join("\n") : tail);
     }
   };
-  await Promise.all(Array.from({ length: Number(process.env.OPENRIG_STALL_LANES) || 5 }, next));
+  await Promise.all(Array.from({ length: lanes }, next));
   console.log(failures ? `${failures} of ${total} file(s) failed with stalls` : `all ${total} file(s) passed with stalls`);
   return failures ? 1 : 0;
 }
