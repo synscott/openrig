@@ -423,6 +423,32 @@ it("reuses the existing return when a reopened ask completes again", async () =>
   expect(f.history()).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "direct-correction" })]));
 });
 
+it.each([
+  ["an ask with no questions", false, {}, {}],
+  ["a named question", true, { questionId: "first" }, { questionId: "first" }],
+])("takes the same correction again after a reopen (%s)", async (_case, structured, relayed, corrected) => {
+  const f = await fixture(structured);
+  expect((await f.relay({ ...relayed, text: "Ship it" })).status).toBe(200);
+  if (structured) expect((await f.relay({ questionId: "second", text: "Fine" })).status).toBe(200);
+  const corrections = () => f.db.prepare("SELECT qitem_id FROM queue_items WHERE destination_session = ? AND body LIKE 'Direct correction%Hold'")
+    .all(asker);
+  expect((await f.correct({ ...corrected, decision: "Hold" })).status).toBe(200);
+  // A retry while the ask is still closed is the same correction.
+  expect((await f.correct({ ...corrected, decision: "Hold" })).status).toBe(200);
+  expect(corrections()).toHaveLength(1);
+
+  vi.setSystemTime(new Date("2026-02-03T05:00:00Z"));
+  expect((await f.post(`/api/queue/${f.ask.qitemId}/update`, relaySeat,
+    { state: "pending", reopen: true, transitionNote: "still hold?" })).status).toBe(200);
+  vi.setSystemTime(new Date("2026-02-03T05:01:00Z"));
+  expect((await f.correct({ ...corrected, decision: "Hold" })).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done", closureReason: "relayed-answer" });
+  expect(corrections()).toHaveLength(2);
+  // A retry after the reopen is still absorbed.
+  expect((await f.correct({ ...corrected, decision: "Hold" })).status).toBe(200);
+  expect(corrections()).toHaveLength(2);
+});
+
 it("returns a changed direct answer to the asker after a reopen, without duplicating the return", async () => {
   const f = await fixture(true);
   expect((await f.relay({ questionId: "first", optionId: "no" })).status).toBe(200);
