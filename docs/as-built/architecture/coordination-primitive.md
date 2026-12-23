@@ -352,8 +352,9 @@ another state requires an explicit reopen with a note. A `qitem-` blocker must
 exist and be live on this daemon; when a blocker leaves the active states,
 each row parked on it follows the blocker's handoff successor or returns to
 `pending` with a durable wake (`queue-repository.ts:2407`–`2529`,
-`:2612`–`2656`, `:2931`–`3008`). Claiming a parked row clears its
-`blocked_on`; the claim transition keeps the former gate as a `closure_target`
+`:2612`–`2656`, `:2931`–`3008`). A row that follows the successor keeps its own
+park timer, deadline included, or its attached watchdog, while that job is
+active. Claiming a parked row clears its `blocked_on`; the claim transition keeps the former gate as a `closure_target`
 audit pointer with no closure reason, which a re-park without `--blocked-on`
 reuses (`queue-repository.ts:2233`–`2254`, `:2571`–`2577`).
 `human-route-enforcer.ts` is a second pure validator at the same boundary: a
