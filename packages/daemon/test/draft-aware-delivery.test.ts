@@ -3924,6 +3924,25 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(t.f.submissions.map(s => [t.qitemId, second.qitemId].findIndex(id => s.includes(id)))).toEqual([0, 1]);
   });
 
+  it.each(["its delivery is uncertain", "it is bound to an earlier pane"])("a notice that can't be tried doesn't hold back the next one: %s", async why => {
+    const t = await refusedOnce();
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    const secondWake = () => t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState;
+    await vi.waitFor(() => expect(secondWake()).toBe("failed"));
+    const first = "wake-intent-" + t.qitemId;
+    if (why.includes("uncertain")) t.f.db.prepare("UPDATE outbox_entries SET delivery_state = 'indeterminate' WHERE outbox_id = ?").run(first);
+    else {
+      const { guardBinding } = t.f.outbox.getById(first)!;
+      t.f.db.prepare("UPDATE outbox_entries SET guard_binding = ? WHERE outbox_id = ?").run(JSON.stringify({ ...guardBinding, pane: "%99" }), first);
+      t.f.db.prepare("UPDATE queue_items SET handed_off_from = ? WHERE qitem_id = ?").run(second.qitemId, t.qitemId);
+    }
+    const { sweep } = t.sweeper();
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep(3);
+    expect(secondWake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(0);
+  });
+
   it("a claimed row, an approval prompt's refusal and a pending restore are left alone", async () => {
     const t = await refusedOnce();
     t.f.repo.claim({ qitemId: t.qitemId, destinationSession: "worker@test" });

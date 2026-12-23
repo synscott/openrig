@@ -156,7 +156,7 @@ export function createDraftHeldReoffer(deps: DraftHeldReofferDeps): () => void {
         if (typeof until === "number" && until > now()) return;
         const at = now();
         const end = await deliverRefusedWakes(session);
-        if (end === "done") { refusedOffers.delete(session); return; }
+        // A seat with nothing left to send again drops off the list above; one that couldn't be tried waits the interval.
         refusedOffers.set(session, { at, end, pane, drafts: end !== "draft" ? 0 : last?.end === "draft" && samePane ? last.drafts + 1 : 1,
           tries: end === "draft" ? (last?.tries ?? 0) + 1 : 0 });
       };
