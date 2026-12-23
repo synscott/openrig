@@ -7,7 +7,7 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { SessionTransport, type SendResult } from "../src/domain/session-transport.js";
+import { SessionTransport, type SendOpts, type SendResult } from "../src/domain/session-transport.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -26,7 +26,7 @@ const delivered: SendResult = { ok: true, sessionName: seat, sent: true };
 beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
 afterEach(() => { for (const db of stores.splice(0)) if (db.open) db.close(); vi.useRealTimers(); });
 const later = (s: number) => vi.setSystemTime(Date.now() + s * 1000);
-function fixture(send: (session: string, body: string) => Promise<SendResult>, saved?: Buffer, digest = false,
+function fixture(send: (session: string, body: string, opts?: SendOpts) => Promise<SendResult>, saved?: Buffer, digest = false,
   readUsageLimitState?: (session: string) => WatchdogUsageLimitState | null) {
   const db = saved ? new Database(saved) : cloneAllMigrationsTestDb(); stores.push(db);
   const bus = new EventBus(db), outbox = new OutboxHandler(db), jobs = new WatchdogJobsRepository(db), history = new WatchdogHistoryLog(db);
@@ -320,6 +320,68 @@ it.each([false, true])("repairs a post-fire accounting crash without duplicate i
     expect(resumed.repo.getParkWakeStatus(row.qitemId)).toMatchObject({ phase: "fired", deliveryStatus: "ok", live: false });
     expect(resumed.jobs.getByIdOrThrow(row.jobId).state).toBe("terminal");
   }
+});
+
+/** What startup does with the watchdog claims a stopped daemon left. */
+const startUp = (outbox: OutboxHandler) => outbox.reconcileAbandonedSending("watchdog-occurrence-");
+const attemptsOf = (db: Database.Database) => (db.prepare("SELECT json_extract(guard_delivery,'$.watchdog.attempts') AS n FROM outbox_entries WHERE sender_session='watchdog@system'")
+  .all() as Array<{ n: number }>).map(row => row.n);
+
+/** A due park wake whose daemon stops during its send: the image of the database is what the next daemon starts from. */
+async function stoppedDuringSend(digest: boolean, refusedBefore: boolean, stop: (opts?: SendOpts) => void) {
+  let image: Buffer | undefined, refusals = refusedBefore ? 1 : 0;
+  const f = fixture(async (_session, _body, opts) => {
+    if (refusals-- > 0) return absent;
+    stop(opts);
+    image = f.db.serialize();
+    return delivered;
+  }, undefined, digest);
+  const rows = [await f.park()];
+  if (digest) rows.push(await f.park());
+  later(3600); await f.scheduler.runTickNow();
+  if (refusedBefore) { later(300); await f.scheduler.runTickNow(); }
+  const send = vi.fn(async () => delivered), next = fixture(send, image!, digest);
+  const states = () => next.outbox.listForSender("watchdog@system").map(entry => entry.deliveryState);
+  expect(states()).toEqual(rows.map(() => "sending"));
+  return { next, send, rows, states };
+}
+
+it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
+  "a wake the stopped daemon had claimed but not typed stays owed, spends no attempt and arrives once (digest=%s, refused before=%s)", async (digest, refusedBefore) => {
+  const { next, send, rows, states } = await stoppedDuringSend(digest, refusedBefore, () => {});
+  startUp(next.outbox);
+  expect(states()).toEqual(rows.map(() => refusedBefore ? "failed" : "pending"));
+  expect(attemptsOf(next.db)).toEqual(rows.map(() => refusedBefore ? 1 : 0));
+  await next.scheduler.runTickNow();
+  expect(send).toHaveBeenCalledTimes(1);
+  for (const row of rows) expect(next.repo.getParkWakeStatus(row.qitemId)).toMatchObject({ phase: "fired", deliveryStatus: "ok", live: false });
+  later(7200); await next.scheduler.runTickNow();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(next.errors).toEqual([]);
+});
+
+it.each([[false, "may have typed"], [true, "may have typed"], [false, "was an older version"], [true, "was an older version"]] as const)(
+  "a claimed wake stays uncertain and isn't sent again when the stopped daemon could have sent it (digest=%s, it %s)", async (digest, why) => {
+  const { next, send, rows, states } = await stoppedDuringSend(digest, false, opts => { if (why === "may have typed") opts!.beforeWrite!(); });
+  // An older version's claim carries no mark either way.
+  if (why === "was an older version") next.db.prepare("UPDATE outbox_entries SET guard_delivery=json_remove(guard_delivery,'$.watchdog.unsent')").run();
+  startUp(next.outbox);
+  expect(states()).toEqual(rows.map(() => "indeterminate"));
+  await next.scheduler.runTickNow();
+  expect(send).not.toHaveBeenCalled();
+  for (const row of rows) expect(next.repo.getParkWakeStatus(row.qitemId)).toMatchObject({ phase: "fired", deliveryStatus: "failed", live: false });
+});
+
+it("a claimed reminder that may have become a queue row stays uncertain: its next pass looks for that row", async () => {
+  const f = fixture(async () => delivered);
+  let image: Buffer | undefined;
+  const deliver = makeWatchdogDeliver({ sessionTransport: { send: async () => delivered }, outbox: f.outbox, now: () => new Date(), retryIntervalSeconds: 300, retryCap: 3,
+    isQueueOnlySeat: () => true, createQueueRow: async row => { image = f.db.serialize(); return { qitemId: row.qitemId, state: "pending" }; } });
+  expect(await deliver({ targetSession: seat, message: "Check work" }, { jobId: "job", policy: "periodic-reminder", occurrenceId: "one" })).toMatchObject({ status: "ok", code: "queued_as_row" });
+  const next = fixture(async () => delivered, image!);
+  expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe("sending");
+  startUp(next.outbox);
+  expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe("indeterminate");
 });
 
 it.each(["mode", "external", "prompt"] as const)("classifies the actual %s transport refusal before input", async kind => {
