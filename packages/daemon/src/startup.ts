@@ -3658,6 +3658,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     watchdog: watchdogJobsRepoInstance,
     // The names that reach a seat, so a job addressed to its logical or physical spelling counts as its own.
     addresses: sessionRegistry,
+    generations: sessionRegistry,
     // (e/Class-B) queue store — in-progress items claimed by the retiring generation release to pending.
     queue: queueRepoInstance,
     log: (msg) => console.warn(msg),

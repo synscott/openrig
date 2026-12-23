@@ -54,6 +54,9 @@ export interface OccupantInvalidatorDeps {
    *  physical session), so a job addressed to either spelling counts as this seat's. Optional: absent ⇒ only
    *  the retiring and successor names do. */
   addresses?: { sessionAddresses(sessionName: string): string[] };
+  /** Every generation that ends with the retiring one (`SessionRegistry.generationsRetiredWith`). Optional: absent ⇒ only
+   *  the retiring generation itself. */
+  generations?: { generationsRetiredWith(retiring: string, successor?: string): string[] };
   /** (e/Class-B) durable queue_items store — in-progress items claimed by the retiring generation are
    *  RELEASED to pending (never dropped: the role work is durable, the successor re-claims). Its current
    *  park timers (blocked rows' wakes) are role work too, so the watchdog drop keeps them. Optional. */
@@ -104,8 +107,10 @@ export class DefaultOccupantInvalidator implements OccupantInvalidator {
     const wakesThisSeat = (job: SwapWatchdogJob) =>
       job.policy !== "workflow-keepalive" && seatNames.has(watchdogJobTarget(job, specTarget(job.specYaml)).session);
     const keepJobIds = this.deps.queue?.currentParkTimerIds?.() ?? [];
-    const stopped =
-      this.deps.watchdog?.dropArmedByRegisteringGeneration(retiringGeneration, wakesThisSeat, keepJobIds) ?? 0;
+    const retired = this.deps.generations?.generationsRetiredWith(retiringGeneration, args.successorGeneration) ?? [retiringGeneration];
+    const count = (endWork: (generation: string) => number | undefined) =>
+      retired.reduce((total, generation) => total + (endWork(generation) ?? 0), 0);
+    const stopped = count((generation) => this.deps.watchdog?.dropArmedByRegisteringGeneration(generation, wakesThisSeat, keepJobIds));
     if (stopped > 0) {
       log(
         `[occupant-invalidator] Class-B: stopped ${stopped} armed watchdog job(s) registered by retired ` +
@@ -116,7 +121,7 @@ export class DefaultOccupantInvalidator implements OccupantInvalidator {
     // back to pending — the role work is durable and the successor re-claims it; only the retiree's
     // stale claim is the ghost. Gen-scoped via the claimant generation (the successor's own claims,
     // under the reused name but its live gen, are untouched).
-    const released = this.deps.queue?.releaseClaimsByGeneration(retiringGeneration) ?? 0;
+    const released = count((generation) => this.deps.queue?.releaseClaimsByGeneration(generation));
     if (released > 0) {
       log(
         `[occupant-invalidator] Class-B: released ${released} in-progress queue item(s) claimed by retired ` +

@@ -999,6 +999,8 @@ export interface QueueTagAddInput {
 export interface QueueUpdateInput {
   qitemId: string;
   actorSession: string;
+  /** The actor's own generation when its seat's registered one isn't its (SessionRegistry.unadoptedSuccessorGeneration). */
+  actorGeneration?: string;
   state?: QueueState;
   /**
    * The caller's compare-and-set condition: the state it last read for the row. Checked inside the
@@ -1131,6 +1133,8 @@ export interface QueueClaimInput {
   /** With `principal:v1`: the caller the local MCP adapter named (resolveRecordedIdentity). */
   identityPrincipal?: string | null;
   writerRuntime?: string;
+  /** The claimant's own generation when the seat's registered one isn't its (SessionRegistry.unadoptedSuccessorGeneration). */
+  claimantGeneration?: string;
 }
 
 /** A row as a handoff successor shows it (QueueRepository.handoffSuccessorReads). */
@@ -5898,7 +5902,7 @@ export class QueueRepository {
     // discriminator — under a handover the successor reuses the seat name, so a name-scoped release
     // would neutralize the successor's own claims; the retiring generation's claims are released by gen.
     const claimedByGeneration = this.hasClaimedGenColumn
-      ? (this.resolveOccupantGeneration?.(input.destinationSession) ?? null)
+      ? (input.claimantGeneration ?? this.resolveOccupantGeneration?.(input.destinationSession) ?? null)
       : null;
 
     const txn = this.db.transaction(() => {
@@ -6701,7 +6705,8 @@ export class QueueRepository {
     if (this.hasClaimedGenColumn && input.state === "in-progress" && fromState !== "in-progress") {
       this.db
         .prepare("UPDATE queue_items SET claimed_by_generation_uuid = ? WHERE qitem_id = ?")
-        .run(this.resolveOccupantGeneration?.(qitem.destinationSession) ?? null, input.qitemId);
+        .run((this.sessionAddressesOf(qitem.destinationSession).includes(input.actorSession) ? input.actorGeneration : undefined)
+          ?? this.resolveOccupantGeneration?.(qitem.destinationSession) ?? null, input.qitemId);
     }
 
     // FR-6: summary/evidence_ref are PERSISTED onto the existing item (not
