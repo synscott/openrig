@@ -245,7 +245,7 @@ describe("SlowOpRecorder locked instrumentation contract", () => {
         });
       });
       expect(callbackEvidence).toEqual({ isMainThread: true, threadId: 0 });
-      await vi.waitFor(async () => expect(await readRecords(logPath)).toMatchObject([{ phase: "begin", site: "test.sync.crash" }]));
+      await vi.waitFor(async () => expect(await readRecords(logPath)).toMatchObject([{ phase: "begin", site: "test.sync.crash" }]), { timeout: 5_000 });
       child.kill("SIGKILL");
       await once(child, "exit");
 

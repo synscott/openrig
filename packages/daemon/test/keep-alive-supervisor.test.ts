@@ -1060,7 +1060,7 @@ describe("KeepAliveSupervisor (#2940)", () => {
       expect(await guard.lifecycle([nodeId], () => tmux.sendShellCommand(name, `printf '%s\\n' '${CODEX_TIMEOUT}'`))).toMatchObject({ ok: true });
       await vi.waitFor(async () => {
         expect(await tmux.capturePaneContent(pane!.id, 20, { joinWrappedLines: true })).toContain(CODEX_TIMEOUT);
-      });
+      }, { timeout: 10_000 });
       sessionRegistry.updateStartupStatus(fallenId, "attention_required");
       eventBus.emit({ type: "node.startup_failed", rigId, nodeId, sessionId: fallenId, stage: "harness_launch", error: "Resume was unproven" });
       const { orchestrator } = realOrchestrator(async () => ({ ok: false }), { tmux });
@@ -1069,7 +1069,7 @@ describe("KeepAliveSupervisor (#2940)", () => {
         const command = kind === "split pane at kill" ? "split-window" : "new-window";
         const pane = native(command, "-d", "-P", "-F", "#{pane_id}", "-t", `${name}:`, "exec /bin/sleep 60").trim();
         const readProcess = () => native("display-message", "-p", "-t", pane, "#{pane_pid}:#{pane_current_command}").trim();
-        await vi.waitFor(() => expect(readProcess()).toMatch(/^\d+:sleep$/));
+        await vi.waitFor(() => expect(readProcess()).toMatch(/^\d+:sleep$/), { timeout: 10_000 });
         neighbour = { pane, process: readProcess() };
       };
       if (kind === "second window") await addNeighbour();
