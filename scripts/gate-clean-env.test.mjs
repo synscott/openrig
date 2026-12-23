@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("./gate-clean-env.sh", import.meta.url));
@@ -18,12 +19,9 @@ function gateWithoutScopes(t, env, then = "") {
   writeFileSync(join(dir, "npm"), `#!/bin/sh\necho "started: npm $*"\n${then}\n`);
   chmodSync(join(dir, "npm"), 0o755);
   const { DBUS_SESSION_BUS_ADDRESS: _bus, OPENRIG_GATE_ALLOW_SOFT_CAP: _soft, ...rest } = process.env;
-  const run = (more = {}) => spawnSync(script, [], {
-    encoding: "utf8",
-    timeout: 60_000,
-    env: { ...rest, PATH: `${dir}:${process.env.PATH}`, XDG_RUNTIME_DIR: "/nonexistent", OPENRIG_GATE_TMP_ROOT: tmpRoot, ...env, ...more },
-  });
-  return { run, tmpRoot };
+  const gateEnv = { ...rest, PATH: `${dir}:${process.env.PATH}`, XDG_RUNTIME_DIR: "/nonexistent", OPENRIG_GATE_TMP_ROOT: tmpRoot, ...env };
+  const run = (more = {}) => spawnSync(script, [], { encoding: "utf8", timeout: 60_000, env: { ...gateEnv, ...more } });
+  return { run, tmpRoot, gateEnv };
 }
 const soft = { OPENRIG_GATE_ALLOW_SOFT_CAP: "1" };
 
@@ -91,4 +89,23 @@ test("files that fill the cap end the gate, say so, and are removed", { skip: !s
   assert.equal(r.status, 137);
   assert.match(r.stderr, /MEMORY CAP HIT/);
   assert.deepEqual(readdirSync(root), []);
+});
+
+test("stopping only the gate's script ends what the gate started, and removes its folder", { skip: !scopes && "no systemd user scopes here" }, async (t) => {
+  // The stand-in daemon has a session of its own, so no signal to its parent reaches it.
+  const { gateEnv, tmpRoot } = gateWithoutScopes(t, { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, OPENRIG_GATE_MEMORY_MAX: "256M" },
+    'setsid sleep 30 >/dev/null 2>&1 & echo "daemon: $!"; wait');
+  const gate = spawn(script, [], { env: gateEnv, stdio: ["ignore", "pipe", "inherit"] });
+  const ended = new Promise((resolve) => gate.once("exit", (status) => resolve(status)));
+  let output = "";
+  const pid = await new Promise((resolve) => gate.stdout.on("data", (chunk) => {
+    output += chunk;
+    const daemon = /^daemon: (\d+)$/m.exec(output);
+    if (daemon) resolve(daemon[1]);
+  }));
+  gate.kill("SIGTERM");
+  assert.equal(await ended, 143);
+  for (let i = 0; i < 50 && existsSync(`/proc/${pid}`); i++) await sleep(100);
+  assert.equal(existsSync(`/proc/${pid}`), false, `process ${pid} is still running`);
+  assert.deepEqual(readdirSync(tmpRoot), []);
 });
