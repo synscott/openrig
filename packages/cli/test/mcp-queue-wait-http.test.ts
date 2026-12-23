@@ -24,6 +24,8 @@ import { makeQueuePorts } from "../../daemon/src/domain/gateway/slack/queue-acce
 import { SlackNoticeContentDedup } from "../../daemon/src/domain/gateway/slack/notice-content-dedup.js";
 import { addHumanFragment, loadHumanRegistry, projectionPath, type LoadResult } from "../../daemon/src/domain/gateway/human-registry.js";
 import { addGrant, startMcpHttpServer } from "../src/mcp-http.js";
+import { DaemonClient } from "../src/client.js";
+import { nodeHttpFetch } from "../src/long-request-fetch.js";
 
 const LEAD = "lead@team";
 
@@ -73,7 +75,11 @@ describe("bounded rig_queue_show over HTTP", () => {
     const tokenFile = path.join(home, "tokens.json");
     token = await addGrant(tokenFile, { name: "lead", seat: LEAD, rigs: [], roots: [], workspace: false, owner: false, person: "fixture-person" });
     otherToken = await addGrant(tokenFile, { name: "other", seat: "other@elsewhere", rigs: [], roots: [], workspace: false, owner: false });
-    mcp = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile });
+    mcp = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile,
+      // The client names its caller only to a daemon that says within a second that it is this host's. That limit isn't
+      // tested here, and a busy machine can miss it, so the fixture daemon's own answer is given at once.
+      clientFactory: (url, sessionName, principal, fileRoots) => new DaemonClient(url, { sessionName, principal, fileRoots, longFetchImpl: nodeHttpFetch,
+        fetchImpl: async (input, init) => String(input).endsWith("/healthz") ? Response.json({ selfHostId: "queue-wait-fixture" }) : fetch(input, init) }) });
     client = new Client({ name: "wait-fixture", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(mcp.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   });

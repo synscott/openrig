@@ -6,9 +6,11 @@
 //
 // For each test file that sets a timeout, deadline, budget, wait or grace of 20 to 2000 ms, it runs that file alone with
 // this file preloaded in the Vitest worker. Right after code under test or the test itself starts a timer of that
-// length, the process is held until the timer is due, or for 600 ms if that is sooner. A failure means: that limit has to cover setup. Start the limit
-// after the setup (packages/daemon/test/helpers/deadline-on-cue.ts), or make it generous if it isn't what is tested.
-// It can't see a limit in a child process (scripts/stall-run.mjs does), a mocked clock, or a number computed elsewhere: "0 held" says nothing.
+// length, the process is held until the timer is due, or for 600 ms if that is sooner. A failure means: that limit has to
+// cover setup. Start the limit after the setup (packages/daemon/test/helpers/deadline-on-cue.ts), or make it generous if
+// it isn't what is tested.
+// It can't see a limit in a child process (scripts/stall-run.mjs does), a mocked clock, or a number computed elsewhere: a
+// file that passes with 0 held shows nothing, and is listed as "none", not as passed.
 // Prints one line per file; exits 1 when any file fails. Run it with nothing else going: it takes three files at a time
 // and doesn't start beside a gate (exit 3), unless it is for one to three files.
 import { execFile, spawnSync } from "node:child_process";
@@ -59,7 +61,7 @@ async function sweep(packages, part) {
   const gate = spawnSync(process.execPath, [join(root, "scripts/beside-gate.mjs"), "late-step", ...files.map(({ file }) => file)], { stdio: "inherit" });
   if (gate.status) process.exit(gate.status);
   const scratch = mkdtempSync(join(tmpdir(), "late-step-"));
-  let failed = 0;
+  let failed = 0, unheld = 0;
   const next = async () => {
     for (let entry; (entry = files.shift());) {
       const { name, file, limits } = entry;
@@ -71,22 +73,24 @@ async function sweep(packages, part) {
         { cwd: join(root, "packages", name), timeout: 600_000, maxBuffer: 1 << 28, env: { ...env, VITEST_MAX_WORKERS: "1",
           OPENRIG_LATE_STEP: limits.join(","), OPENRIG_LATE_STEP_LOG: log, NODE_OPTIONS: `--import ${import.meta.url}` } },
         (error, stdout, stderr) => done({ code: error ? error.code ?? 1 : 0, output: stdout + stderr })));
-      if (code) failed++;
       const held = readFileSync(log, "utf8").split("\n").length - 1;
-      console.log(`${code ? "FAIL" : "ok  "} ${file} (${limits.join(", ")} ms, ${held} held)`);
+      if (code) failed++;
+      else if (!held) unheld++;
+      console.log(`${code ? "FAIL" : held ? "ok  " : "none"} ${file} (${limits.join(", ")} ms, ${held} held)`);
       if (code) console.log(output.split("\n").filter((line) => /^\s+×|NOT STARTED|MEMORY CAP/.test(line)).join("\n") || output.slice(-600));
     }
   };
   try { await Promise.all([next(), next(), next()]); }
   finally { rmSync(scratch, { recursive: true, force: true }); }
-  return failed;
+  return { failed, unheld };
 }
 
 const limits = process.env.OPENRIG_LATE_STEP;
 if (limits) {
   // Preloaded in every Node process of the run; only the Vitest worker is held, and what the tests start runs normally.
   if (/vitest/.test(process.argv[1] ?? "") && typeof process.send === "function") {
-    delete process.env.NODE_OPTIONS;
+    // Only this preload goes: run-capped.sh may have put a heap cap there too.
+    process.env.NODE_OPTIONS = (process.env.NODE_OPTIONS ?? "").replace(`--import ${import.meta.url}`, "").trim();
     delete process.env.OPENRIG_LATE_STEP;
     holdAfter(limits.split(",").map(Number), process.env.OPENRIG_LATE_STEP_LOG);
   }
@@ -94,7 +98,8 @@ if (limits) {
   const known = ["cli", "daemon", "tui"];
   const [first, second = ""] = process.argv.slice(2);
   const packages = known.includes(first) ? [first] : known;
-  const failed = await sweep(packages, known.includes(first) ? second : first ?? "");
-  console.log(failed ? `${failed} file(s) failed with the late step` : "every file passed with the late step");
+  const { failed, unheld } = await sweep(packages, known.includes(first) ? second : first ?? "");
+  console.log((failed ? `${failed} file(s) failed with the late step` : "no file failed with the late step")
+    + (unheld ? `; ${unheld} held nothing, so they show nothing` : ""));
   process.exitCode = failed ? 1 : 0;
 }

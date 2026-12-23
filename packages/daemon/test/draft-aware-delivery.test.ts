@@ -13,6 +13,7 @@ import { attachDraftHeldReoffer, createDraftHeldReoffer } from "../src/domain/dr
 import { HOOK_BRIDGE_LIVE_BOUND_MS, HookBridge } from "../src/domain/hook-bridge.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -124,6 +125,19 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
   };
 }
 
+
+// A wake whose Enter was refused on an unreadable input, leaving its paste behind.
+async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
+  let unreadable = false;
+  vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
+    const body = f.bodies[f.guard.target(name).nodeId];
+    if (body === text) return unreadable ? redrawing() : frame(text);
+    return body == null ? null : frame(body);
+  });
+  f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
+  expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+  unreadable = false;
+}
 
 it.each([false, true])("keeps reserved Pi compaction on its guarded typed path with native preference (held=%s)", async held => {
   const f = fixture(undefined, { runtime: "pi" });
@@ -690,19 +704,6 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(2);
     expect(f.bodies.a).toBe("");
   });
-
-  // A wake whose Enter was refused on an unreadable input, leaving its paste behind.
-  async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
-    let unreadable = false;
-    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
-      const body = f.bodies[f.guard.target(name).nodeId];
-      if (body === text) return unreadable ? redrawing() : frame(text);
-      return body == null ? null : frame(body);
-    });
-    f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
-    expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
-    unreadable = false;
-  }
 
   it("submits the leftover only after this send's own checks pass: a check that refuses after buffer preparation sends no key (#2429)", async () => {
     const f = fixture(); await f.enable();
@@ -4191,6 +4192,115 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     box = "empty";
     await run(61_000);
     expect(owed).toBe(false);
+  });
+
+  it.each((["offer", "clear pass"] as const).flatMap(by => (["stored", "older, without an entry"] as const).map(kind => [by, kind] as const)))(
+    "on a draft-aware seat, a restore that comes due just before the paste leaves the notice owed, not held (%s, %s)", async (by, kind) => {
+      let owed = false;
+      const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+      const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, hasPendingPostCompactStage: () => owed,
+        loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+      repo.attachOutbox(f.outbox);
+      f.bodies.a = "a person's draft";
+      const { qitemId } = await repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+      await vi.waitFor(() => expect(repo.getById(qitemId)!.lastNudgeResult).toContain("(prompt_draft)"));
+      if (kind !== "stored") f.db.prepare("DELETE FROM outbox_entries").run();
+      await f.enable();
+      f.bodies.a = "";
+      const entry = () => f.outbox.getById("wake-intent-" + qitemId), before = entry();
+      const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+      const send = f.transport.send.bind(f.transport);
+      let checks = 0;
+      vi.spyOn(f.transport, "send").mockImplementationOnce((to, text, opts) => send(to, text, { ...opts,
+        retryAdmission: () => { const admitted = opts!.retryAdmission!(); if (++checks === 1) owed = true; return admitted; } }));
+      await pass();
+      expect(checks).toBe(2); // under the lease, then at the paste
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.heldCount("a")).toBe(0);
+      expect(entry()).toEqual(before);
+      expect(repo.draftRefusedWakeSeats()).toHaveLength(1);
+      owed = false;
+      await pass(); await pass();
+      expect(f.submissions.filter(text => text.includes(qitemId))).toHaveLength(1);
+      expect(repo.draftRefusedWakeSeats()).toEqual([]);
+    });
+
+  it.each((["off", "draft-aware"] as const).flatMap(guard => (["reads", "can't be read"] as const).map(box => [guard, box] as const)))(
+    "a draft typed while the offer prepares its paste is left alone, and the notice stays owed (typing guard %s, the box %s)", async (guard, box) => {
+    const t = await refusedOnce();
+    if (guard !== "off") await t.f.enable();
+    t.f.bodies.a = "";
+    t.f.hooks.load = () => {
+      t.f.bodies.a = "just typed";
+      if (box !== "reads") vi.mocked(t.f.tmux.getPaneCursorPosition).mockRejectedValueOnce(new Error("fixture: tmux didn't answer"));
+    };
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.f.writes).toEqual([]);
+    expect(t.f.submissions).toEqual([]);
+    expect(t.f.bodies.a).toBe("just typed");
+    expect(t.wake()).toBe("failed");
+    expect(t.f.repo.draftRefusedWakeSeats()).toHaveLength(1);
+    t.f.hooks.load = undefined; t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it.each([
+    ["empty", "high", true], ["likely-suggestion", "high", true],
+    ["likely-suggestion", "medium", false], ["typed", "high", false], ["typed", "medium", false], ["typed-with-suggestion", "high", false],
+    ["unknown", "unknown", false], ["no-input-box", "unknown", false], ["a read that throws", null, false],
+  ] as const)("the last read before the offer's paste says %s (%s): it goes only onto a clear box (goes: %s)", async (status, confidence, goes) => {
+    const t = await refusedOnce();
+    t.f.bodies.a = "";
+    const reader = t.f.transport as unknown as { captureInputBox: (...args: unknown[]) => Promise<object> };
+    const read = reader.captureInputBox.bind(t.f.transport);
+    let prepared = false;
+    t.f.hooks.load = () => { prepared = true; };
+    vi.spyOn(reader, "captureInputBox").mockImplementation(async (...args) => {
+      const box = await read(...args);
+      if (!prepared) return box;
+      prepared = false; // the next pass's first read is a real one
+      if (confidence === null) throw new Error("fixture: the read failed");
+      return { ...box, status, confidence };
+    });
+    const refusal = t.f.repo.getById(t.qitemId)!.lastNudgeResult;
+    for (let i = 0; i < 3; i++) await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(goes ? 1 : 0);
+    if (goes) return;
+    // However long it lasts, the notice stays owed, and the sweep reports a wake that failed.
+    expect(t.f.writes).toEqual([]);
+    expect(t.wake()).toBe("failed");
+    expect(t.f.repo.getById(t.qitemId)!.lastNudgeResult).toBe(refusal);
+    expect(t.f.repo.draftRefusedWakeSeats()).toHaveLength(1);
+    const { findings } = await runStuckSweep({ db: t.f.db, queueRepo: t.f.repo, resolveOrchestrator: () => null, unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false });
+    expect(findings).toContainEqual(expect.objectContaining({ kind: "undelivered-wake", qitemId: t.qitemId }));
+  });
+
+  it.each(["claude-code", "codex"])("OpenRig's own paste left in the box isn't taken for a draft: the offer submits it, then the notice arrives (%s)", async runtime => {
+    const t = await refusedOnce(runtime);
+    await t.f.enable();
+    t.f.bodies.a = "";
+    await leaveOwnPaste(t.f, "one line");
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.f.submissions[0]).toBe("one line");
+    expect(t.f.submissions).toHaveLength(2);
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("after the setting changes to deliver, the offer still leaves the draft alone, and the notice arrives once it's gone", async () => {
+    const setting: { runtime: string; draftDelivery: "deliver" | "refuse"; appendPaste: boolean } = { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true };
+    const f = fixture(undefined, setting);
+    f.bodies.a = "a person's draft";
+    const { qitemId } = await f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+    await vi.waitFor(() => expect(f.repo.getById(qitemId)!.lastNudgeResult).toContain("(prompt_draft)"));
+    setting.draftDelivery = "deliver";
+    expect(await f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("draft");
+    expect(f.writes).toEqual([]);
+    expect(f.bodies.a).toBe("a person's draft");
+    expect(f.repo.getById(qitemId)!.lastNudgeResult).not.toContain("is refuse");
+    f.bodies.a = "";
+    expect(await f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("done");
+    expect(f.submissions.filter(text => text.includes(qitemId))).toHaveLength(1);
   });
 
   it("with deliver, a notice still joins the draft at once and nothing is offered again", async () => {
