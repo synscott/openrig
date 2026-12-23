@@ -125,6 +125,19 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
 }
 
 
+// A wake whose Enter was refused on an unreadable input, leaving its paste behind.
+async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
+  let unreadable = false;
+  vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
+    const body = f.bodies[f.guard.target(name).nodeId];
+    if (body === text) return unreadable ? redrawing() : frame(text);
+    return body == null ? null : frame(body);
+  });
+  f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
+  expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+  unreadable = false;
+}
+
 it.each([false, true])("keeps reserved Pi compaction on its guarded typed path with native preference (held=%s)", async held => {
   const f = fixture(undefined, { runtime: "pi" });
   f.db.prepare("UPDATE nodes SET input_route='native' WHERE id='a'").run();
@@ -690,19 +703,6 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(2);
     expect(f.bodies.a).toBe("");
   });
-
-  // A wake whose Enter was refused on an unreadable input, leaving its paste behind.
-  async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
-    let unreadable = false;
-    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
-      const body = f.bodies[f.guard.target(name).nodeId];
-      if (body === text) return unreadable ? redrawing() : frame(text);
-      return body == null ? null : frame(body);
-    });
-    f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
-    expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
-    unreadable = false;
-  }
 
   it("submits the leftover only after this send's own checks pass: a check that refuses after buffer preparation sends no key (#2429)", async () => {
     const f = fixture(); await f.enable();
@@ -4237,6 +4237,17 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(t.f.repo.draftRefusedWakeSeats()).toHaveLength(1);
     t.f.hooks.load = undefined; t.f.bodies.a = "";
     await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it.each(["claude-code", "codex"])("OpenRig's own paste left in the box isn't taken for a draft: the offer submits it, then the notice arrives (%s)", async runtime => {
+    const t = await refusedOnce(runtime);
+    await t.f.enable();
+    t.f.bodies.a = "";
+    await leaveOwnPaste(t.f, "one line");
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.f.submissions[0]).toBe("one line");
+    expect(t.f.submissions).toHaveLength(2);
     expect(t.arrived()).toHaveLength(1);
   });
 

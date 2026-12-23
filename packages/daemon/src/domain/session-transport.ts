@@ -4714,8 +4714,9 @@ export class SessionTransport {
       beforeEnter?.();
     } : opts?.beforeWrite;
     // A retry no one asked for reads the box once more after the buffer setup: what a person typed since the check above
-    // stops it with nothing pasted, and it stays owed.
-    const preserveInput = opts?.leaveDraft && boxRuntime ? async () => {
+    // stops it with nothing pasted, and it stays owed. OpenRig's own leftover isn't a draft: the guard, which submits it at
+    // the paste, reads the box itself.
+    const preserveInput = opts?.leaveDraft && boxRuntime && !guardOwnLeftover ? async () => {
       const box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       if (box.status === "typed" || box.status === "typed-with-suggestion")
         throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, "A draft was typed while the held message's retry was prepared; nothing was pasted.");
