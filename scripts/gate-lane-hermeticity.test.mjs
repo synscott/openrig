@@ -5,6 +5,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -125,6 +126,41 @@ test("dependency root: exact lock-derived target passes and prints the actual/ex
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /@openrig\/cli[\s\S]*actual[\s\S]*expected/i);
   assert.match(result.stdout, /packages\/cli/i);
+});
+
+/** Records a published @openrig package in the fixture's lock and installs it: a folder, or a link to `linkTo`. */
+function addPublished(t, root, name, { linkTo } = {}) {
+  const lockPath = join(root, "package-lock.json");
+  const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+  const file = name.split("/")[1];
+  lock.packages[`node_modules/${name}`] = { version: "1.0.0", resolved: `https://registry.npmjs.org/${name}/-/${file}-1.0.0.tgz`, integrity: "sha512-fixture" };
+  lock.packages[`node_modules/${name}/node_modules/semver`] = { version: "7.7.4", inBundle: true };
+  write(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  const installed = join(root, "node_modules", name);
+  rmSync(installed, { recursive: true, force: true });
+  if (linkTo) symlinkSync(linkTo, installed);
+  else write(join(installed, "package.json"), JSON.stringify({ name, version: "1.0.0" }));
+  git(root, "commit", "-qam", "published dependency");
+}
+
+test("dependency root: a published @openrig package installed in this tree passes, its nested packages included", async (t) => {
+  const root = makeRepo(t);
+  addPublished(t, root, "@openrig/studio");
+  const result = await runGate(root);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /@openrig\/studio [\s\S]*published/i);
+});
+
+test("dependency root: a workspace package replaced by its published copy refuses", async (t) => {
+  const root = makeRepo(t);
+  addPublished(t, root, "@openrig/cli");
+  assertHermeticRefusal(await runGate(root), /@openrig\/cli has no lock-derived workspace target/i);
+});
+
+test("dependency root: a published @openrig package linked to another tree refuses", async (t) => {
+  const root = makeRepo(t);
+  addPublished(t, root, "@openrig/studio", { linkTo: tempDir(t, "gate-hermeticity-studio-") });
+  assertHermeticRefusal(await runGate(root), /@openrig\/studio[\s\S]*isn't installed in this tree/i);
 });
 
 test("dependency root: a later refusal invalidates a same-HEAD prior PASS", async (t) => {

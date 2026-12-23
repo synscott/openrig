@@ -38,15 +38,29 @@ export function checkDependencyRoot(repoRoot, { log = console.log } = {}) {
     fail(`cannot read package-lock.json: ${error?.message ?? error}`);
   }
   const entries = Object.entries(lock?.packages ?? {})
-    .filter(([path]) => path.startsWith("node_modules/@openrig/"))
+    .filter(([path]) => /^node_modules\/@openrig\/[^/]+$/.test(path))
     .sort(([a], [b]) => a.localeCompare(b));
   if (entries.length === 0) fail("zero scoped @openrig links were derived from package-lock.json");
 
   const packagesRoot = realpathSync(join(root, "packages"));
+  const workspaceNames = new Set(Object.entries(lock.packages)
+    .filter(([path]) => /^packages\/[^/]+$/.test(path))
+    .map(([path, metadata]) => metadata?.name ?? `@openrig/${path.slice("packages/".length)}`));
   const pairs = [];
   const failures = [];
   for (const [linkPath, metadata] of entries) {
     const name = linkPath.slice("node_modules/".length);
+    // Some @openrig packages (Studio) are published dependencies, not workspaces of this repository. They must be
+    // installed in this tree. A workspace that resolves to its published copy is refused below.
+    if (!workspaceNames.has(name) && metadata?.link !== true && metadata?.integrity) {
+      const expected = join(root, linkPath);
+      let actual = "<unresolved>";
+      try { actual = realpathSync(expected); } catch { /* reported below */ }
+      log(`[gate-hermeticity] ${name} actual=${actual} expected=${expected} (published ${metadata.version})`);
+      if (actual === expected) pairs.push({ name, actual, expected });
+      else failures.push(`${name} isn't installed in this tree`);
+      continue;
+    }
     if (metadata?.link !== true || typeof metadata.resolved !== "string" || metadata.resolved.trim() === "") {
       log(`[gate-hermeticity] ${name} actual=<unchecked> expected=<missing lock-derived target>`);
       failures.push(`${name} has no lock-derived workspace target`);
