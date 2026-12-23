@@ -150,9 +150,8 @@ answer one. Some actions have hard lines:
      of the stopped one). That can also start seats someone stopped or released on
      purpose. If the rig has any, start only the others:
      `rig launch <rig-name> --seats <a,b>` (`--plan` previews it). It needs a usable
-     snapshot, and it doesn't start the rig's services: check them with
-     `rig env status <rig-name>`, and don't call the rig healthy while one it needs is
-     down.
+     snapshot and doesn't start the rig's services, so check them with
+     `rig env status <rig-name>` and report any that are down.
   4. Confirm healthy via `rig ps --nodes --rig <name>`, and say what you restarted.
 - Inspect topology, transcript, attention queue state, mission
   control views.

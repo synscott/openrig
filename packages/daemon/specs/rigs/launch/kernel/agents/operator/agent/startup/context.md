@@ -115,9 +115,8 @@ by the daemon. If the user asks you to bring those back:
    <name>` for warm-restore when a snapshot exists. A restore can also
    start seats someone stopped or released on purpose. If the rig has any,
    start only the others: `rig launch <name> --seats <a,b>`. It needs a
-   usable snapshot, and it doesn't start the rig's services: check them
-   with `rig env status <name>`, and don't call the rig healthy while one
-   it needs is down.
+   usable snapshot and doesn't start the rig's services, so check them
+   with `rig env status <name>` and report any that are down.
 4. `rig ps --nodes --rig <name>` to verify healthy, then say what you
    restarted.
 
