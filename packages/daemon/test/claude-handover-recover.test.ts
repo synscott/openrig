@@ -24,6 +24,10 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { queueRoutes } from "../src/routes/queue.js";
+import { watchdogRoutes } from "../src/routes/watchdog.js";
 import { abandonOpenHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SessionAddressConflict } from "../src/domain/session-registry.js";
@@ -245,6 +249,80 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     expect(await sessionStart(generation)).toMatchObject({ ok: true, tokenPersisted: true });
     // And there is nothing left to recover.
     expect(await service().recover({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: false, code: "no_handover_to_recover" });
+  });
+
+  // The running successor can work before anyone recovers it. The seat still has its predecessor's generation then, so
+  // only the generation its own requests carry tells the two agents' work apart.
+  describe("work the successor did before the recovery", () => {
+    function store() {
+      const resolve = (session: string) => sessionRegistry.currentOccupantGenerationForSession(session);
+      const queue = new QueueRepository(db, eventBus, { validateRig: () => true, resolveOccupantGeneration: resolve });
+      const jobs = new WatchdogJobsRepository(db, undefined, resolve);
+      queue.attachWatchdogJobsRepository(jobs);
+      const invalidator = new DefaultOccupantInvalidator({ enforcer: { invalidateOccupant() {} }, contextUsage: { invalidateOccupantSidecar() {} },
+        watchdog: jobs, queue, addresses: sessionRegistry, generations: sessionRegistry });
+      const app = new Hono();
+      app.use("*", async (c, go) => {
+        for (const [key, value] of Object.entries({ db, eventBus, sessionRegistry, queueRepo: queue, watchdogJobsRepo: jobs })) c.set(key as never, value as never);
+        await go();
+      });
+      app.route("/queue", queueRoutes());
+      app.route("/watchdog", watchdogRoutes());
+      /** As the CLI in a seat asks: its session name, and the generation it was launched with. */
+      const post = async (path: string, generation: string, body: Record<string, unknown>) => {
+        const res = await app.request(path, { method: "POST", body: JSON.stringify(body),
+          headers: { "content-type": "application/json", "x-openrig-session": SEAT, "x-openrig-occupant-generation": generation } });
+        const answer = await res.json() as Record<string, unknown>;
+        expect(res.ok, JSON.stringify(answer)).toBe(true);
+        return answer;
+      };
+      const row = async () => (await queue.create({ sourceSession: "orch-lead@seat-rig", destinationSession: SEAT, body: "work", nudge: false })).qitemId;
+      /** One reminder, one claimed row, and one row taken up again from blocked: the three places a generation is stamped. */
+      const work = async (generation: string) => {
+        const [claimed, resumed] = [await row(), await row()];
+        const { jobId } = await post("/watchdog/register", generation, { policy: "periodic-reminder", targetSession: SEAT, intervalSeconds: 600,
+          registeredBySession: SEAT, specYaml: `policy: periodic-reminder\ntarget:\n  session: ${JSON.stringify(SEAT)}\nmessage: "own reminder"\n` });
+        await post(`/queue/${claimed}/claim`, generation, {});
+        queue.update({ qitemId: resumed, actorSession: SEAT, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: check CI", wakeAfterSeconds: 1800 });
+        await post(`/queue/${resumed}/update`, generation, { state: "in-progress", transitionNote: "continuing" });
+        return () => ({ job: (db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(jobId) as { state: string }).state,
+          claimed: queue.getById(claimed)!.state, resumed: queue.getById(resumed)!.state });
+      };
+      return { invalidator, work };
+    }
+
+    it("stays its own when it is recovered, and its predecessor's ends", async () => {
+      const { invalidator, work } = store();
+      const predecessors = await work(sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid);
+      const generation = await failedHandover();
+      const successors = await work(generation);
+
+      expect(await service({ occupantInvalidator: invalidator }).recover({ seatRef: SEAT, reason: "adopt the running successor" })).toMatchObject({ ok: true });
+
+      expect(successors()).toEqual({ job: "active", claimed: "in-progress", resumed: "in-progress" });
+      expect(predecessors()).toEqual({ job: "stopped", claimed: "pending", resumed: "pending" });
+    });
+
+    it("ends with it when it is never recovered and the seat is handed over again", async () => {
+      const { invalidator, work } = store();
+      const retiring = sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid;
+      const lost = await work(await failedHandover());
+
+      invalidator.invalidateRetiringOccupant({ retiringSessionName: SEAT, successorSessionName: SEAT, retiringGeneration: retiring, successorGeneration: "next" });
+
+      expect(lost()).toEqual({ job: "stopped", claimed: "pending", resumed: "pending" });
+    });
+
+    it("a generation the seat's open handover doesn't name is not taken from the request", async () => {
+      const { invalidator, work } = store();
+      const retiring = sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid;
+      await failedHandover();
+      const stamped = await work("not-this-seats");
+
+      invalidator.invalidateRetiringOccupant({ retiringSessionName: SEAT, successorSessionName: SEAT, retiringGeneration: retiring });
+
+      expect(stamped()).toEqual({ job: "stopped", claimed: "pending", resumed: "pending" });
+    });
   });
 
   // The adopted successor's generation goes into the seat's tmux session, so a later pane or relaunch there starts
