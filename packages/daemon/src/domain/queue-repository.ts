@@ -840,6 +840,13 @@ function isPromptOwnedWakeRefusal(result: string | null | undefined): boolean {
     || (result?.startsWith("failed:Refused:") === true && result.includes("interactive prompt"));
 }
 
+/** Of those, a refusal for a draft in the seat's input (transport.draft_delivery = refuse): SessionTransport names it. */
+function isDraftWakeRefusal(result: string | null | undefined): boolean {
+  return isPromptOwnedWakeRefusal(result) && result!.includes("(prompt_draft)");
+}
+
+type PromptRefusedWake = { qitem_id: string; destination_session: string; source_session: string; last_nudge_result: string; last_nudge_attempt: string | null };
+
 type WakeAttemptOutcome = {
   /** `bridged`: queued for the seat's hook bridge, which owns the outbox row from then on (#3270). */
   classified: "verified" | "indeterminate" | "failed" | "retained" | "bridged";
@@ -3210,6 +3217,72 @@ export class QueueRepository {
     // would reach the agent before its restore (#2575): stay armed, and the next clear after those steps retries it.
     if ([sessionName, ...addresses].some(address => this.hasPendingPostCompactStage?.(address))) return;
     for (const address of addresses) this.promptRecoveryState.set(address, false);
+    const rows = this.promptRefusedWakes(addresses);
+    // Reserve the whole selection before awaiting: a correlated send can include several rows.
+    // Its refusal stays durable, but must not re-arm this same clear-triggered pass.
+    for (const row of rows) this.promptClearRetries.set(row.qitem_id, (this.promptClearRetries.get(row.qitem_id) ?? 0) + 1);
+    try {
+      await this.resendPromptRefusedWakes(addresses, rows);
+    } finally {
+      for (const row of rows) {
+        const remaining = this.promptClearRetries.get(row.qitem_id)! - 1;
+        if (remaining) this.promptClearRetries.set(row.qitem_id, remaining);
+        else this.promptClearRetries.delete(row.qitem_id);
+      }
+    }
+  }
+
+  /** Wakes refused for a draft in the seat's input, tried again from the periodic offer (createDraftHeldReoffer) while the
+   *  seat is idle. The clear pass above runs once per clear, and a draft in a framed Claude composer reads as idle, so a
+   *  wake that met the draft twice had no clear left to wait for. Nothing is typed into a draft: each try is refused as the
+   *  first was. The pass stops at the first wake refused again, since the same draft would refuse the rest. */
+  async retryDraftRefusedWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> {
+    if (state !== "idle") return "skipped";
+    const addresses = this.resolveSessionAddresses(sessionName);
+    if (!addresses.length) return "skipped";
+    const paused = () => this.draftHeldPaused(sessionName, addresses);
+    if (paused()) return "paused";
+    const refused = (qitemId: string) => isDraftWakeRefusal(this.getById(qitemId)?.lastNudgeResult);
+    for (const row of this.promptRefusedWakes(addresses)) {
+      if (!refused(row.qitem_id)) continue;
+      // A drain or a restore can start while an earlier wake's delivery awaited.
+      if (paused()) return "paused";
+      await this.resendPromptRefusedWakes(addresses, [row]);
+      if (refused(row.qitem_id)) return "draft";
+    }
+    return "done";
+  }
+
+  /** Seats with a wake refused for a draft, each with its newest try's time, for the periodic offer. Read from the rows, so
+   *  a restart keeps them. */
+  draftRefusedWakeSeats(): Array<{ session: string; newest: string }> {
+    const newest = new Map<string, string>();
+    for (const row of this.promptRefusedWakes()) {
+      if (!isDraftWakeRefusal(row.last_nudge_result)) continue;
+      const at = row.last_nudge_attempt ?? "";
+      if (at >= (newest.get(row.destination_session) ?? "")) newest.set(row.destination_session, at);
+    }
+    return [...newest].map(([session, at]) => ({ session, newest: at }));
+  }
+
+  /** Pending rows whose wake a prompt or a draft refused, oldest first; every seat's without `addresses`. */
+  private promptRefusedWakes(addresses?: readonly string[]): PromptRefusedWake[] {
+    const at = (q: string) => addresses ? `AND ${q}destination_session IN (${addresses.map(() => "?").join(",")})` : "";
+    const refused = (q: string) => `(${q}last_nudge_result LIKE 'failed:Refused:%interactive prompt%' OR ${q}last_nudge_result = 'failed:target_needs_input')`;
+    // A closed row is here only for a failed override notice, found from the notice by its id range, so this never
+    // reads the host's other failed history.
+    return this.db.prepare(`SELECT qitem_id, destination_session, source_session, last_nudge_result, last_nudge_attempt, ts_created
+      FROM queue_items WHERE state = 'pending' ${at("")} AND ${refused("")}
+      UNION
+      SELECT q.qitem_id, q.destination_session, q.source_session, q.last_nudge_result, q.last_nudge_attempt, q.ts_created
+      FROM outbox_entries o JOIN queue_items q ON q.qitem_id = o.audit_pointer AND q.destination_session = o.destination_session
+      WHERE o.outbox_id >= ? AND o.outbox_id < ? AND +o.delivery_state = 'failed' ${at("+o.")}
+        AND ${refused("q.")}
+      ORDER BY ts_created, qitem_id`)
+      .all(...(addresses ?? []), CLAIM_OVERRIDDEN_WAKE_PREFIX, CLAIM_OVERRIDDEN_WAKE_END, ...(addresses ?? [])) as PromptRefusedWake[];
+  }
+
+  private async resendPromptRefusedWakes(addresses: readonly string[], rows: readonly PromptRefusedWake[]): Promise<void> {
     // Correlation may expand the group or release members for separate sends. Each claim must
     // independently qualify for this clear-triggered pass; general recovery keeps its broader policy.
     const eligible = (entry: OutboxEntry): boolean => {
@@ -3219,39 +3292,16 @@ export class QueueRepository {
       return (current?.state === "pending" || notice) && addresses.includes(current?.destinationSession ?? "")
         && isPromptOwnedWakeRefusal(refusal);
     };
-    const seats = addresses.map(() => "?").join(",");
-    const refused = (q: string) => `(${q}last_nudge_result LIKE 'failed:Refused:%interactive prompt%' OR ${q}last_nudge_result = 'failed:target_needs_input')`;
-    // A closed row is here only for a failed override notice, found from the notice by its id range, so this never
-    // reads the host's other failed history.
-    const rows = this.db.prepare(`SELECT qitem_id, destination_session, source_session, last_nudge_result
-      FROM queue_items WHERE state = 'pending' AND destination_session IN (${seats}) AND ${refused("")}
-      UNION
-      SELECT q.qitem_id, q.destination_session, q.source_session, q.last_nudge_result
-      FROM outbox_entries o JOIN queue_items q ON q.qitem_id = o.audit_pointer AND q.destination_session = o.destination_session
-      WHERE o.outbox_id >= ? AND o.outbox_id < ? AND +o.delivery_state = 'failed' AND +o.destination_session IN (${seats})
-        AND ${refused("q.")}`)
-      .all(...addresses, CLAIM_OVERRIDDEN_WAKE_PREFIX, CLAIM_OVERRIDDEN_WAKE_END, ...addresses) as Array<{ qitem_id: string; destination_session: string; source_session: string }>;
     const attempted = new Set<string>();
-    // Reserve the whole selection before awaiting: a correlated send can include several rows.
-    // Its refusal stays durable, but must not re-arm this same clear-triggered pass.
-    for (const row of rows) this.promptClearRetries.set(row.qitem_id, (this.promptClearRetries.get(row.qitem_id) ?? 0) + 1);
-    try {
-      for (const row of rows) {
-        const intents = this.outbox ? this.db.prepare(`SELECT outbox_id, delivery_state FROM outbox_entries
-          WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?`).all(row.qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string; delivery_state: string }> : [];
-        if (intents.length) {
-          // Claims, known delivery, uncertainty and deliberate holds are not a prompt-refused wake.
-          for (const intent of intents) if (intent.delivery_state === "failed") await this.deliverWakeIntent(intent.outbox_id, attempted, eligible);
-        } else if (this.getById(row.qitem_id)?.state === "pending") {
-          // Older/non-precommitted nudges retain the existing best-effort path.
-          await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session);
-        }
-      }
-    } finally {
-      for (const row of rows) {
-        const remaining = this.promptClearRetries.get(row.qitem_id)! - 1;
-        if (remaining) this.promptClearRetries.set(row.qitem_id, remaining);
-        else this.promptClearRetries.delete(row.qitem_id);
+    for (const row of rows) {
+      const intents = this.outbox ? this.db.prepare(`SELECT outbox_id, delivery_state FROM outbox_entries
+        WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?`).all(row.qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string; delivery_state: string }> : [];
+      if (intents.length) {
+        // Claims, known delivery, uncertainty and deliberate holds are not a prompt-refused wake.
+        for (const intent of intents) if (intent.delivery_state === "failed") await this.deliverWakeIntent(intent.outbox_id, attempted, eligible);
+      } else if (this.getById(row.qitem_id)?.state === "pending") {
+        // Older/non-precommitted nudges retain the existing best-effort path.
+        await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session);
       }
     }
   }

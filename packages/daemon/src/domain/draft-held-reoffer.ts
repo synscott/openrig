@@ -8,7 +8,9 @@ export function attachDraftHeldReoffer(
   repo: { draftHeldSeats(): Array<{ session: string; newest: string }>;
     deliverDraftHeldMessagesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
     draftHeldWakeSeats(): Array<{ session: string; lastTry: string }>;
-    retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> },
+    retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
+    draftRefusedWakeSeats(): Array<{ session: string; newest: string }>;
+    retryDraftRefusedWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> },
   stateOf: (sessionName: string) => AgentActivity["state"] | undefined,
   opts: Pick<DraftHeldReofferDeps, "now" | "intervalMs" | "onError" | "quietUntil"> = {},
 ): void {
@@ -18,6 +20,8 @@ export function attachDraftHeldReoffer(
     paneActivity: sessionName => structural.paneActivity(sessionName),
     heldWakeSeats: () => repo.draftHeldWakeSeats(),
     deliverWakes: sessionName => repo.retryDraftHeldWakesOnIdle(sessionName, stateOf(sessionName)),
+    refusedWakeSeats: () => repo.draftRefusedWakeSeats(),
+    deliverRefusedWakes: sessionName => repo.retryDraftRefusedWakesOnIdle(sessionName, stateOf(sessionName)),
   }));
 }
 
@@ -38,6 +42,11 @@ export interface DraftHeldReofferDeps {
   heldWakeSeats?: () => Array<{ session: string; lastTry: string }>;
   /** One draft-held wake pass for the seat (QueueRepository.retryDraftHeldWakesOnIdle). */
   deliverWakes?: (session: string) => Promise<DraftHeldPassEnd>;
+  /** Seats with a wake refused for a draft under `transport.draft_delivery` = refuse, with the newest try's time
+   *  (QueueRepository.draftRefusedWakeSeats). */
+  refusedWakeSeats?: () => Array<{ session: string; newest: string }>;
+  /** One pass over the seat's refused wakes (QueueRepository.retryDraftRefusedWakesOnIdle). */
+  deliverRefusedWakes?: (session: string) => Promise<DraftHeldPassEnd>;
   /** When the guard's recent-client-activity window for the seat ends, epoch ms (SeatDeliveryGuard.inputQuietUntil); null
    *  with no writable client, undefined when unknown. */
   quietUntil?: (session: string) => Promise<number | null | undefined>;
@@ -114,8 +123,42 @@ export function createDraftHeldReoffer(deps: DraftHeldReofferDeps): () => void {
         .finally(() => wakesRunning.delete(session));
     }
   };
+  // Wakes the draft refused outright (transport.draft_delivery = refuse) follow the messages' rule, with no cap: a draft
+  // can sit for hours, and the wake is still owed when it's gone. Each try is one read of the input box. After two that met
+  // the draft, the seat waits for its pane to change, which clearing or submitting a draft always does.
+  const refusedOffers = new Map<string, Omit<Offer, "newest">>();
+  const refusedRunning = new Set<string>();
+  const offerRefusedWakes = () => {
+    const { refusedWakeSeats, deliverRefusedWakes } = deps;
+    if (!refusedWakeSeats || !deliverRefusedWakes) return;
+    let seats: Array<{ session: string; newest: string }>;
+    try { seats = refusedWakeSeats(); } catch (error) { deps.onError?.(error); return; }
+    const refused = new Set(seats.map(seat => seat.session));
+    for (const session of Array.from(refusedOffers.keys())) if (!refused.has(session)) refusedOffers.delete(session);
+    for (const { session, newest } of seats) {
+      const last = refusedOffers.get(session);
+      if (refusedRunning.has(session) || now() - Math.max(last?.at ?? 0, Date.parse(newest) || 0) < interval) continue;
+      const pane = deps.paneActivity(session);
+      // tmux gives whole seconds, so a pane last written in the second of that try may have changed after it.
+      const samePane = pane !== undefined && pane === last?.pane && (pane + 1) * 1_000 <= last.at;
+      if (last?.end === "draft" && last.drafts >= 2 && samePane) continue;
+      refusedRunning.add(session);
+      const offer = async () => {
+        // While a person is typing at the seat's terminal the box isn't settled: wait, without a try.
+        const until = deps.quietUntil ? await deps.quietUntil(session).catch(() => undefined) : undefined;
+        if (typeof until === "number" && until > now()) return;
+        const at = now();
+        const end = await deliverRefusedWakes(session);
+        if (end === "done") { refusedOffers.delete(session); return; }
+        refusedOffers.set(session, { at, end, pane, drafts: end !== "draft" ? 0 : last?.end === "draft" && samePane ? last.drafts + 1 : 1 });
+      };
+      void offer().catch(error => { refusedOffers.set(session, { at: now(), end: "paused", pane, drafts: 0 }); deps.onError?.(error); })
+        .finally(() => refusedRunning.delete(session));
+    }
+  };
   return () => {
     offerWakes();
+    offerRefusedWakes();
     let seats: Array<{ session: string; newest: string }>;
     try { seats = deps.heldSeats(); } catch (error) { deps.onError?.(error); return; }
     const held = new Set(seats.map(seat => seat.session));

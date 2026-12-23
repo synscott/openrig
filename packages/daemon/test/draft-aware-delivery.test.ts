@@ -38,7 +38,7 @@ function signal() {
   return { ready: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
 }
 
-function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; appendPaste?: boolean } = {}) {
+function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; appendPaste?: boolean; draftDelivery?: "deliver" | "refuse" } = {}) {
   const db = saved ? new Database(saved) : cloneAllMigrationsTestDb();
   if (!saved) {
     db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
@@ -59,7 +59,7 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
   let staged = "";
   // A terminal pane shows a submitted line as typed; an agent pane echoes a sent message under its prompt, as Claude does.
   const echo = (node: string, body: string) => (db.prepare("SELECT runtime FROM nodes WHERE id=?").get(node) as { runtime: string }).runtime === "terminal"
-    ? `${body}\n` : `${body.split("\n").map((row, i) => (i ? "  " : "❯ ") + row).join("\n")}\n`;
+    ? `${body}\n` : `${body.split("\n").map((row, i) => (i ? "  " : opts.draftDelivery && opts.runtime === "codex" ? "› " : "❯ ") + row).join("\n")}\n`;
   const tmux = new TmuxAdapter(async command => {
     if (command.includes("list-clients")) return hooks.clients?.() ?? "";
     if (command.includes("load-buffer")) await hooks.load?.();
@@ -87,9 +87,22 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
   vi.spyOn(tmux, "capturePaneContent").mockImplementation(async name => {
     const node = guard.target(name).nodeId; return bodies[node] == null ? null : history[node] + frame(bodies[node]!).screen;
   });
+  // With transport.draft_delivery set, the transport also reads the input box itself: the screen with its cursor.
+  if (opts.draftDelivery) {
+    const view = (body: string) => opts.runtime === "codex" ? codexViewport(body, 100, 40) : frame(body);
+    vi.spyOn(tmux, "captureComposerSnapshot").mockImplementation(async name => view(bodies[guard.target(name).nodeId] ?? ""));
+    vi.spyOn(tmux, "capturePaneContent").mockImplementation(async name => {
+      const node = guard.target(name).nodeId; return history[node] + view(bodies[node] ?? "").screen;
+    });
+    vi.spyOn(tmux, "getPaneCursorPosition").mockImplementation(async name => {
+      const node = guard.target(name).nodeId, { cursor } = view(bodies[node] ?? "");
+      return { ...cursor!, y: cursor!.y + history[node]!.split("\n").length - 1 };
+    });
+  }
   let at = Date.now();
   const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), outbox = new OutboxHandler(db);
   const transport = new SessionTransport({ db, tmuxAdapter: tmux, rigRepo, sessionRegistry, now: () => new Date(at), sleep: async ms => { await hooks.sleep?.(ms); },
+    ...(opts.draftDelivery ? { deliverOverDraft: () => opts.draftDelivery === "deliver" } : {}),
     eventBus: new EventBus(db), captureObserver: { record: input => { observations.push(input); } },
     agentActivityStore: { resolveSession: () => ({ rigId: "rig", nodeId: "a", sessionName: "worker@test" }), getLatestForNode: () => opts.idleHook === false ? null
       : ({ state: "idle", reason: "fixture idle hook", evidenceSource: "runtime_hook", sampledAt: new Date(at).toISOString(), evidence: null }) } as never });
@@ -3795,5 +3808,146 @@ describe("draft-held queue wake offers: the terminal's quiet window, a paused of
     expect(errors.map(e => (e as Error).message)).toEqual(["database is locked"]);
     reads = 0; at += 4_600; offer(); await settle();
     expect(deliverWakes).toHaveBeenCalledTimes(1);   // the try it made is offered once, as with a successful read
+  });
+});
+
+// transport.draft_delivery = refuse: a work notice that met a person's draft is owed until it arrives, however often it was
+// refused. The seat reads idle with the draft in its box (a framed Claude composer), so no activity change can be relied on.
+describe("a work notice refused for a draft (transport.draft_delivery = refuse)", () => {
+  /** Well past the offer's interval, so the real time a test takes between its steps never decides anything. */
+  const STEP_MS = 60_000;
+  async function refusedOnce(runtime = "claude-code") {
+    const f = fixture(undefined, { runtime, draftDelivery: "refuse", appendPaste: true });
+    f.bodies.a = "a person's draft";
+    const { qitemId } = await f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+    const wake = () => f.outbox.getById("wake-intent-" + qitemId)!.deliveryState;
+    await vi.waitFor(() => expect(wake()).toBe("failed"));
+    expect(f.repo.getById(qitemId)!.lastNudgeResult).toContain("(prompt_draft)");
+    const clock = { at: Date.now(), written: Math.floor(Date.now() / 1000) - 60 };
+    const sweeper = (repo = f.repo, state: () => "idle" | "running" | "needs_input" = () => "idle") => {
+      const structural = new SeatStructuralActivityService({ capturePaneContent: name => f.tmux.capturePaneContent(name, 20),
+        readAllSessionWindows: async () => new Map([["worker@test", { activity: clock.written, size: "80x24" }], ["sibling@test", { activity: clock.written, size: "80x24" }]]) },
+        () => new Date(clock.at));
+      const passes = vi.spyOn(repo, "retryDraftRefusedWakesOnIdle");
+      attachDraftHeldReoffer(structural, repo, state, { now: () => clock.at });
+      return { passes, sweep: async (times = 1) => {
+        for (let i = 0; i < times; i++) {
+          clock.at += STEP_MS;
+          await structural.pollAllRunningTmuxSeats(f.db);
+          await new Promise(resolve => setImmediate(resolve)); // the offer starts its pass
+          await Promise.all(passes.mock.results.map(r => r.value));
+          await new Promise(resolve => setImmediate(resolve)); // and records how it ended
+        }
+      } };
+    };
+    const arrived = () => f.submissions.filter(s => s.includes(qitemId));
+    return { f, qitemId, wake, clock, sweeper, arrived };
+  }
+  /** The person's own Enter or delete: the box empties and the pane is written to. */
+  const changed = (clock: { at: number; written: number }) => { clock.written = Math.floor(clock.at / 1000) + 1; };
+
+  it.each(["claude-code", "codex"])("refused twice, then the draft goes with no activity change: it arrives once (%s)", async runtime => {
+    const t = await refusedOnce(runtime);
+    await t.f.repo.retryPromptWakesOnClear("worker@test", "idle"); // the turn ended with the draft still there
+    expect(t.wake()).toBe("failed");
+    const { sweep } = t.sweeper();
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep();
+    // This fixture's Codex screen can't prove receipt, so there the wake ends unconfirmed; either way it isn't sent again.
+    expect(t.wake()).toBe(runtime === "codex" ? "indeterminate" : "delivered");
+    await sweep(3);
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("refused twice, then the draft is submitted and answered: it arrives once the seat is idle, not into the draft", async () => {
+    const t = await refusedOnce();
+    let state: "idle" | "running" = "idle";
+    await t.f.repo.retryPromptWakesOnClear("worker@test", "idle");
+    const { sweep } = t.sweeper(t.f.repo, () => state);
+    t.f.bodies.a = ""; changed(t.clock); state = "running";
+    await sweep(2);
+    expect(t.arrived()).toHaveLength(0);
+    state = "idle";
+    await sweep();
+    expect(t.wake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("a draft that stays is read twice, then only when the pane changes, and is never written to", async () => {
+    const t = await refusedOnce();
+    const { sweep, passes } = t.sweeper();
+    await sweep(6);
+    expect(passes).toHaveBeenCalledTimes(2);
+    changed(t.clock); // more typing
+    await sweep();
+    expect(passes).toHaveBeenCalledTimes(3);
+    expect(t.f.writes).toEqual([]);
+    expect(t.f.bodies.a).toBe("a person's draft");
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep();
+    expect(t.wake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("a draft cleared in the same second as the last read still counts as a change", async () => {
+    const t = await refusedOnce();
+    const { sweep } = t.sweeper();
+    await sweep();
+    t.clock.written = Math.floor((t.clock.at + STEP_MS) / 1000); // written in the second of the next read
+    await sweep(2);
+    t.f.bodies.a = ""; // and emptied in it too, so tmux reports the same time
+    await sweep(3);
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("a daemon restart between the refusals and the clear keeps it owed", async () => {
+    const t = await refusedOnce();
+    await t.sweeper().sweep(3);
+    const restarted = new QueueRepository(t.f.db, new EventBus(t.f.db), { transport: t.f.transport, loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    restarted.attachOutbox(t.f.outbox);
+    t.f.bodies.a = ""; // no pane change and no activity report since the restart
+    await t.sweeper(restarted).sweep();
+    expect(t.wake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("two refused notices: the first refusal ends the pass, and both arrive in order when the draft goes", async () => {
+    const t = await refusedOnce();
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    await vi.waitFor(() => expect(t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState).toBe("failed"));
+    const send = vi.spyOn(t.f.transport, "send");
+    const { sweep } = t.sweeper();
+    await sweep();
+    expect(send).toHaveBeenCalledTimes(1);
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep(2);
+    expect(t.f.submissions.map(s => [t.qitemId, second.qitemId].findIndex(id => s.includes(id)))).toEqual([0, 1]);
+  });
+
+  it("a claimed row, an approval prompt's refusal and a pending restore are left alone", async () => {
+    const t = await refusedOnce();
+    t.f.repo.claim({ qitemId: t.qitemId, destinationSession: "worker@test" });
+    t.f.bodies.a = "";
+    expect(t.f.repo.draftRefusedWakeSeats()).toEqual([]);
+    const other = await refusedOnce();
+    other.f.repo.recordNudgeAttempt(other.qitemId, "failed:Refused: 'worker@test' is at an interactive prompt (permission_prompt). No text was sent.");
+    expect(other.f.repo.draftRefusedWakeSeats()).toEqual([]);
+    const owed = await refusedOnce();
+    const repo = new QueueRepository(owed.f.db, new EventBus(owed.f.db), { transport: owed.f.transport, hasPendingPostCompactStage: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(owed.f.outbox);
+    owed.f.bodies.a = "";
+    expect(await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("paused");
+    expect([...t.f.submissions, ...other.f.submissions, ...owed.f.submissions]).toEqual([]);
+  });
+
+  it("with deliver, a notice still joins the draft at once and nothing is offered again", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "deliver", appendPaste: true });
+    f.bodies.a = "a person's draft";
+    const { qitemId } = await f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+    await vi.waitFor(() => expect(f.submissions).toHaveLength(1));
+    expect(f.submissions[0]).toContain("a person's draft");
+    expect(f.submissions[0]).toContain(qitemId);
+    expect(f.repo.draftRefusedWakeSeats()).toEqual([]);
   });
 });
