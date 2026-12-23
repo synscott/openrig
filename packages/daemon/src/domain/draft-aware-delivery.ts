@@ -137,6 +137,8 @@ export class DraftAwareDelivery {
       ? receipt.ids.map(id => this.outbox.getById(id)!)
       : [{ outboxId: receipt.ids[0]!, auditPointer: opts.auditPointer ?? null, destinationSession: session }];
     let recorded = false;
+    const custody = opts.queueWake && opts.retryAdmission && opts.committedOutboxIds
+      ? receipt.ids.map(id => this.db.prepare("SELECT outbox_id AS id, guard_binding AS binding, guard_delivery AS delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { id: string } | undefined) : [];
     // The outer activity check can already own a held row. Fresh activity receipts remain the outer layer's to settle.
     const claimed = opts.deliverNowOrNotAtAll ? receipt.ids.filter(id => opts.activityDeliveryClaims?.get(id) === "retained") : [];
     let quotaFull = false;
@@ -226,7 +228,11 @@ export class DraftAwareDelivery {
     }
     if (inputWritten) result = { ...result, sent: true };
     const preInputRefusal = PRE_INPUT_REFUSALS.has(result.reason ?? "");
-    const noWrite = !result.ok && !inputWritten && preInputRefusal;
+    // A refused wake's retry that was stopped before any input stays the queue's: it restores its entry, still owed, and
+    // this attempt's binding and receipt go. Held here, that wake would be on neither retry path, and could take older
+    // held messages' place.
+    const stoppedRetry = result.reason === HELD_RETRY_NOT_ADMITTED && !inputWritten && !!opts.queueWake && !!opts.retryAdmission;
+    const noWrite = !result.ok && !inputWritten && preInputRefusal && !stoppedRetry;
     // This request never enters held custody, even when a last-moment check refuses it. Keep the actual input phase:
     // a paste may already have happened, in which case this is an incomplete attempt rather than a cancellation.
     if (opts.deliverNowOrNotAtAll) {
@@ -246,6 +252,10 @@ export class DraftAwareDelivery {
           })();
         } catch { /* Left 'sending'; recover() settles it as uncertain, never as replayable. */ }
       }
+      return result;
+    }
+    if (stoppedRetry && opts.committedOutboxIds) {
+      for (const row of custody) if (row) this.db.prepare("UPDATE outbox_entries SET guard_binding=@binding, guard_delivery=@delivery WHERE outbox_id=@id AND delivery_state='sending'").run(row);
       return result;
     }
     // A queue wake held without a write is settled by its own row's state, whichever way it was held: refused at the write

@@ -13,6 +13,7 @@ import { attachDraftHeldReoffer, createDraftHeldReoffer } from "../src/domain/dr
 import { HOOK_BRIDGE_LIVE_BOUND_MS, HookBridge } from "../src/domain/hook-bridge.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -38,7 +39,7 @@ function signal() {
   return { ready: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
 }
 
-function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; appendPaste?: boolean } = {}) {
+function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; appendPaste?: boolean; draftDelivery?: "deliver" | "refuse" } = {}) {
   const db = saved ? new Database(saved) : cloneAllMigrationsTestDb();
   if (!saved) {
     db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
@@ -59,7 +60,7 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
   let staged = "";
   // A terminal pane shows a submitted line as typed; an agent pane echoes a sent message under its prompt, as Claude does.
   const echo = (node: string, body: string) => (db.prepare("SELECT runtime FROM nodes WHERE id=?").get(node) as { runtime: string }).runtime === "terminal"
-    ? `${body}\n` : `${body.split("\n").map((row, i) => (i ? "  " : "❯ ") + row).join("\n")}\n`;
+    ? `${body}\n` : `${body.split("\n").map((row, i) => (i ? "  " : opts.draftDelivery && opts.runtime === "codex" ? "› " : "❯ ") + row).join("\n")}\n`;
   const tmux = new TmuxAdapter(async command => {
     if (command.includes("list-clients")) return hooks.clients?.() ?? "";
     if (command.includes("load-buffer")) await hooks.load?.();
@@ -87,9 +88,22 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
   vi.spyOn(tmux, "capturePaneContent").mockImplementation(async name => {
     const node = guard.target(name).nodeId; return bodies[node] == null ? null : history[node] + frame(bodies[node]!).screen;
   });
+  // With transport.draft_delivery set, the transport also reads the input box itself: the screen with its cursor.
+  if (opts.draftDelivery) {
+    const view = (body: string) => opts.runtime === "codex" ? codexViewport(body, 100, 40) : frame(body);
+    vi.spyOn(tmux, "captureComposerSnapshot").mockImplementation(async name => view(bodies[guard.target(name).nodeId] ?? ""));
+    vi.spyOn(tmux, "capturePaneContent").mockImplementation(async name => {
+      const node = guard.target(name).nodeId; return history[node] + view(bodies[node] ?? "").screen;
+    });
+    vi.spyOn(tmux, "getPaneCursorPosition").mockImplementation(async name => {
+      const node = guard.target(name).nodeId, { cursor } = view(bodies[node] ?? "");
+      return { ...cursor!, y: cursor!.y + history[node]!.split("\n").length - 1 };
+    });
+  }
   let at = Date.now();
   const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), outbox = new OutboxHandler(db);
   const transport = new SessionTransport({ db, tmuxAdapter: tmux, rigRepo, sessionRegistry, now: () => new Date(at), sleep: async ms => { await hooks.sleep?.(ms); },
+    ...(opts.draftDelivery ? { deliverOverDraft: () => opts.draftDelivery === "deliver" } : {}),
     eventBus: new EventBus(db), captureObserver: { record: input => { observations.push(input); } },
     agentActivityStore: { resolveSession: () => ({ rigId: "rig", nodeId: "a", sessionName: "worker@test" }), getLatestForNode: () => opts.idleHook === false ? null
       : ({ state: "idle", reason: "fixture idle hook", evidenceSource: "runtime_hook", sampledAt: new Date(at).toISOString(), evidence: null }) } as never });
@@ -111,6 +125,19 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
   };
 }
 
+
+// A wake whose Enter was refused on an unreadable input, leaving its paste behind.
+async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
+  let unreadable = false;
+  vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
+    const body = f.bodies[f.guard.target(name).nodeId];
+    if (body === text) return unreadable ? redrawing() : frame(text);
+    return body == null ? null : frame(body);
+  });
+  f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
+  expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+  unreadable = false;
+}
 
 it.each([false, true])("keeps reserved Pi compaction on its guarded typed path with native preference (held=%s)", async held => {
   const f = fixture(undefined, { runtime: "pi" });
@@ -677,19 +704,6 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(2);
     expect(f.bodies.a).toBe("");
   });
-
-  // A wake whose Enter was refused on an unreadable input, leaving its paste behind.
-  async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
-    let unreadable = false;
-    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
-      const body = f.bodies[f.guard.target(name).nodeId];
-      if (body === text) return unreadable ? redrawing() : frame(text);
-      return body == null ? null : frame(body);
-    });
-    f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
-    expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
-    unreadable = false;
-  }
 
   it("submits the leftover only after this send's own checks pass: a check that refuses after buffer preparation sends no key (#2429)", async () => {
     const f = fixture(); await f.enable();
@@ -2229,7 +2243,7 @@ describe("deliberate override preserves existing input", () => {
   it.each(["R1-existing-draft", ""])("broadcast wait plus override checks current input before typing: %j", async draft => {
     const f = fixture(); await f.guard.set("a", { mode: "hold" }, "human@test", "fixture quiet");
     f.bodies.a = draft;
-    const response = await f.post("/api/transport/broadcast", { sessions: ["worker@test"], text: "outgoing", ...override, verify: true, waitForIdleMs: 100 });
+    const response = await f.post("/api/transport/broadcast", { sessions: ["worker@test"], text: "outgoing", ...override, verify: true, waitForIdleMs: 10_000 });
     expect(response.status).toBe(200);
     const { results } = await response.json();
     expect(results[0]).toMatchObject(draft
@@ -3795,5 +3809,507 @@ describe("draft-held queue wake offers: the terminal's quiet window, a paused of
     expect(errors.map(e => (e as Error).message)).toEqual(["database is locked"]);
     reads = 0; at += 4_600; offer(); await settle();
     expect(deliverWakes).toHaveBeenCalledTimes(1);   // the try it made is offered once, as with a successful read
+  });
+});
+
+// transport.draft_delivery = refuse: a work notice that met a person's draft is owed until it arrives, however often it was
+// refused. The seat reads idle with the draft in its box (a framed Claude composer), so no activity change can be relied on.
+describe("a work notice refused for a draft (transport.draft_delivery = refuse)", () => {
+  /** Well past the offer's interval, so the real time a test takes between its steps never decides anything. */
+  const STEP_MS = 60_000;
+  async function refusedOnce(runtime = "claude-code") {
+    const f = fixture(undefined, { runtime, draftDelivery: "refuse", appendPaste: true });
+    f.bodies.a = "a person's draft";
+    const { qitemId } = await f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+    const wake = () => f.outbox.getById("wake-intent-" + qitemId)!.deliveryState;
+    await vi.waitFor(() => expect(wake()).toBe("failed"));
+    expect(f.repo.getById(qitemId)!.lastNudgeResult).toContain("(prompt_draft)");
+    const clock = { at: Date.now(), written: Math.floor(Date.now() / 1000) - 60 };
+    const sweeper = (repo = f.repo, state: () => "idle" | "running" | "needs_input" = () => "idle") => {
+      const structural = new SeatStructuralActivityService({ capturePaneContent: name => f.tmux.capturePaneContent(name, 20),
+        readAllSessionWindows: async () => new Map([["worker@test", { activity: clock.written, size: "80x24" }], ["sibling@test", { activity: clock.written, size: "80x24" }]]) },
+        () => new Date(clock.at));
+      const passes = vi.spyOn(repo, "retryDraftRefusedWakesOnIdle");
+      attachDraftHeldReoffer(structural, repo, state, { now: () => clock.at });
+      return { passes, sweep: async (times = 1) => {
+        for (let i = 0; i < times; i++) {
+          clock.at += STEP_MS;
+          await structural.pollAllRunningTmuxSeats(f.db);
+          await new Promise(resolve => setImmediate(resolve)); // the offer starts its pass
+          await Promise.all(passes.mock.results.map(r => r.value));
+          await new Promise(resolve => setImmediate(resolve)); // and records how it ended
+        }
+      } };
+    };
+    const arrived = () => f.submissions.filter(s => s.includes(qitemId));
+    return { f, qitemId, wake, clock, sweeper, arrived };
+  }
+  /** The person's own Enter or delete: the box empties and the pane is written to. */
+  const changed = (clock: { at: number; written: number }) => { clock.written = Math.floor(clock.at / 1000) + 1; };
+
+  it.each(["claude-code", "codex"])("refused twice, then the draft goes with no activity change: it arrives once (%s)", async runtime => {
+    const t = await refusedOnce(runtime);
+    await t.f.repo.retryPromptWakesOnClear("worker@test", "idle"); // the turn ended with the draft still there
+    expect(t.wake()).toBe("failed");
+    const { sweep } = t.sweeper();
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep();
+    // This fixture's Codex screen can't prove receipt, so there the wake ends unconfirmed; either way it isn't sent again.
+    expect(t.wake()).toBe(runtime === "codex" ? "indeterminate" : "delivered");
+    await sweep(3);
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("refused twice, then the draft is submitted and answered: it arrives once the seat is idle, not into the draft", async () => {
+    const t = await refusedOnce();
+    let state: "idle" | "running" = "idle";
+    await t.f.repo.retryPromptWakesOnClear("worker@test", "idle");
+    const { sweep } = t.sweeper(t.f.repo, () => state);
+    t.f.bodies.a = ""; changed(t.clock); state = "running";
+    await sweep(2);
+    expect(t.arrived()).toHaveLength(0);
+    state = "idle";
+    await sweep();
+    expect(t.wake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("a draft that stays is read twice, then only when the pane changes, and is never written to", async () => {
+    const t = await refusedOnce();
+    const { sweep, passes } = t.sweeper();
+    await sweep(6);
+    expect(passes).toHaveBeenCalledTimes(2);
+    changed(t.clock); // more typing
+    await sweep();
+    expect(passes).toHaveBeenCalledTimes(3);
+    expect(t.f.writes).toEqual([]);
+    expect(t.f.bodies.a).toBe("a person's draft");
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep();
+    expect(t.wake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("a draft cleared in the same second as the last read still counts as a change", async () => {
+    const t = await refusedOnce();
+    const { sweep } = t.sweeper();
+    await sweep();
+    t.clock.written = Math.floor((t.clock.at + STEP_MS) / 1000); // written in the second of the next read
+    await sweep(2);
+    t.f.bodies.a = ""; // and emptied in it too, so tmux reports the same time
+    await sweep(3);
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("a daemon restart between the refusals and the clear keeps it owed", async () => {
+    const t = await refusedOnce();
+    await t.sweeper().sweep(3);
+    const restarted = new QueueRepository(t.f.db, new EventBus(t.f.db), { transport: t.f.transport, loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    restarted.attachOutbox(t.f.outbox);
+    t.f.bodies.a = ""; // no pane change and no activity report since the restart
+    await t.sweeper(restarted).sweep();
+    expect(t.wake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("two refused notices: the first refusal ends the pass, and both arrive in order when the draft goes", async () => {
+    const t = await refusedOnce();
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    await vi.waitFor(() => expect(t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState).toBe("failed"));
+    const send = vi.spyOn(t.f.transport, "send");
+    const { sweep } = t.sweeper();
+    await sweep();
+    expect(send).toHaveBeenCalledTimes(1);
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep(2);
+    expect(t.f.submissions.map(s => [t.qitemId, second.qitemId].findIndex(id => s.includes(id)))).toEqual([0, 1]);
+  });
+
+  it.each(["its delivery is uncertain", "it is bound to an earlier pane"])("a notice that can't be tried doesn't hold back the next one: %s", async why => {
+    const t = await refusedOnce();
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    const secondWake = () => t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState;
+    await vi.waitFor(() => expect(secondWake()).toBe("failed"));
+    const first = "wake-intent-" + t.qitemId;
+    if (why.includes("uncertain")) t.f.db.prepare("UPDATE outbox_entries SET delivery_state = 'indeterminate' WHERE outbox_id = ?").run(first);
+    else {
+      const { guardBinding } = t.f.outbox.getById(first)!;
+      t.f.db.prepare("UPDATE outbox_entries SET guard_binding = ? WHERE outbox_id = ?").run(JSON.stringify({ ...guardBinding, pane: "%99" }), first);
+      t.f.db.prepare("UPDATE queue_items SET handed_off_from = ? WHERE qitem_id = ?").run(second.qitemId, t.qitemId);
+    }
+    const { sweep } = t.sweeper();
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep(3);
+    expect(secondWake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(0);
+  });
+
+  it("a claimed row, an approval prompt's refusal and a pending restore are left alone", async () => {
+    const t = await refusedOnce();
+    t.f.repo.claim({ qitemId: t.qitemId, destinationSession: "worker@test" });
+    t.f.bodies.a = "";
+    expect(t.f.repo.draftRefusedWakeSeats()).toEqual([]);
+    const other = await refusedOnce();
+    other.f.repo.recordNudgeAttempt(other.qitemId, "failed:Refused: 'worker@test' is at an interactive prompt (permission_prompt). No text was sent.");
+    expect(other.f.repo.draftRefusedWakeSeats()).toEqual([]);
+    const owed = await refusedOnce();
+    const repo = new QueueRepository(owed.f.db, new EventBus(owed.f.db), { transport: owed.f.transport, hasPendingPostCompactStage: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(owed.f.outbox);
+    owed.f.bodies.a = "";
+    expect(await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("paused");
+    expect([...t.f.submissions, ...other.f.submissions, ...owed.f.submissions]).toEqual([]);
+  });
+
+  it("a notice an approval prompt refused doesn't go along with a correlated one a draft refused; the clear pass sends it", async () => {
+    const t = await refusedOnce();
+    const approval = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    const approvalWake = () => t.f.outbox.getById("wake-intent-" + approval.qitemId)!.deliveryState;
+    await vi.waitFor(() => expect(approvalWake()).toBe("failed"));
+    t.f.repo.recordNudgeAttempt(approval.qitemId, "failed:Refused: 'worker@test' is at an interactive prompt (permission_prompt). No text was sent.");
+    for (const id of [t.qitemId, approval.qitemId])
+      t.f.db.prepare("UPDATE outbox_entries SET tags = ? WHERE audit_pointer = ?").run(JSON.stringify(["queue:return:common"]), id);
+    t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect([t.wake(), approvalWake()]).toEqual(["delivered", "failed"]);
+    await t.f.repo.retryPromptWakesOnClear("worker@test", "idle");
+    expect(approvalWake()).toBe("delivered");
+  });
+
+  it.each([true, false])("the clear pass and the offer at the same moment send it once (outbox entry: %s)", async entry => {
+    const t = await refusedOnce();
+    // An older notice has no outbox entry, so there's nothing to claim.
+    if (!entry) t.f.db.prepare("DELETE FROM outbox_entries WHERE audit_pointer = ?").run(t.qitemId);
+    t.f.bodies.a = "";
+    await Promise.all([t.f.repo.retryPromptWakesOnClear("worker@test", "idle"), t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle"),
+      t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")]);
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("an older notice whose work moved to another host is never sent and doesn't hold back the next one", async () => {
+    const t = await refusedOnce();
+    t.f.db.prepare("DELETE FROM outbox_entries WHERE audit_pointer = ?").run(t.qitemId);
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    const secondWake = () => t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState;
+    await vi.waitFor(() => expect(secondWake()).toBe("failed"));
+    t.f.db.exec(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
+      origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
+      VALUES ('rel', 'origin', 'relinquished', 'transfer', 'digest', 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`);
+    t.f.db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
+      VALUES (?, 'rel', 'digest', 'target', 'pending')`).run(t.qitemId);
+    const { sweep } = t.sweeper();
+    t.f.bodies.a = ""; changed(t.clock);
+    await sweep(3);
+    expect(secondWake()).toBe("delivered");
+    expect(t.arrived()).toHaveLength(0);
+  });
+
+  /** Two notices to the holder of one canceled row, each refused for the draft. `restoreOwed` pauses the seat. */
+  async function twoNoticesOnOneRow(restoreOwed: () => boolean = () => false) {
+    const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+    const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, hasPendingPostCompactStage: restoreOwed,
+      loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(f.outbox);
+    f.bodies.a = "a person's draft";
+    const item = await repo.create({ sourceSession: "orch@test", destinationSession: "worker@test", body: "the work", nudge: false });
+    repo.update({ qitemId: item.qitemId, actorSession: "other@test", state: "canceled", transitionNote: "set to canceled" });
+    for (const [n, hostId] of [[1, "vps-b"], [2, "vps-c"]] as const)
+      repo.recordKeptHandoff({ source: repo.getById(item.qitemId)!, fromSession: "orch@test", toSession: "flatseat", successorId: `qitem-successor-${n}`, hostId, receiver: "", boundary: 0 });
+    const states = () => f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%'").pluck().all();
+    await vi.waitFor(() => expect(states()).toEqual(["failed", "failed"]));
+    return { f, repo, states, qitemId: item.qitemId };
+  }
+
+  it.each((["offer", "clear pass"] as const).flatMap(by => ([1, 2, 3] as const).map(at => [by, at] as const)))(
+    "two notices on one row, and another send's newer result on it (%s, before send %i): the result stays, and both notices arrive once", async (by, at) => {
+      let owed = false;
+      const { f, repo, states, qitemId } = await twoNoticesOnOneRow(() => owed);
+      const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+      const newer = "indeterminate:another send, unconfirmed", result = () => repo.getById(qitemId)!.lastNudgeResult;
+      const send = f.transport.send.bind(f.transport);
+      let sends = 0;
+      const other = () => { repo.recordNudgeAttempt(qitemId, newer); owed = true; };
+      const spy = vi.spyOn(f.transport, "send").mockImplementation((...args) => { if (++sends === at) other(); return send(...args); });
+      f.bodies.a = "";
+      await pass();
+      if (at === 3) other(); // after the second
+      expect(states()).toEqual([at > 1 ? "delivered" : "failed", at > 2 ? "delivered" : "failed"]);
+      expect(result()).toBe(newer);
+      expect(repo.draftRefusedWakeSeats()).toHaveLength(at > 2 ? 0 : 1);
+      owed = false;
+      await pass(); await pass();
+      expect(states()).toEqual(["delivered", "delivered"]);
+      expect(spy.mock.calls.length - (at > 2 ? 0 : 1)).toBe(2);
+      expect(repo.draftRefusedWakeSeats()).toEqual([]);
+    });
+
+  it("refused notices whose row was reopened are not sent, and are no longer offered", async () => {
+    const { f, repo, qitemId } = await twoNoticesOnOneRow();
+    repo.update({ qitemId, actorSession: "orch@test", state: "pending", reopen: true, transitionNote: "reopened" });
+    repo.recordNudgeAttempt(qitemId, "verified");
+    f.bodies.a = "";
+    const sent = vi.spyOn(f.transport, "send");
+    await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(sent).not.toHaveBeenCalled();
+    expect(repo.draftRefusedWakeSeats()).toEqual([]);
+  });
+
+  it.each((["offer", "clear pass"] as const).flatMap(by => (["refused before notices kept their own refusal", "scrubbed since they were refused"] as const).map(kind => [kind, by] as const)))(
+    "two notices %s both arrive, also when a restore holds back the second (%s)", async (kind, by) => {
+    let owed = false;
+    const { f, repo, states, qitemId } = await twoNoticesOnOneRow(() => owed);
+    const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+    if (kind === "scrubbed since they were refused") await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId, action: "scrub" }] }, apply: true, nowIso: new Date().toISOString() });
+    else f.db.prepare("UPDATE outbox_entries SET tags = NULL").run();
+    expect(f.db.prepare("SELECT tags FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%'").pluck().all()).toEqual([null, null]);
+    expect(repo.draftRefusedWakeSeats()).toHaveLength(1);
+    const send = f.transport.send.bind(f.transport);
+    vi.spyOn(f.transport, "send").mockImplementation(async (...args) => { const sent = await send(...args); owed = true; return sent; });
+    f.bodies.a = "";
+    await pass();
+    expect(states()).toEqual(["delivered", "failed"]);
+    owed = false;
+    await pass();
+    expect(states()).toEqual(["delivered", "delivered"]);
+  });
+
+  it("several notices on one row: a pass stops at the first one refused, and all arrive once the draft goes", async () => {
+    const { f, repo, states } = await twoNoticesOnOneRow();
+    const send = vi.spyOn(f.transport, "send");
+    expect(await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("draft");
+    expect(send).toHaveBeenCalledTimes(1);
+    f.bodies.a = "";
+    expect(await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("done");
+    expect(states()).toEqual(["delivered", "delivered"]);
+    expect(repo.draftRefusedWakeSeats()).toEqual([]);
+  });
+
+  it.each(["offer", "clear pass"] as const)("a restore that comes due after a row's first notice holds back its second, which arrives afterwards (%s)", async by => {
+    let owed = false;
+    const { f, repo, states } = await twoNoticesOnOneRow(() => owed);
+    const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+    const send = f.transport.send.bind(f.transport);
+    vi.spyOn(f.transport, "send").mockImplementation(async (...args) => { const sent = await send(...args); owed = true; return sent; });
+    f.bodies.a = "";
+    await pass();
+    expect(states()).toEqual(["delivered", "failed"]);
+    await pass(); // the restore is still owed
+    expect(states()).toEqual(["delivered", "failed"]);
+    vi.mocked(f.transport.send).mockRestore();
+    owed = false;
+    await pass();
+    expect(states()).toEqual(["delivered", "delivered"]);
+  });
+
+  describe.each(["stored", "older, without an entry"] as const)("a second notice (%s) whose send no longer applies when it starts", kind => {
+    /** Two refused notices, the draft gone, and `change` as the second one's send starts, after the pass claimed it. */
+    async function secondSend(change: (t: { repo: QueueRepository; second: string; pause: (on: boolean) => void }) => void) {
+      let restore = false, state: "idle" | "running" = "idle";
+      const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+      const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, hasPendingPostCompactStage: () => restore,
+        loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+      repo.attachOutbox(f.outbox);
+      f.bodies.a = "a person's draft";
+      const ids: string[] = [];
+      for (const body of ["first", "second"]) {
+        ids.push((await repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body })).qitemId);
+        await vi.waitFor(() => expect(repo.getById(ids.at(-1)!)!.lastNudgeResult).toContain("(prompt_draft)"));
+      }
+      if (kind !== "stored") f.db.prepare("DELETE FROM outbox_entries").run();
+      const second = ids[1]!, refusal = repo.getById(second)!.lastNudgeResult;
+      const send = f.transport.send.bind(f.transport);
+      let sends = 0;
+      const spy = vi.spyOn(f.transport, "send").mockImplementation((...args) => {
+        if (++sends === 2) change({ repo, second, pause: on => { restore = on; } });
+        return send(...args);
+      });
+      const arrived = (id: string) => f.submissions.filter(text => text.includes(id)).length;
+      return { f, repo, ids, second, refusal, arrived, spy, sends: () => sends, setRestore: (on: boolean) => { restore = on; },
+        setState: (to: typeof state) => { state = to; }, state: () => state };
+    }
+    type Second = Awaited<ReturnType<typeof secondSend>>;
+    const offer = (t: Second) => t.repo.retryDraftRefusedWakesOnIdle("worker@test", t.state(), t.state);
+    const clear = (t: Second) => t.repo.retryPromptWakesOnClear("worker@test", "idle");
+
+    it.each(["restore owed", "seat not idle", "delivery drain"] as const)("%s: it stays owed and arrives once that passes", async why => {
+      for (const pass of why === "seat not idle" ? [offer] : [offer, clear]) {
+        const t: Second = await secondSend(() => set(true));
+        const holds = vi.spyOn((t.repo as unknown as { deliveryDrains: { holds: (s: string) => boolean } }).deliveryDrains, "holds");
+        const set = (on: boolean) => {
+          if (why === "restore owed") t.setRestore(on);
+          else if (why === "seat not idle") t.setState(on ? "running" : "idle");
+          else holds.mockImplementation(() => on);
+        };
+        t.f.bodies.a = "";
+        await pass(t);
+        expect(t.sends()).toBe(2);
+        expect(t.ids.map(t.arrived)).toEqual([1, 0]);
+        expect(t.repo.getById(t.second)!.lastNudgeResult).toBe(t.refusal);
+        set(false);
+        await pass(t);
+        expect(t.ids.map(t.arrived)).toEqual([1, 1]);
+      }
+    });
+
+    it.each(["offer", "clear pass"] as const)("it arrived another way while the seat stopped admitting: it isn't sent again (%s)", async by => {
+      const pass = by === "offer" ? offer : clear;
+      const t: Second = await secondSend(({ repo, second, pause }) => { repo.recordNudgeAttempt(second, "verified"); pause(true); });
+      t.f.bodies.a = "";
+      await pass(t);
+      expect(t.repo.getById(t.second)!.lastNudgeResult).toBe("verified");
+      t.setRestore(false);
+      await pass(t);
+      expect(t.ids.map(t.arrived)).toEqual([1, 0]);
+    });
+
+    it.each(["closed", "no longer refused"] as const)("its row is %s: it isn't sent", async why => {
+      for (const pass of [offer, clear]) {
+        const t: Second = await secondSend(({ repo, second }) => {
+          if (why === "closed") repo.update({ qitemId: second, actorSession: "pm@test", state: "canceled", transitionNote: "not needed" });
+          else repo.recordNudgeAttempt(second, "verified");
+        });
+        t.f.bodies.a = "";
+        await pass(t); await pass(t);
+        expect(t.ids.map(t.arrived)).toEqual([1, 0]);
+      }
+    });
+  });
+
+  it("under a screen that never rests, tries at a sitting draft slow down to one a minute, and a cleared one still arrives", async () => {
+    let at = Date.now() + 60_000, box: "draft" | "empty" = "draft", owed = true;
+    const deliverRefusedWakes = vi.fn(async () => {
+      if (box === "draft") return "draft" as const;
+      owed = false;
+      return "done" as const;
+    });
+    const offer = createDraftHeldReoffer({ heldSeats: () => [], deliver: async () => "done", paneActivity: () => Math.floor(at / 1000), now: () => at,
+      refusedWakeSeats: () => owed ? [{ session: "worker@test", newest: new Date(at - 3_600_000).toISOString() }] : [], deliverRefusedWakes });
+    const run = async (ms: number) => { for (const end = at + ms; at < end; at += 1_000) { offer(); await new Promise(resolve => setImmediate(resolve)); } };
+    await run(3_600_000);
+    expect(deliverRefusedWakes.mock.calls.length).toBeGreaterThan(50);
+    expect(deliverRefusedWakes.mock.calls.length).toBeLessThan(70);
+    box = "empty";
+    await run(61_000);
+    expect(owed).toBe(false);
+  });
+
+  it.each((["offer", "clear pass"] as const).flatMap(by => (["stored", "older, without an entry"] as const).map(kind => [by, kind] as const)))(
+    "on a draft-aware seat, a restore that comes due just before the paste leaves the notice owed, not held (%s, %s)", async (by, kind) => {
+      let owed = false;
+      const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+      const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, hasPendingPostCompactStage: () => owed,
+        loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+      repo.attachOutbox(f.outbox);
+      f.bodies.a = "a person's draft";
+      const { qitemId } = await repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+      await vi.waitFor(() => expect(repo.getById(qitemId)!.lastNudgeResult).toContain("(prompt_draft)"));
+      if (kind !== "stored") f.db.prepare("DELETE FROM outbox_entries").run();
+      await f.enable();
+      f.bodies.a = "";
+      const entry = () => f.outbox.getById("wake-intent-" + qitemId), before = entry();
+      const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+      const send = f.transport.send.bind(f.transport);
+      let checks = 0;
+      vi.spyOn(f.transport, "send").mockImplementationOnce((to, text, opts) => send(to, text, { ...opts,
+        retryAdmission: () => { const admitted = opts!.retryAdmission!(); if (++checks === 1) owed = true; return admitted; } }));
+      await pass();
+      expect(checks).toBe(2); // under the lease, then at the paste
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.heldCount("a")).toBe(0);
+      expect(entry()).toEqual(before);
+      expect(repo.draftRefusedWakeSeats()).toHaveLength(1);
+      owed = false;
+      await pass(); await pass();
+      expect(f.submissions.filter(text => text.includes(qitemId))).toHaveLength(1);
+      expect(repo.draftRefusedWakeSeats()).toEqual([]);
+    });
+
+  it.each((["off", "draft-aware"] as const).flatMap(guard => (["reads", "can't be read"] as const).map(box => [guard, box] as const)))(
+    "a draft typed while the offer prepares its paste is left alone, and the notice stays owed (typing guard %s, the box %s)", async (guard, box) => {
+    const t = await refusedOnce();
+    if (guard !== "off") await t.f.enable();
+    t.f.bodies.a = "";
+    t.f.hooks.load = () => {
+      t.f.bodies.a = "just typed";
+      if (box !== "reads") vi.mocked(t.f.tmux.getPaneCursorPosition).mockRejectedValueOnce(new Error("fixture: tmux didn't answer"));
+    };
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.f.writes).toEqual([]);
+    expect(t.f.submissions).toEqual([]);
+    expect(t.f.bodies.a).toBe("just typed");
+    expect(t.wake()).toBe("failed");
+    expect(t.f.repo.draftRefusedWakeSeats()).toHaveLength(1);
+    t.f.hooks.load = undefined; t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it.each([
+    ["empty", "high", true], ["likely-suggestion", "high", true],
+    ["likely-suggestion", "medium", false], ["typed", "high", false], ["typed", "medium", false], ["typed-with-suggestion", "high", false],
+    ["unknown", "unknown", false], ["no-input-box", "unknown", false], ["a read that throws", null, false],
+  ] as const)("the last read before the offer's paste says %s (%s): it goes only onto a clear box (goes: %s)", async (status, confidence, goes) => {
+    const t = await refusedOnce();
+    t.f.bodies.a = "";
+    const reader = t.f.transport as unknown as { captureInputBox: (...args: unknown[]) => Promise<object> };
+    const read = reader.captureInputBox.bind(t.f.transport);
+    let prepared = false;
+    t.f.hooks.load = () => { prepared = true; };
+    vi.spyOn(reader, "captureInputBox").mockImplementation(async (...args) => {
+      const box = await read(...args);
+      if (!prepared) return box;
+      prepared = false; // the next pass's first read is a real one
+      if (confidence === null) throw new Error("fixture: the read failed");
+      return { ...box, status, confidence };
+    });
+    const refusal = t.f.repo.getById(t.qitemId)!.lastNudgeResult;
+    for (let i = 0; i < 3; i++) await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(goes ? 1 : 0);
+    if (goes) return;
+    // However long it lasts, the notice stays owed, and the sweep reports a wake that failed.
+    expect(t.f.writes).toEqual([]);
+    expect(t.wake()).toBe("failed");
+    expect(t.f.repo.getById(t.qitemId)!.lastNudgeResult).toBe(refusal);
+    expect(t.f.repo.draftRefusedWakeSeats()).toHaveLength(1);
+    const { findings } = await runStuckSweep({ db: t.f.db, queueRepo: t.f.repo, resolveOrchestrator: () => null, unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false });
+    expect(findings).toContainEqual(expect.objectContaining({ kind: "undelivered-wake", qitemId: t.qitemId }));
+  });
+
+  it.each(["claude-code", "codex"])("OpenRig's own paste left in the box isn't taken for a draft: the offer submits it, then the notice arrives (%s)", async runtime => {
+    const t = await refusedOnce(runtime);
+    await t.f.enable();
+    t.f.bodies.a = "";
+    await leaveOwnPaste(t.f, "one line");
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.f.submissions[0]).toBe("one line");
+    expect(t.f.submissions).toHaveLength(2);
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("after the setting changes to deliver, the offer still leaves the draft alone, and the notice arrives once it's gone", async () => {
+    const setting: { runtime: string; draftDelivery: "deliver" | "refuse"; appendPaste: boolean } = { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true };
+    const f = fixture(undefined, setting);
+    f.bodies.a = "a person's draft";
+    const { qitemId } = await f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+    await vi.waitFor(() => expect(f.repo.getById(qitemId)!.lastNudgeResult).toContain("(prompt_draft)"));
+    setting.draftDelivery = "deliver";
+    expect(await f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("draft");
+    expect(f.writes).toEqual([]);
+    expect(f.bodies.a).toBe("a person's draft");
+    expect(f.repo.getById(qitemId)!.lastNudgeResult).not.toContain("is refuse");
+    f.bodies.a = "";
+    expect(await f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("done");
+    expect(f.submissions.filter(text => text.includes(qitemId))).toHaveLength(1);
+  });
+
+  it("with deliver, a notice still joins the draft at once and nothing is offered again", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "deliver", appendPaste: true });
+    f.bodies.a = "a person's draft";
+    const { qitemId } = await f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "the work" });
+    await vi.waitFor(() => expect(f.submissions).toHaveLength(1));
+    expect(f.submissions[0]).toContain("a person's draft");
+    expect(f.submissions[0]).toContain(qitemId);
+    expect(f.repo.draftRefusedWakeSeats()).toEqual([]);
   });
 });

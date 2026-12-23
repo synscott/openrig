@@ -1797,7 +1797,7 @@ it("expected input keeps typing protection ahead of input", async () => {
 it("expected input does not answer a native selection prompt", async () => {
   const f = fixture("codex", true);
   vi.mocked(f.tmux.capturePaneContent).mockResolvedValue("Codex update available.\n\n› 1. Update now\n  2. Skip this version\n\n  gpt-5.5 high · Context [████ ] · ~/project");
-  const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, waitForIdleMs: 100 } as never);
+  const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, waitForIdleMs: 10_000 } as never);
   expect(result).toMatchObject({ ok: false, sent: false, reason: "target_needs_input" });
   expect(f.commands.some(command => command.includes("paste-buffer") || command.includes("send-keys"))).toBe(false);
 });

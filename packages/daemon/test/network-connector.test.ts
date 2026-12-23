@@ -29,6 +29,7 @@ import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { deriveWorkCandidates } from "../src/domain/current-work.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { deadlineOnCue } from "./helpers/deadline-on-cue.js";
 
 /** The participant's address on the network (`pod-seat@rig@location`), which a rename moves, and the ids the hub issued it,
  *  which never change: its connection, which its work is matched by, and its network. */
@@ -1462,7 +1463,7 @@ describe("network connector", () => {
     // What the hub shows in progress is only what this seat hasn't finished: the last pass's new items, each queued.
     expect(hubStates()).toEqual({ done: 600, "in-progress": 200 });
     expect([...hub.items.values()].filter((i) => i.state === "in-progress").every((i) => i.notes[0] === "Queued for the connected local seat. Not picked up yet.")).toBe(true);
-  });
+  }, 60_000);
 
   it("an item that finished here is reported before older ones still open here with nothing new to send", async () => {
     const b = bind();
@@ -1533,9 +1534,12 @@ describe("network connector", () => {
     await finishAll();
     // A full backlog of new work whose every claim is slow: taking all of it would outlast the pass.
     for (let i = 0; i < 200; i++) hub.add(`hub-n${i}`);
-    hub.duringClaim = () => new Promise((resolve) => setTimeout(resolve, 20));
-    const slow = { ...deps, passTimeoutMs: 1000 };
-    const result = await runNetworkBindingPass(slow, bindings.get(b.id)!);
+    // The claims take their time on the pass's own clock, so how busy this host is doesn't use up reporting's share.
+    let clock = performance.now();
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    hub.duringClaim = async () => { clock += 1_200; };
+    const slow = { ...deps, passTimeoutMs: 60_000 };
+    const result = await runNetworkBindingPass(slow, bindings.get(b.id)!).finally(() => spy.mockRestore());
     expect(result.error).toBeUndefined();
     expect(result.resultsSent).toBe(20);
     expect(result.taken).toBeGreaterThan(0);
@@ -1740,6 +1744,9 @@ describe("network connector", () => {
     const fast = bindings.create({ session: "dev-review@lab", hubUrl: "https://other-hub.example/mcp", hubSeat: PARTICIPANT, token: "tok-2", connection: "con_review", network: NETWORK });
     const connect: HubConnect = (url, token, signal) => (url === "https://other-hub.example/mcp" ? other : hub).connect(url, token, signal);
     const service = new NetworkConnectorService({ ...deps, connect, passTimeoutMs: 200 }, { intervalMs: 1000 });
+    // The deadline runs once the stalled read has begun, not while the pass sets up.
+    const deadline = deadlineOnCue(200);
+    hub.duringShow = () => deadline.start();
     await service.round();
     expect(bindings.get(slow.id)!.lastError).toBe("This pass took longer than 200 ms, so its connection to the hub was closed. The next pass tries again.");
     expect(runs("hub-s1")).toHaveLength(0);

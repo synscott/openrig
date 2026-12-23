@@ -641,7 +641,9 @@ current transport result; an unknown write is not proof that nothing arrived.
 The transport still protects approval/question prompts and recipient identity. Under the default
 `transport.draft_delivery` (`deliver`), an ordinary send or work notice that meets a person's draft at a Claude Code or
 Codex prompt is pasted into it and the combined input is submitted, unless the seat's typing guard holds input
-(`draft-aware`, `openrig-urgent`, `urgent-only`, `queue-only` or `hold`). With `refuse`, a draft refuses the send. Scheduler timing,
+(`draft-aware`, `openrig-urgent`, `urgent-only`, `queue-only` or `hold`). With `refuse`, a draft refuses the send. A refused work
+notice stays owed: OpenRig offers it again while the seat is idle, waits for the screen to change once two tries have met
+the draft, and types it when the input box is empty. A refused ordinary send isn't repeated; its sender was told. Scheduler timing,
 current parked-row eligibility and stop checks still apply. This changes message retries, not the idempotence of
 structured continuity actions such as creating a cutover baton.
 

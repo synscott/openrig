@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { commandsOf, ControlReplies, markOwnRows, ownRowTag, supportsControlMode, tmuxControlExec, withoutOwnRows } from "../src/adapters/tmux-control.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { deadlineOnCue } from "./helpers/deadline-on-cue.js";
 
 /** Replies expected for three commands; an answer says `overflow` only when its output went past the bound. */
 function replies(maxBytes?: number): { replies: ControlReplies; answers: Array<{ ok: boolean; lines: string[]; overflow?: true }>; attached: () => boolean } {
@@ -435,12 +436,17 @@ describe("tmuxControlExec", () => {
   it("keeps a client whose line moves: each reply restarts the wait of the command behind it", async () => {
     const client = fakeClient();
     const { spawned, fallback } = fakeSpawned();
-    const exec = tmuxControlExec(fallback, { spawnClient: () => client.child, replyTimeoutMs: 200 });
+    // The exec's clock moves only by the steps below; its timers start once all three commands are written.
+    let clock = 0;
+    const deadline = deadlineOnCue(200);
+    const exec = tmuxControlExec(fallback, { spawnClient: () => client.child, replyTimeoutMs: 200, now: () => clock });
 
     const reads = [1, 2, 3].map((n) => exec(["tmux", "display-message", "-p", "-t", "=seat@rig:", `r${n}`]));
-    await vi.waitFor(() => expect(client.written).toHaveLength(3), { interval: 5 });
+    try { await vi.waitFor(() => expect(client.written).toHaveLength(3), { interval: 5 }); }
+    finally { deadline.release(); }
     // 360 ms in all, each reply within 120 ms of the one before.
     for (const n of [1, 2, 3]) {
+      clock += 120;
       await new Promise((resolve) => setTimeout(resolve, 120));
       client.answer(`r${n}`);
     }

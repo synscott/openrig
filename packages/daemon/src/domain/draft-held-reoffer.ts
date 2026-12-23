@@ -8,7 +8,10 @@ export function attachDraftHeldReoffer(
   repo: { draftHeldSeats(): Array<{ session: string; newest: string }>;
     deliverDraftHeldMessagesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
     draftHeldWakeSeats(): Array<{ session: string; lastTry: string }>;
-    retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> },
+    retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
+    draftRefusedWakeSeats(): Array<{ session: string; newest: string }>;
+    retryDraftRefusedWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined,
+      currentState?: () => AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> },
   stateOf: (sessionName: string) => AgentActivity["state"] | undefined,
   opts: Pick<DraftHeldReofferDeps, "now" | "intervalMs" | "onError" | "quietUntil"> = {},
 ): void {
@@ -18,12 +21,18 @@ export function attachDraftHeldReoffer(
     paneActivity: sessionName => structural.paneActivity(sessionName),
     heldWakeSeats: () => repo.draftHeldWakeSeats(),
     deliverWakes: sessionName => repo.retryDraftHeldWakesOnIdle(sessionName, stateOf(sessionName)),
+    refusedWakeSeats: () => repo.draftRefusedWakeSeats(),
+    deliverRefusedWakes: sessionName => repo.retryDraftRefusedWakesOnIdle(sessionName, stateOf(sessionName), () => stateOf(sessionName)),
   }));
 }
 
 /** The shortest wait before a held message is offered again after a try that left it held: the guard's quiet window for
  *  recent client activity (3 s), tmux's whole-second activity time (up to 999 ms) and its paste settle (300 ms). */
 export const DRAFT_HELD_REOFFER_MS = 4_500;
+
+/** The longest wait between tries of a wake that keeps meeting a draft: about 60 an hour at most, and at most this long
+ *  after a draft is deleted under a screen that never rests. */
+export const REFUSED_REOFFER_MAX_MS = 60_000;
 
 export interface DraftHeldReofferDeps {
   /** Seats with draft-held messages, with each one's newest dispatch time (OutboxHandler.draftHeldSeats). */
@@ -38,6 +47,11 @@ export interface DraftHeldReofferDeps {
   heldWakeSeats?: () => Array<{ session: string; lastTry: string }>;
   /** One draft-held wake pass for the seat (QueueRepository.retryDraftHeldWakesOnIdle). */
   deliverWakes?: (session: string) => Promise<DraftHeldPassEnd>;
+  /** Seats with a wake refused for a draft under `transport.draft_delivery` = refuse, with the newest try's time
+   *  (QueueRepository.draftRefusedWakeSeats). */
+  refusedWakeSeats?: () => Array<{ session: string; newest: string }>;
+  /** One pass over the seat's refused wakes (QueueRepository.retryDraftRefusedWakesOnIdle). */
+  deliverRefusedWakes?: (session: string) => Promise<DraftHeldPassEnd>;
   /** When the guard's recent-client-activity window for the seat ends, epoch ms (SeatDeliveryGuard.inputQuietUntil); null
    *  with no writable client, undefined when unknown. */
   quietUntil?: (session: string) => Promise<number | null | undefined>;
@@ -114,8 +128,46 @@ export function createDraftHeldReoffer(deps: DraftHeldReofferDeps): () => void {
         .finally(() => wakesRunning.delete(session));
     }
   };
+  // Wakes the draft refused outright (transport.draft_delivery = refuse) follow the messages' rule, with no cap: a draft
+  // can sit for hours, and the wake is still owed when it's gone. Each try is one read of the input box. After two that met
+  // the draft, the seat waits for its pane to change, which clearing or submitting a draft always does. A status line that
+  // keeps repainting changes it too, so each further try that meets the draft doubles the wait, up to a minute; a seat seen
+  // at work since then starts afresh.
+  const refusedOffers = new Map<string, Omit<Offer, "newest"> & { tries: number }>();
+  const refusedWait = (tries: number) => Math.min(interval * 2 ** Math.max(0, tries - 2), Math.max(interval, REFUSED_REOFFER_MAX_MS));
+  const refusedRunning = new Set<string>();
+  const offerRefusedWakes = () => {
+    const { refusedWakeSeats, deliverRefusedWakes } = deps;
+    if (!refusedWakeSeats || !deliverRefusedWakes) return;
+    let seats: Array<{ session: string; newest: string }>;
+    try { seats = refusedWakeSeats(); } catch (error) { deps.onError?.(error); return; }
+    const refused = new Set(seats.map(seat => seat.session));
+    for (const session of Array.from(refusedOffers.keys())) if (!refused.has(session)) refusedOffers.delete(session);
+    for (const { session, newest } of seats) {
+      const last = refusedOffers.get(session);
+      if (refusedRunning.has(session) || now() - Math.max(last?.at ?? 0, Date.parse(newest) || 0) < refusedWait(last?.tries ?? 0)) continue;
+      const pane = deps.paneActivity(session);
+      // tmux gives whole seconds, so a pane last written in the second of that try may have changed after it.
+      const samePane = pane !== undefined && pane === last?.pane && (pane + 1) * 1_000 <= last.at;
+      if (last?.end === "draft" && last.drafts >= 2 && samePane) continue;
+      refusedRunning.add(session);
+      const offer = async () => {
+        // While a person is typing at the seat's terminal the box isn't settled: wait, without a try.
+        const until = deps.quietUntil ? await deps.quietUntil(session).catch(() => undefined) : undefined;
+        if (typeof until === "number" && until > now()) return;
+        const at = now();
+        const end = await deliverRefusedWakes(session);
+        // A seat with nothing left to send again drops off the list above; one that couldn't be tried waits the interval.
+        refusedOffers.set(session, { at, end, pane, drafts: end !== "draft" ? 0 : last?.end === "draft" && samePane ? last.drafts + 1 : 1,
+          tries: end === "draft" ? (last?.tries ?? 0) + 1 : 0 });
+      };
+      void offer().catch(error => { refusedOffers.set(session, { at: now(), end: "paused", pane, drafts: 0, tries: 0 }); deps.onError?.(error); })
+        .finally(() => refusedRunning.delete(session));
+    }
+  };
   return () => {
     offerWakes();
+    offerRefusedWakes();
     let seats: Array<{ session: string; newest: string }>;
     try { seats = deps.heldSeats(); } catch (error) { deps.onError?.(error); return; }
     const held = new Set(seats.map(seat => seat.session));

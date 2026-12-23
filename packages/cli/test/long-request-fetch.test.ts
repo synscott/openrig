@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest
 import http from "node:http";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "../src/long-request-fetch.js";
+import { deadlineOnCue } from "../../daemon/test/helpers/deadline-on-cue.js";
 
 // Node's fetch gives up on a response whose headers haven't arrived within 300 s, and a waiting send answers only when its
 // wait ends. So a request allowed 300 s or more goes over node:http, still as one request.
@@ -100,7 +101,13 @@ describe("a request allowed 300 s or more", () => {
   it("an attempt's own timeout names the call's deadline, not the time left when the attempt began", async () => {
     for (const client of [new DaemonClient(baseUrl), new DaemonClient(baseUrl, { fetchImpl: nodeHttpFetch })]) {
       const attempt = vi.spyOn(client as unknown as { fetchAttempt: (...args: unknown[]) => Promise<Response> }, "fetchAttempt");
-      await client.post("/stall", {}, { timeoutMs: 150 }).catch(() => undefined);
+      const deadline = deadlineOnCue(150);
+      try {
+        const result = client.post("/stall", {}, { timeoutMs: 150 }).catch(() => undefined);
+        await expect.poll(() => attempt.mock.calls).toHaveLength(1);
+        deadline.start();
+        await result;
+      } finally { deadline.release(); }
       expect(attempt.mock.calls.map((call) => (call[3] as { timeoutMessage: string }).timeoutMessage))
         .toEqual([expect.stringContaining("timed out after 150ms")]);
     }

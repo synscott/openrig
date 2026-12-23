@@ -73,9 +73,9 @@ describe("the node inventory's synchronous steps in the slow-operation log", () 
       expect([a.status, b.status]).toEqual([200, 200]);
       const builds = slow.filter((s) => s.site === "nodes.inventory.build");
       expect(builds).toHaveLength(2);
-      // The second build began only after the first step's hold ended, and its own time doesn't include that wait.
-      expect(builds[1]!.at - builds[1]!.durationMs).toBeGreaterThanOrEqual(builds[0]!.at + HOLD_MS - 1);
-      for (const s of slow) expect(s.durationMs).toBeLessThan(HOLD_MS);
+      // Every later step, the second build among them, began only after the first step's hold ended: its own time doesn't
+      // include that wait, however long its own work took.
+      for (const s of slow.slice(1)) expect(s.at - s.durationMs).toBeGreaterThanOrEqual(slow[0]!.at + HOLD_MS - 1);
       expect(slow).toHaveLength(6);
     } finally {
       db.close();

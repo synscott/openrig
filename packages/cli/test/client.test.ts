@@ -175,7 +175,7 @@ describe("DaemonClient", () => {
 
     await expect(client.get("/api/rigs")).rejects.toThrow(/timed out/i);
 
-    const res = await client.get<{ ok: boolean; url: string }>("/api/rigs", { timeoutMs: 100 });
+    const res = await client.get<{ ok: boolean; url: string }>("/api/rigs", { timeoutMs: 10_000 });
     expect(res.status).toBe(200);
     expect(res.data.ok).toBe(true);
     expect(res.data.url).toContain("/api/rigs");

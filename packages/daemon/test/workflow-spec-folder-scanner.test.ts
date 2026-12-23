@@ -200,10 +200,11 @@ describe("scanWorkflowSpecFolder (slice 11)", () => {
     // A lone 0xFF byte hashes differently as raw bytes vs UTF-8 text; the
     // cache stores the text digest, so the check must compare the text digest.
     writeFileSync(file, Buffer.concat([Buffer.from(VALID_YAML, "utf-8"), Buffer.from([0xff])]));
-    scanWorkflowSpecFolder({ db, cache, folder, builtinDir: null });
-    const before = db.prepare("SELECT cached_at FROM workflow_specs WHERE source_path = ?").get(file) as {cached_at: string};
-    // Unchanged content, mtime pinned inside the cached second bucket.
-    const sameSecond = new Date(Math.floor(Date.parse(before.cached_at) / 1000) * 1000 + 999);
+    // Unchanged content, mtime pinned inside the cached second bucket: an hour ahead, past the real ctime, however late
+    // the next step comes.
+    const second = (Math.floor(Date.now() / 1000) + 3600) * 1000;
+    scanWorkflowSpecFolder({ db, cache: new WorkflowSpecCache(db, () => new Date(second + 3)), folder, builtinDir: null });
+    const sameSecond = new Date(second + 999);
     utimesSync(file, sameSecond, sameSecond);
     const result = scanWorkflowSpecFolder({ db, cache, folder, builtinDir: null });
     expect(result.scanned).toBe(1);

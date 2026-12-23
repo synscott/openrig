@@ -2260,6 +2260,9 @@ export interface SendOpts {
    *  is chosen, so a mode change, drain or restore that took effect while it waited is seen; false writes nothing and
    *  returns HELD_RETRY_NOT_ADMITTED, so the message stays held. Never accepted from HTTP send options. */
   retryAdmission?: () => boolean;
+  /** Internal: a retry no one asked for (the periodic offer of a refused wake). A draft in the input box refuses it, also
+   *  under transport.draft_delivery = deliver, so it never submits a person's draft. Never accepted from HTTP send options. */
+  leaveDraft?: boolean;
   /** Explicit internal composer-preservation request. Managed compaction instead uses ordinary draft-delivery defaults.
    *  `"typed"` (#2575) holds only a box that reads typed or typed-with-suggestion; any other reading that isn't empty is
    *  pasted over and named in `pastedOverInputBox`, never called empty. */
@@ -2348,11 +2351,12 @@ const evidenceOnlyObservers = new WeakSet<NonNullable<SendOpts["onInputEffect"]>
  *  to the model at a turn boundary, so it can't run what is checked or done at the moment of writing (a write-time
  *  check, an input-effect callback, staged or exact text, an idle or draft rule), it can't hold a send to an original
  *  conversation, and Claude runs a slash command only from typed input. Those, and a caller that can't represent a
- *  queued message, are typed as today. */
+ *  queued message, are typed as today. A refused queue wake's retry carries such a check: the bridge keeps a wake through
+ *  a drain, but not until a restore is done. */
 function bridgeable(text: string, opts?: SendOpts): boolean {
   if (!opts) return !/^\s*\/[A-Za-z]/.test(text);
   return !opts.hookBridgeFallback && !opts.noHookBridge && !opts.expectedIdentity && !opts.deliverNowOrNotAtAll && !opts.submitOnly && !opts.dangerouslyInteract
-    && !opts.beforeWrite && (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) && !opts.postCompactTurnBoundary && !opts.readinessFromPaneOnly && !opts.preserveInput
+    && !(opts.queueWake && opts.retryAdmission) && !opts.beforeWrite && (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) && !opts.postCompactTurnBoundary && !opts.readinessFromPaneOnly && !opts.preserveInput
     && !opts.allowDraftWhileIdle && !opts.allowUnknownWhileIdle && !opts.typeWithoutChecking && opts.exactText === undefined && !opts.typedExactly
     && opts.expectedStagedText === undefined && !opts.requireFullStagedText && !opts.onStartupMismatch
     && !/^\s*\/[A-Za-z]/.test(text);
@@ -4658,7 +4662,7 @@ export class SessionTransport {
     // input; under deliver, the result only says the message joined it. A transport without the setting's reader, a
     // send with its own input rule (managed compaction, a deliberate interaction) and an unreadable box are unchanged.
     const boxRuntime = runtime === "claude-code" || runtime === "codex" ? runtime : null;
-    const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !draftAdvised && !guardOwnLeftover ? this.draftDeliveryChoice() : undefined;
+    const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !draftAdvised && !guardOwnLeftover ? opts?.leaveDraft ? "refuse" : this.draftDeliveryChoice() : undefined;
     if (boxRuntime && draftChoice) {
       let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       // OpenRig's own earlier message in the box isn't a person's draft (#14): submitted first, then the box is read again.
@@ -4675,7 +4679,7 @@ export class SessionTransport {
           // Wait evidence keeps its waitedMs and attempts; the activity is this draft's, not the idle the wait ended on.
           return observe({ ok: false, sessionName, reason: "target_needs_input", sent: false, inputPhase: "not_reached",
             ...(waitMode ? waitEvidence : {}), activity,
-            error: `Refused: '${sessionName}' is at an interactive prompt (prompt_draft): its input box holds a draft and transport.draft_delivery is refuse.${draftRefusalHint(sessionName)} No text was sent.` });
+            error: `Refused: '${sessionName}' is at an interactive prompt (prompt_draft): its input box holds a draft and ${opts?.leaveDraft ? "this retry waits until it's gone" : "transport.draft_delivery is refuse"}.${draftRefusalHint(sessionName)} No text was sent.` });
         }
         sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName)].filter(Boolean).join(" ");
       }
@@ -4709,14 +4713,22 @@ export class SessionTransport {
       if (cancel?.aborted) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the paste");
       beforeEnter?.();
     } : opts?.beforeWrite;
-    const preserveInput = opts?.preserveInput ? async () => {
+    const boxClear = (box: InputBoxAnnotation | null): boolean => box?.status === "empty" || (box?.status === "likely-suggestion" && box.confidence === "high");
+    // A retry no one asked for reads the box once more after the buffer setup and goes only onto a clear one: a draft typed
+    // since the check above, or a box that can't be read, stops it with nothing pasted, and it stays owed. OpenRig's own
+    // leftover isn't a draft: the guard, which submits it at the paste, reads the box itself.
+    const preserveInput = opts?.leaveDraft && boxRuntime && !guardOwnLeftover ? async () => {
+      const box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName).catch(() => null);
+      if (!boxClear(box))
+        throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, `The input box wasn't clear just before the held message's retry (it reads ${box?.status ?? "unknown"}); nothing was pasted.`);
+    } : opts?.preserveInput ? async () => {
       const readBox = async () => runtime === "claude-code" || runtime === "codex"
         ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName) : null;
       const box = opts?.readinessFromPaneOnly && runtime === "claude-code"
         ? (await this.readAtReadableSize(sessionName, { width: 120, height: 40 }, { remainingMs: CAPTURE_READABLE_BUDGET_MS }, readBox)).value
         : await readBox();
       if (bindingChanged()) throw new DeliveryGuardError("draft_input_changed", "The managed input target changed; no input was written.");
-      const clear = box?.status === "empty" || (box?.status === "likely-suggestion" && box.confidence === "high");
+      const clear = boxClear(box);
       const typed = box?.status === "typed" || box?.status === "typed-with-suggestion";
       if (!clear && (opts?.preserveInput !== "typed" || typed)) {
         heldInputBox = box?.status ?? "unknown";
@@ -5435,7 +5447,7 @@ export class SessionTransport {
    *  not join a draft (an explicit preserveInput request). Idle waits opt in to this draft policy separately. */
   private deliversOverDraft(readiness: AgentActivity, opts?: SendOpts): boolean {
     if (readiness.state !== "needs_input" || readiness.reason !== "prompt_draft" || readiness.evidenceSource !== "pane_heuristic") return false;
-    if (opts?.preserveInput) return false;
+    if (opts?.preserveInput || opts?.leaveDraft) return false;
     try { return this.deliverOverDraft?.() === true; } catch { return false; }
   }
 
