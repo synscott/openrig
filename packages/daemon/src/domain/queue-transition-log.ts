@@ -621,6 +621,19 @@ export class QueueTransitionLog {
     return null;
   }
 
+  /** The latest note a seat or person wrote during the row's current park (as above, its trailing `blocked` run), or null:
+   *  what is known of a park that recorded no continuation. OpenRig's own bookkeeping notes are passed over. */
+  currentParkNote(qitemId: string): string | null {
+    const newestFirst = this.db.prepare(
+      `SELECT state, transition_note, actor_session FROM queue_transitions WHERE qitem_id = ? AND ${this.localTransition("transition_id")} ORDER BY transition_id DESC`,
+    );
+    for (const row of newestFirst.iterate(qitemId) as Iterable<{ state: string; transition_note: string | null; actor_session: string }>) {
+      if (row.state !== "blocked") return null;
+      if (row.transition_note?.trim() && !/@system$|^system(?::|$)/.test(row.actor_session)) return row.transition_note;
+    }
+    return null;
+  }
+
   /** Bounded source adapter: apply the time window and limit before materializing rows. */
   listForQitemWindow(qitemId: string, startedAt: string, endedAt: string, limit: number): QueueTransition[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > 10001) throw new Error("Invalid transition window limit");

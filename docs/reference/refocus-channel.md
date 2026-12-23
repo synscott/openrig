@@ -214,7 +214,8 @@ With the switch on:
   rail, the section and stamp live in the node's spec instead of PROGRESS.md.
 - Each field is bounded on its own, with no total cap. A held or next row's
   summary and continuation are one line each (about 160 characters), with
-  `rig queue show <id>` named when one was shortened. At most 20 held and 10
+  `rig queue show <id>` named when one was shortened. A row parked with a note
+  but no `--continuation` says so and shows that note. At most 20 held and 10
   next rows are shown, with how many there are and the `rig queue list` command
   for the rest. A matched section's body is cut at about 1,500 characters,
   pointing to `--depth full`.

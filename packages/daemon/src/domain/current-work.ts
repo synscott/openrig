@@ -737,7 +737,8 @@ export interface WorkCandidates {
   /** `openrigNotice` marks the roster-ready notice when it names no mission. Other rows OpenRig sends can carry real
    *  work (for example, a relayed network request), so sender alone doesn't identify an informational notice. */
   next: Array<{ qitemId: string | null; summary: string | null; openrigNotice?: true } & RowScope>;
-  held: Array<{ qitemId: string | null; summary: string | null; blockedOn: string | null; continuation: string | null; openrigNotice?: true } & RowScope>;
+  /** `parkNote`: with no continuation recorded, the park's latest note by a seat or person. It isn't a plan as such. */
+  held: Array<{ qitemId: string | null; summary: string | null; blockedOn: string | null; continuation: string | null; parkNote?: string; openrigNotice?: true } & RowScope>;
   /** Mission directories on this host, bounded, so an agent can name one without guessing. */
   missionsOnHost: string[];
   missionsOnHostTruncated: boolean;
@@ -788,6 +789,8 @@ export interface WorkCandidateLookups {
   getRow: (qitemId: string) => CandidateRow | null;
   /** The recorded park continuation of a blocked row, or null. */
   continuationOf: (qitemId: string) => string | null;
+  /** The latest note of a blocked row's current park, or null. Read only when it has no continuation. */
+  parkNoteOf?: (qitemId: string) => string | null;
 }
 
 const MISSIONS_ON_HOST_LIMIT = 30;
@@ -944,8 +947,10 @@ export function deriveWorkCandidates(
       continue;
     }
     if (row.state === "blocked") {
+      const continuation = qitemId ? lookups.continuationOf(qitemId) : null;
+      const parkNote = qitemId && !continuation ? lookups.parkNoteOf?.(qitemId) : null;
       held.push({ qitemId, summary: summaryOf(row), blockedOn: row.blockedOn ?? null,
-        continuation: qitemId ? lookups.continuationOf(qitemId) : null, ...notice, ...scopeOf(row, missionsRoot, resolvedScopes) });
+        continuation, ...(parkNote ? { parkNote } : {}), ...notice, ...scopeOf(row, missionsRoot, resolvedScopes) });
       continue;
     }
     if (row.state !== "in-progress") continue;

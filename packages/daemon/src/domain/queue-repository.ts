@@ -7192,6 +7192,11 @@ export class QueueRepository {
     return this.transitionLog.currentParkContinuation(qitemId);
   }
 
+  /** The current park's latest note by a seat or person (see the transition log). */
+  currentParkNote(qitemId: string): string | null {
+    return this.transitionLog.currentParkNote(qitemId);
+  }
+
   listTransitions(qitemId: string): Array<ReturnType<QueueTransitionLog["listForQitem"]>[number] & { wake?: ReturnType<QueueWakeRepository["getForTransition"]> }> {
     return this.transitionLog.listForQitem(qitemId).map((transition) => {
       const wake = this.wakeRepo.getForTransition(transition.transitionId);
