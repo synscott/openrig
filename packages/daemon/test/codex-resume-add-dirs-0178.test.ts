@@ -1564,7 +1564,7 @@ describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
         cwd: tmpDir,
         launchPath: searchPath,
         launchWrapper: ["hang-wrapper"],
-        timeoutMs: 600,
+        timeoutMs: 3_000, // covers the wrapper's own start, which writes the PID
       });
       expect(timedOut.value).toBeUndefined();
       expect(timedOut.error).toContain("timed out");
@@ -1614,7 +1614,7 @@ describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
       hangs ? "sleep 30 </dev/null >/dev/null 2>&1" : "exec \"$@\"",
     ].join("\n"), { mode: 0o755 });
     const searchPath = `${binDir}:${nodePath.dirname(process.execPath)}:/usr/bin:/bin`;
-    const probe = await probeCodexVersion({ cwd: tmpDir, launchPath: searchPath, launchWrapper: ["helper-wrapper"], timeoutMs: hangs ? 600 : 10_000 });
+    const probe = await probeCodexVersion({ cwd: tmpDir, launchPath: searchPath, launchWrapper: ["helper-wrapper"], timeoutMs: hangs ? 3_000 : 10_000 });
     if (hangs) expect(probe.error).toContain("timed out");
     else expect(probe).toEqual({ value: "0.178.0" });
     const helperPid = Number(fs.readFileSync(pidFile, "utf8").trim());

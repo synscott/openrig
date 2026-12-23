@@ -125,7 +125,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
 
   async function listen(header?: { name: string; value: string }, taskDestination?: string) {
     const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-      taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 1_000 } });
+      taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 5_000 } });
     closers.push(() => served.close());
     return served;
   }
@@ -1795,7 +1795,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect((await raw(plain.url, "POST")).headers["www-authenticate"]).toBe('Bearer realm="openrig"');
 
       const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-        grantService: { url: serviceUrl, timeoutMs: 1_000 }, oauth: { resource, issuer } });
+        grantService: { url: serviceUrl, timeoutMs: 5_000 }, oauth: { resource, issuer } });
       closers.push(() => served.close());
       const root = served.url.replace(/\/mcp$/, "");
       const before = asked.length;

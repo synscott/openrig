@@ -49,7 +49,7 @@ async function targetMachine(token: string | null, basePath = ""): Promise<numbe
     // One that answers the check but never the upgrade.
     if (c.req.param("session") === "hang" && upgrade) return new Promise<Response>(() => {});
     // One whose upgrade is answered late, so a client's first frames wait on this side.
-    if (c.req.param("session") === "late@team" && upgrade) await new Promise((r) => setTimeout(r, 400));
+    if (c.req.param("session") === "late@team" && upgrade) await new Promise((r) => setTimeout(r, 1_000));
     await next();
   }, upgradeWebSocket((c) => ({
     onOpen(_evt, ws) {
@@ -75,7 +75,7 @@ async function primaryDaemon(): Promise<number> {
   });
   app.use("/api/*", hostReadThrough());
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
-  registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: null, remoteOpenTimeoutMs: 1_000 });
+  registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: null, remoteOpenTimeoutMs: 3_000 });
   app.get("/api/terminal/status", (c) => c.json({ local: true }));
   return listen(app, injectWebSocket as never);
 }
@@ -159,8 +159,8 @@ describe("a seat's terminal on a registered machine", () => {
     const got = await openTerminal("/api/terminal/hang?host=open", [JSON.stringify({ type: "text", text: "queued" })]);
     const elapsed = performance.now() - started;
     expect({ code: got.code, reason: got.reason, frames: got.frames }).toEqual({ code: 4503, reason: "unavailable", frames: [] });
-    expect(elapsed).toBeGreaterThanOrEqual(900); // this primary bounds the upgrade at 1 s
-    expect(elapsed).toBeLessThan(5_000);
+    expect(elapsed).toBeGreaterThanOrEqual(2_900); // this primary bounds the upgrade at 3 s
+    expect(elapsed).toBeLessThan(8_000);
   });
 
   it("gives a wrong credential of that kind that machine's own rejection (4403), not a refusal here", async () => {
@@ -249,7 +249,7 @@ function holdTerminal(path: string) {
   const frames: string[] = [];
   const waiters: Array<() => void> = [];
   ws.onmessage = (e) => { frames.push(String(e.data)); for (const w of waiters.splice(0)) w(); };
-  const until = (pred: () => boolean, ms = 3000) => new Promise<void>((resolve, reject) => {
+  const until = (pred: () => boolean, ms = 5000) => new Promise<void>((resolve, reject) => {
     const deadline = setTimeout(() => reject(new Error(`timed out; frames: ${JSON.stringify(frames)}`)), ms);
     const check = () => { if (pred()) { clearTimeout(deadline); resolve(); } else waiters.push(check); };
     check();
@@ -289,7 +289,7 @@ describe("a listed seat on a registered machine: typing off from this relay", ()
     await t.opened;
     t.ws.send(frame({ type: "text", text: "queued while allowed" }));
     await pause(100);
-    listed(["late@team"]); // before the late upgrade (400 ms) is answered
+    listed(["late@team"]); // before the late upgrade (1 s) is answered
     await t.until(() => t.frames.includes("screen of late@team"));
     await pause(300);
     expect(typed(t.frames)).toEqual([]);

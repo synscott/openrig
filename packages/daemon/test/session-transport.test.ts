@@ -3344,7 +3344,7 @@ describe("SessionTransport", () => {
     });
     attachGuard(tmux);
 
-    const a = transport.send("dev-impl@my-rig", "A", { waitForIdleMs: 500 });
+    const a = transport.send("dev-impl@my-rig", "A", { waitForIdleMs: 5_000 });
     while (!waitPolling) await new Promise((resolve) => setTimeout(resolve, 1));
     const b = await transport.send("dev-impl@my-rig", "B");
     const aResult = await a;

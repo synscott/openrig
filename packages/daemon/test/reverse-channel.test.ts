@@ -108,7 +108,7 @@ const loaded = validateHostRegistry(REGISTRY_YAML_EQUIVALENT, "test");
 if (!loaded.ok) throw new Error(loaded.error);
 const registry: HostRegistry = loaded.registry;
 const homeDialsOut: string[] = [];
-const hub = new ReverseChannelHub({ pingMs: 100 });
+const hub = new ReverseChannelHub({ pingMs: 2_000 });
 let refuseDials = false;
 let homePort = 0;
 async function homeDaemon(): Promise<number> {

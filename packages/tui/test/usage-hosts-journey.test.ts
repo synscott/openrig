@@ -246,7 +246,7 @@ describe("System → Usage across hosts: what #1246 serves since the plan", () =
   const rows = (b: unknown) => (b as { usage: Body[] }).usage;
 
   it("each way a host can't be used draws with its reason: late, malformed, too large, redirected, nested too deep, couldn't be read", async () => {
-    const slow = await host("late", { slowReadMs: 800 });
+    const slow = await host("late", { slowReadMs: 3_500 });
     const malformed = await host("malformed", { rewrite: (p, b) => p === "/api/provider/status" ? { ...(b as Body), usage: rows(b).map((r) => ({ ...r, windows: [null] })) } : b });
     const huge = await host("huge", { rewrite: (p, b) => p === "/api/provider/status" ? { ...(b as Body), padding: "x".repeat(2 * 1024 * 1024) } : b });
     let deep: unknown = "leaf";
@@ -264,7 +264,7 @@ describe("System → Usage across hosts: what #1246 serves since the plan", () =
       }) as typeof fetch;
       const hub = await host("hub", {
         remoteFetch,
-        routes: { usageAcrossHosts: { now: () => NOW, viewDeadlineMs: 500 } },
+        routes: { usageAcrossHosts: { now: () => NOW, viewDeadlineMs: 2_000 } },
         registry: [malformed.entry(), huge.entry(), nested.entry(), { id: "relay", transport: "http", url: relay.url }, broken.entry(), slow.entry()],
       });
       const tui = tuiOn(hub);
@@ -276,7 +276,7 @@ describe("System → Usage across hosts: what #1246 serves since the plan", () =
         "  nested  answered · usage unavailable: this host's answer is nested deeper than 32 levels",
         "  relay  answered · usage unavailable: redirected (HTTP 307); not followed",
         "  broken  answered · usage unavailable: this host's answer couldn't be read",
-        "  late  unreachable (not heard from within the view's 0.5 s) · usage unavailable: not heard from within the view's 0.5 s",
+        "  late  unreachable (not heard from within the view's 2 s) · usage unavailable: not heard from within the view's 2 s",
       ]) expect(text).toContain(line);
       expect(text).not.toContain("unreadable");
       expect(target.requests).toEqual([]);

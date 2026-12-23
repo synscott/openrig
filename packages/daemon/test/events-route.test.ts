@@ -22,15 +22,15 @@ async function readSSEEvents(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  const deadline = Date.now() + timeoutMs;
+  // Counted in short ticks: a pause of the whole process then costs one tick, not the wait for an event already on its way.
+  let finished = false;
+  const waited = (async () => {
+    for (let left = timeoutMs; left > 0 && !finished; left -= 10) await new Promise((resolve) => setTimeout(resolve, 10));
+    return { value: undefined, done: true as const };
+  })();
 
-  while (events.length < count && Date.now() < deadline) {
-    const { value, done } = await Promise.race([
-      reader.read(),
-      new Promise<{ value: undefined; done: true }>((resolve) =>
-        setTimeout(() => resolve({ value: undefined, done: true }), Math.max(1, deadline - Date.now()))
-      ),
-    ]);
+  while (events.length < count) {
+    const { value, done } = await Promise.race([reader.read(), waited]);
 
     if (done && !value) break;
     if (value) buffer += decoder.decode(value, { stream: true });
@@ -51,6 +51,7 @@ async function readSSEEvents(
     }
   }
 
+  finished = true;
   reader.cancel().catch(() => {});
   return events;
 }
