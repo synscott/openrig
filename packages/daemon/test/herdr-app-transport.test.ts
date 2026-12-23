@@ -136,18 +136,18 @@ describe("detection cost: status() when herdr-app is absent or hung (bounded, no
     const { HerdrAppClient, createAppSocketExchange } = await import("../src/domain/terminal/herdr-app-transport.js");
     const dir = mkdtempSync(join(tmpdir(), "herdr-app-cost-"));
     try {
-      let t0 = Date.now();
+      let t0 = performance.now();
       const missing = await new HerdrAppClient(createAppSocketExchange(join(dir, "absent.sock"))).status(1_000);
-      const missingMs = Date.now() - t0;
+      const missingMs = Math.round(performance.now() - t0);
       expect(missing.kind).toBe("unavailable");
       expect(missingMs).toBeLessThan(900);
       // A socket that accepts and never answers (a wedged window).
       const hungPath = join(dir, "hung.sock");
       const server = net.createServer(() => { /* never replies */ });
       await new Promise<void>((r) => server.listen(hungPath, () => r()));
-      t0 = Date.now();
+      t0 = performance.now();
       const hung = await new HerdrAppClient(createAppSocketExchange(hungPath)).status(1_000);
-      const hungMs = Date.now() - t0;
+      const hungMs = Math.round(performance.now() - t0);
       server.close();
       expect(hung.kind).toBe("unknown");
       expect(hungMs).toBeGreaterThanOrEqual(900);

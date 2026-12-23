@@ -615,8 +615,8 @@ edges: []
 
     const oldPath = process.env.PATH;
     process.env.PATH = `${bin}:${oldPath ?? ""}`;
-    const ticks: number[] = [Date.now()];
-    const interval = setInterval(() => ticks.push(Date.now()), 10);
+    const ticks: number[] = [performance.now()];
+    const interval = setInterval(() => ticks.push(performance.now()), 10);
     try {
       const result = await orch.bootstrap({ mode: "plan", sourceRef: specPath, sourceKind: "rig_spec" });
       expect(result.status, JSON.stringify(result.errors)).toBe("planned");
@@ -624,7 +624,7 @@ edges: []
       clearInterval(interval);
       process.env.PATH = oldPath;
     }
-    ticks.push(Date.now());
+    ticks.push(performance.now());
     const longestGap = Math.max(...ticks.slice(1).map((t, i) => t - ticks[i]!));
     expect(longestGap).toBeLessThan(500);
   });

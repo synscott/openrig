@@ -49,7 +49,7 @@ else { process.stdin.resume(); console.error('Error: Unknown options: --name, --
       else fs.copyFileSync(good, path.join(temp, "pi"));
       const stateRoot = path.join(temp, "state");
       const searchPath = kind === "relative" ? "first" : kind === "empty" ? ":" : [first, second].join(path.delimiter);
-      const started = Date.now();
+      const started = performance.now();
       const child = spawn(process.execPath, ["--import", "tsx",
         fileURLToPath(new URL("../src/adapters/pi-runner.ts", import.meta.url)),
         "--session-name", "fixture", "--state-root", stateRoot, "--cwd", temp,
@@ -69,7 +69,7 @@ else { process.stdin.resume(); console.error('Error: Unknown options: --name, --
       const timer = setTimeout(() => { timedOut = true; stop(); }, 6500);
       try {
         await closed;
-        const elapsedMs = Date.now() - started;
+        const elapsedMs = Math.round(performance.now() - started);
         const state = JSON.parse(fs.readFileSync(piSeatPaths(stateRoot, "fixture").runnerStatePath, "utf8"));
         console.log("PI_LOOKUP_PROBE " + JSON.stringify({ kind, elapsedMs, ready, timedOut, exit: child.exitCode, state }));
         expect(timedOut, output).toBe(false);
