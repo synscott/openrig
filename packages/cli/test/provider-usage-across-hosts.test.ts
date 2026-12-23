@@ -18,14 +18,14 @@ import { USAGE_HOSTS_VIEW_WAIT_MS } from "../../tui/src/daemon-client.js";
 
 const NOW = "2026-10-13T23:30:00.000Z";
 
-// Injected deadlines, a tenth of the shipped ones: the client's 5 s default wait, the hub's 5 s read timeout and its 15 s
-// view deadline. The cases below keep each ordering the shipped values have (a slow read outlasts the client's default but
+// Injected deadlines, shorter than the shipped ones: the client's 5 s default wait, the hub's 5 s read timeout and its 15 s
+// view deadline. Each is more than a second away from its neighbours, so a pause of the machine doesn't swap two. The cases below keep each ordering the shipped values have (a slow read outlasts the client's default but
 // fits the hub's read timeout; the view deadline falls between two rounds of reads); the shipped values stay pinned in
 // "the bounds chain" at the end.
-const CLIENT_DEFAULT_MS = 500;
-const READ_TIMEOUT_MS = 1_000;
-const VIEW_DEADLINE_MS = 1_500;
-const SLOW_READ_MS = 450;
+const CLIENT_DEFAULT_MS = 2_000;
+const READ_TIMEOUT_MS = 4_000;
+const VIEW_DEADLINE_MS = 6_000;
+const SLOW_READ_MS = 1_800;
 
 function deps(url: string): StatusDeps {
   const port = Number(new URL(url).port);
@@ -102,7 +102,7 @@ describe("rig provider status --all-hosts", () => {
     expect(out).toContain("codex  account acct-d · bucket codex · dev@example.com · team · seats configured on 2 seats");
   });
 
-  it("waits for a view that takes the daemon longer than the client's default wait: a switched-off host answering its status and settings after 450 ms each", async () => {
+  it("waits for a view that takes the daemon longer than the client's default wait: a switched-off host answering its status and settings after 1.8 s each", async () => {
     const slow = await host("slow", { usageWindows: false, slowReadMs: SLOW_READ_MS });
     const hub = await host("hub", { registry: [slow.entry()], routes: { usageAcrossHosts: { now: () => NOW, readTimeoutMs: READ_TIMEOUT_MS } } });
     const started = Date.now();
@@ -183,7 +183,7 @@ describe("rig provider status --all-hosts", () => {
   });
 
   it("--refresh: a host whose Codex read takes longer than the client's default wait still answers, and its new reading prints", async () => {
-    const a = await host("a", { codex: { delayMs: 600, secondaryUsed: 85 } });
+    const a = await host("a", { codex: { delayMs: CLIENT_DEFAULT_MS + 100, secondaryUsed: 85 } });
     const hub = await host("hub", { registry: [a.entry()] });
     const started = Date.now();
     const got = await run(["status", "--all-hosts", "--refresh", "--provider", "codex"], hub);
@@ -243,9 +243,9 @@ describe("rig provider status --all-hosts", () => {
 });
 
 describe("round 2 through the CLI", () => {
-  // Nine registry entries for one host whose status and settings each answer after 450 ms: four at a time, the view
-  // needs about 2.7 s, past the view's 1.5 s deadline, which falls between the first round of reads (0.9 s) and the second
-  // (1.8 s). The daemon answers at that deadline with what it has. Each read must succeed slowly, as described, rather than
+  // Nine registry entries for one host whose status and settings each answer after 1.8 s: four at a time, the view
+  // needs about 10.8 s, past the view's 6 s deadline, which falls between the first round of reads (3.6 s) and the second
+  // (7.2 s). The daemon answers at that deadline with what it has. Each read must succeed slowly, as described, rather than
   // meet the hub's own read timeout: a read that times out frees its slot early and lets a fifth host finish inside the
   // deadline. So the hub allows each read twice its delay.
   async function nineSlowEntries(): Promise<UsageHost> {
