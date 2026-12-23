@@ -6,7 +6,7 @@
 // Derived from dev-review's boundary reproductions in its reviews of bc72e6bf and 0bd8f934.
 
 import { describe, it, expect } from "vitest";
-import { corrected, heldRestore, name, token } from "./helpers/held-kernel-restore.js";
+import { corrected, external, heldRestore, name, released, token } from "./helpers/held-kernel-restore.js";
 
 describe("manual up while daemon start restores the kernel", () => {
   it.each([[false, "during"], [true, "during"], [false, "after"], [true, "after"]] as const)("an equal non-interruptive choice (%s) joins %s startup restore", async (nonInterruptive, when) => {
@@ -50,7 +50,7 @@ describe("manual up while daemon start restores the kernel", () => {
     const h = await heldRestore({ at: "create", nonInterruptive: saved });
     try {
       const request = h.up({ nonInterruptive: saved });
-      await new Promise(r => setTimeout(r, 20));
+      await h.upWaits();
       h.db.prepare("UPDATE rigs SET non_interruptive = ? WHERE id = ?").run(saved ? 0 : 1, h.rig.id);
       await h.finish();
       const response = await request;
@@ -60,6 +60,97 @@ describe("manual up while daemon start restores the kernel", () => {
       expect(h.tmux.killSession).not.toHaveBeenCalled();
     } finally { h.close(); }
   });
+
+  // The restore leaves an unclaimed or external seat alone. A manual up gets its outcome while that seat is as the restore
+  // found it, not advice to run `rig down`; once the seat changed in any way, the outcome no longer describes the rig.
+  describe.each(["during", "after"] as const)("a seat left alone, with a manual up %s startup restore", when => {
+    it.each([
+      ["unclaimed", "unchanged"], ["unclaimed", "claimed"], ["unclaimed", "relaunched"], ["unclaimed", "removed"],
+      ["external", "unchanged"], ["external", "another external session"], ["external", "the same name attached again"],
+      ["external", "tmux"], ["external", "unclaimed"], ["external", "removed"],
+    ] as const)("%s, then %s", async (kind, change) => {
+      const h = await heldRestore({ at: "create", released: kind === "unclaimed", external: kind === "external" });
+      try {
+        // An unclaimed seat's terminal is its owner's: running or not, it says nothing about this restore.
+        if (kind === "unclaimed") h.live.add(released);
+        const logicalId = kind === "unclaimed" ? "released.agent" : "remote.agent";
+        const { id } = h.db.prepare("SELECT id FROM nodes WHERE logical_id = ?").get(logicalId) as { id: string };
+        // During the restore these are written directly: it holds the seat's lease, so the route waits for it to end.
+        const unclaim = async () => {
+          if (when === "during") {
+            h.db.prepare("UPDATE sessions SET status = 'detached' WHERE node_id = ?").run(id);
+            return h.sessionRegistry.clearBinding(id);
+          }
+          expect((await h.post(`/api/sessions/${encodeURIComponent(external)}/unclaim`, {})).status).toBe(200);
+        };
+        const attach = async (displayName: string) => {
+          if (when === "during") {
+            h.sessionRegistry.registerClaimedSession(id, `${displayName}@kernel`);
+            return h.sessionRegistry.updateBinding(id, { attachmentType: "external_cli", externalSessionName: `${displayName}@kernel` });
+          }
+          expect((await h.post(`/api/rigs/${h.rig.id}/attach-self`, { logicalId, attachmentType: "external_cli", displayName })).status).toBe(201);
+        };
+        const bindTmux = (seat: string) => { h.live.add(seat); h.sessionRegistry.updateBinding(id, { attachmentType: "tmux", tmuxSession: seat, tmuxPane: "%1081" }); };
+        const changes: Record<typeof change, () => unknown> = {
+          unchanged: () => {},
+          claimed: () => { h.sessionRegistry.registerClaimedSession(id, released); bindTmux(released); },
+          relaunched: () => { h.sessionRegistry.updateStatus(h.sessionRegistry.registerSession(id, released).id, "running"); bindTmux(released); },
+          removed: () => h.db.prepare("DELETE FROM nodes WHERE id = ?").run(id),
+          "another external session": async () => { await unclaim(); await attach("next-remote"); },
+          "the same name attached again": async () => { await unclaim(); await attach("remote-agent"); },
+          tmux: async () => { await unclaim(); h.sessionRegistry.registerClaimedSession(id, external); bindTmux(external); },
+          unclaimed: unclaim,
+        };
+        if (when === "after") await h.finish();
+        const request = when === "during" ? h.up() : null;
+        if (request) await h.upWaits();
+        await changes[change]();
+        if (request) await h.finish();
+        const response = await (request ?? h.up());
+        const body = await response.json();
+        if (change === "unchanged") {
+          expect(response.status, JSON.stringify(body)).toBe(200);
+          expect(body.warnings.join(" ")).toContain("no second restore was started");
+          expect(body).toMatchObject(kind === "unclaimed"
+            ? { rigResult: "fully_restored", keptDown: [{ logicalId, reason: "unclaimed, not started" }] }
+            : { rigResult: "partially_restored", nodes: expect.arrayContaining([expect.objectContaining({ logicalId, status: "left_attached" })]) });
+        } else {
+          // Which refusal it gets depends on the seat; the automatic restore's outcome is not one.
+          expect([404, 409], JSON.stringify(body)).toContain(response.status);
+          expect(body.warnings).toBeUndefined();
+        }
+        expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
+        expect(h.tmux.killSession).not.toHaveBeenCalled();
+      } finally { h.close(); }
+    });
+  });
+
+  it.each(["external", "released", "sibling"] as const)("doesn't join once the seat it restored was removed from the rig (beside: %s)", async beside => {
+    const h = await heldRestore({ at: "create", [beside]: true });
+    try {
+      await h.finish();
+      h.db.prepare("DELETE FROM nodes WHERE id = ?").run(h.node.id);
+      const body = await (await h.up()).json();
+      // With nothing left running an ordinary restore may go ahead; either way the removed seat isn't reported as resumed.
+      expect(JSON.stringify(body)).not.toContain("no second restore was started");
+      expect(body.nodes ?? []).not.toContainEqual(expect.objectContaining({ logicalId: "operator.agent", status: "resumed" }));
+    } finally { h.close(); }
+  });
+
+  it.each([["during", "external"], ["during", "released"], ["during", "sibling"], ["after", "external"], ["after", "released"], ["after", "sibling"]] as const)(
+    "a manual up %s the restore doesn't join once a restored seat's terminal is gone (beside: %s)", async (when, beside) => {
+      const h = await heldRestore({ at: "create", [beside]: true });
+      try {
+        // The terminal goes as the restore completes, before the waiting up is answered.
+        h.eventBus.subscribe(event => { if (event.type === "restore.completed") h.live.delete(name); });
+        const request = when === "during" ? h.up() : null;
+        if (request) await h.upWaits();
+        await h.finish();
+        const body = await (await (request ?? h.up())).json();
+        expect(h.restoresCompleted()).toBeGreaterThan(0);
+        expect(JSON.stringify(body)).not.toContain("no second restore was started");
+      } finally { h.close(); }
+    });
 
   it("a plan stays read-only and is not merged", async () => {
     const h = await heldRestore({ at: "create" });
