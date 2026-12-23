@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import diagnostics from "node:diagnostics_channel";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -376,9 +377,16 @@ describe("daemon requests through the sandbox's supplied HTTP proxy", () => {
     const f = await fixture();
     f.configure();
     const controller = new AbortController();
+    // The server having seen the request doesn't mean the client has the answer's headers yet, and an abort before them is
+    // a different error. Node reports each response its http client receives, once its headers are in.
+    const headersReceived = new Promise<void>((resolve) => {
+      const onResponse = (message: unknown) => { if ((message as { request: http.ClientRequest }).request.path === "/stall") resolve(); };
+      diagnostics.subscribe("http.client.response.finish", onResponse);
+      cleanup.push(async () => { diagnostics.unsubscribe("http.client.response.finish", onResponse); });
+    });
     const result = new DaemonClient(f.target, { timeoutMs }).post("/stall", { action: "once" }, { signal: controller.signal })
       .catch((error: unknown) => error);
-    await expect.poll(() => f.requests.length).toBe(1);
+    await headersReceived;
     controller.abort();
     expect(await result).toBeInstanceOf(DaemonResponseError);
     expect(f.connects).toHaveLength(1);
