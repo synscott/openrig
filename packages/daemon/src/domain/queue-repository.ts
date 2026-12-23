@@ -2014,8 +2014,8 @@ export class QueueRepository {
     const body = wrapPaneEnvelope(entry.senderSession, entry.destinationSession, keptHandoffNoticeBody(row.qitemId, row.state, record),
       { stampISO: new Date().toISOString(), genUuid: this.resolveOccupantGeneration?.(entry.senderSession) ?? undefined, replyToQitem: row.qitemId, ...this.senderReach(entry.senderSession) });
     // The scrub cleared the entry's tags with its text. A notice is OpenRig's own send, so the system-owned trigger tag goes back with the body,
-    // and only that tag: the others, and the old text, are not the record's to restore.
-    this.db.prepare("UPDATE outbox_entries SET body = ?, tags = ? WHERE outbox_id = ? AND body = ''").run(body, JSON.stringify([WAKE_TRIGGER_OPENRIG_TAG]), outboxId);
+    // and only that tag: the others, and the old text, are not the record's to restore. A refusal tag here was set after the scrub, and stays.
+    this.db.prepare("UPDATE outbox_entries SET body = ?, tags = ? WHERE outbox_id = ? AND body = ''").run(body, JSON.stringify([WAKE_TRIGGER_OPENRIG_TAG, ...(entry.tags ?? []).filter(tag => tag.startsWith(WAKE_REFUSED_TAG_PREFIX))]), outboxId);
   }
 
   /** #4419: a handoff's notice to the holder that a scrub blanked after a delivery claimed it. The text that delivery holds may name what the
@@ -3351,6 +3351,9 @@ export class QueueRepository {
       const intents = this.outbox ? this.db.prepare(`SELECT outbox_id, delivery_state FROM outbox_entries
         WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?`).all(row.qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string; delivery_state: string }> : [];
       if (intents.length) {
+        // Notices refused before they kept their own refusal take it from the row now, before a first one that arrives
+        // replaces the row's result.
+        for (const { outbox_id: id, delivery_state } of intents) if (delivery_state === "failed" && id.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) this.setWakeRefusal(id, this.refusalOf(this.outbox!.getById(id)!));
         for (const intent of intents) {
           // Claims, known delivery, uncertainty and deliberate holds are not a prompt-refused wake.
           if (intent.delivery_state !== "failed") continue;

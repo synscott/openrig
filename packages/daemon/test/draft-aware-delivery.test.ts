@@ -4054,13 +4054,23 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(repo.draftRefusedWakeSeats()).toEqual([]);
   });
 
-  it("a notice refused before notices kept their own refusal is still found by its row's result", async () => {
-    const { f, repo, states } = await twoNoticesOnOneRow();
-    f.db.prepare("UPDATE outbox_entries SET tags = NULL").run();
+  it.each((["offer", "clear pass"] as const).flatMap(by => (["refused before notices kept their own refusal", "scrubbed since they were refused"] as const).map(kind => [kind, by] as const)))(
+    "two notices %s both arrive, also when a restore holds back the second (%s)", async (kind, by) => {
+    let owed = false;
+    const { f, repo, states, qitemId } = await twoNoticesOnOneRow(() => owed);
+    const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+    if (kind === "scrubbed since they were refused") await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId, action: "scrub" }] }, apply: true, nowIso: new Date().toISOString() });
+    else f.db.prepare("UPDATE outbox_entries SET tags = NULL").run();
+    expect(f.db.prepare("SELECT tags FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%'").pluck().all()).toEqual([null, null]);
     expect(repo.draftRefusedWakeSeats()).toHaveLength(1);
+    const send = f.transport.send.bind(f.transport);
+    vi.spyOn(f.transport, "send").mockImplementation(async (...args) => { const sent = await send(...args); owed = true; return sent; });
     f.bodies.a = "";
-    await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
-    expect(states()).toContain("delivered");
+    await pass();
+    expect(states()).toEqual(["delivered", "failed"]);
+    owed = false;
+    await pass();
+    expect(states()).toEqual(["delivered", "delivered"]);
   });
 
   it("several notices on one row: a pass stops at the first one refused, and all arrive once the draft goes", async () => {
