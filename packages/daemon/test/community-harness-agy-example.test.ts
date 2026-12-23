@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { readJsonLines } from "./helpers/read-json-lines.js";
 
 // The documented agy example: its runner, run against a stand-in `agy acp` (an ACP agent on stdio, no model) and a
 // stand-in OpenRig, and its fallback launcher's missing-conversation report. Input arrives without a TTY, so one line is
@@ -119,8 +120,7 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: Record<s
     dir, agyHome, exited,
     out: () => out,
     type: (line: string) => child.stdin!.write(`${line}\n`),
-    log: (): Array<Record<string, unknown>> => existsSync(logFile)
-      ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>) : [],
+    log: () => readJsonLines(logFile),
     launch: (): Record<string, unknown> | undefined => existsSync(launchResult) ? JSON.parse(readFileSync(launchResult, "utf8")) as Record<string, unknown> : undefined,
     launchText: () => existsSync(launchResult) ? readFileSync(launchResult, "utf8") : "",
   };

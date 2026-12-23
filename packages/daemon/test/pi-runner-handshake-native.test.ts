@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { piSeatPaths, PI_RUNNER_READY_MARKER, PI_RUNNER_ERROR_MARKER } from "../src/adapters/pi-runner-protocol.js";
 
 import { connectPiRunnerChannel, RunnerCore } from "../src/adapters/pi-runner.js";
+import { readJsonLines } from "./helpers/read-json-lines.js";
 
 // Real runner + real offline JSONL child, never a provider API or installed Pi.
 describe.skipIf(process.platform === "win32")("Pi startup RPC handshake", () => {
@@ -128,7 +129,7 @@ if (${JSON.stringify(boundary)}!=='ack' && (cmd.type==='get_state' && cmd.id==='
       stdio: ["pipe", "pipe", "pipe"],
     });
     let output = ""; child.stdout.on("data", d => { output += d; }); child.stderr.on("data", d => { output += d; });
-    const commands = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+    const commands = () => readJsonLines<any>(log);
     const wait = async (probe: () => boolean) => {
       const until = Date.now() + 8000;
       while (!probe() && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 20));

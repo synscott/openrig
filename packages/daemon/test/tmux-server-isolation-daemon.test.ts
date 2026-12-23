@@ -11,6 +11,7 @@ import Database from "better-sqlite3";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
+import { readJsonLines } from "./helpers/read-json-lines.js";
 
 // The scenario grammar has no config-write or socket-inventory surface. Use its
 // normal scaffold, daemon lifecycle, topology staging and stub seat, with native
@@ -78,7 +79,7 @@ if(process.argv.includes('--version')){console.log('offline-dsh');process.exit(0
     const active = await spawnScenarioDaemon(scaffold, { rigBin: RIG_BIN, timeoutMs: 60000 }); daemon = active;
     const up = await runRig(["up", staged.topologyPath, "--json", "--yes"], active.readEnv, RIG_BIN, 120000);
     expect(up.code, `${up.stderr}\n${up.stdout}`).toBe(0);
-    const readLog = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { pid?: number; ppid?: number; prompt?: string; token?: boolean; run?: boolean }) : [];
+    const readLog = () => readJsonLines<{ pid?: number; ppid?: number; prompt?: string; token?: boolean; run?: boolean }>(log);
     const wait = async <T,>(probe: () => T | false | undefined, timeout = 12000): Promise<T | undefined> => {
       const deadline = Date.now() + timeout;
       for (;;) { const value = probe(); if (value) return value; if (Date.now() > deadline) return undefined; await new Promise(done => setTimeout(done, 50)); }
