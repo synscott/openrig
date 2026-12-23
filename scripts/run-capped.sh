@@ -46,6 +46,16 @@ node "$(dirname "$0")/beside-gate.mjs" run-capped "$@"
 # What runs inside has been let through, so a run it starts in turn isn't asked again.
 export OPENRIG_BESIDE_GATE=1
 
+# Some daemon tests load the built daemon. Without a build they fail with ENOENT on dist and don't say why.
+case " $* " in *vitest*)
+  for daemon in packages/daemon ../daemon; do
+    if [ -d "$daemon" ] && [ ! -d "$daemon/dist" ]; then
+      echo "run-capped: packages/daemon/dist is missing, so tests that load the built daemon will fail. Build first:" >&2
+      echo "run-capped:   npm run build -w packages/work-rules && npm run build -w packages/daemon" >&2
+    fi
+  done ;;
+esac
+
 # OpenRig gives seats DBUS_SESSION_BUS_ADDRESS=disabled:, which systemd-run can't connect to. Without the variable it
 # finds the user's systemd through XDG_RUNTIME_DIR. The inner `env` gives the command its caller's value back.
 if why=$(env -u DBUS_SESSION_BUS_ADDRESS systemd-run --user --scope -q -p MemoryMax=64M true 2>&1); then

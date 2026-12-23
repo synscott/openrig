@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -97,4 +99,20 @@ test("the command reads its caller's input, and an interrupt still ends it", nee
   const r = spawnSync(script, ["256M", "sh", "-c", "cat; kill -INT $$; echo survived"], { env: seat, input: "in\n", encoding: "utf8", timeout: 60_000 });
   assert.equal(r.stdout, "in\n");
   assert.equal(r.status, 130);
+});
+
+test("says to build first when a vitest run finds no built daemon, and still runs it", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "openrig-run-capped-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "packages", "daemon"), { recursive: true });
+  const runAt = (cwd, ...command) => spawnSync(script, ["256M", ...command], { encoding: "utf8", timeout: 60_000, env: process.env, cwd });
+  const hint = /run-capped: packages\/daemon\/dist is missing/;
+  for (const cwd of [root, join(root, "packages", "daemon")]) {
+    const r = runAt(cwd, "echo", "vitest", "run");
+    assert.equal(r.stdout, "vitest run\n");
+    assert.match(r.stderr, hint);
+  }
+  assert.doesNotMatch(runAt(root, "echo", "other").stderr, hint);
+  mkdirSync(join(root, "packages", "daemon", "dist"));
+  assert.doesNotMatch(runAt(root, "echo", "vitest", "run").stderr, hint);
 });
