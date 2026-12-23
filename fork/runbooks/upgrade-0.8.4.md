@@ -1,0 +1,111 @@
+# Move the fleet from 0.7.30 (6937d3c3) to the fork's 0.8.4
+
+Syn says yes first. operator-agent@kernel runs it. It adds to [rollback](rollback.md); it doesn't replace it.
+
+Set these once, in the shell that runs the steps:
+
+```
+OLD=6937d3c3
+NEW=c4d257d9bc4fe8c91709a0ed84db1e29b111eff0      # pull request #49 merged
+SRC=~/projects/openrig-084-install                 # made in "Before the stop", step 2
+KEEP=~/openrig-builds
+```
+
+## Before the stop (seats keep working)
+
+1. Keep the running build's package:
+
+   ```
+   mkdir -p -m 700 "$KEEP/$OLD" "$KEEP/$NEW" "$KEEP/backups"
+   cp ~/code/openrig-run/packages/cli/openrig-cli-0.7.30.tgz "$KEEP/$OLD/"
+   sha256sum "$KEEP/$OLD/openrig-cli-0.7.30.tgz"
+   ```
+
+   The sum must be `72e302dcb3dfb4f3e38d5dd98e19c76b2b80d06b778939c32e23abe88de59a0a`. Its files matched the installed
+   build on 2026-12-23.
+2. Build the new package from `$NEW`, not from a pull request head: `rig --version` shows the commit it was built from.
+   Don't build beside a gate.
+
+   ```
+   git -C ~/code/openrig-fork worktree add --detach "$SRC" "$NEW"
+   cd "$SRC" && git status --short && git rev-parse HEAD      # no changes; prints $NEW
+   scripts/run-capped.sh 8G sh -c 'npm ci && npm run build:package && cd packages/cli && npm pack'
+   cp packages/cli/openrig-cli-*.tgz "$KEEP/$NEW/"
+   ```
+
+3. Turn Studio off with the **old** build. 0.8 turns it on by default, and it then registers daily writing reminders
+   for team leads. Decided on 2026-12-23: keep it off.
+
+   ```
+   rig config set ui.enabled false
+   grep -A3 '"ui"' ~/.openrig/config.json      # the value must be in the file, not only the default
+   ```
+
+   In the rehearsal 0.8.4 kept the value and added no reminders. With Studio on, 5 appeared within 15 seconds.
+4. Write down what is running: `rig ps --nodes -A --json > "$KEEP/seats-before.json"` and
+   `tmux list-panes -a -F '#{session_name} #{pane_pid}' | sort > "$KEEP/panes-before.txt"`.
+
+## The switch
+
+Never use `rig down`: it stops the seats.
+
+1. `rig daemon stop`. Go on only if it prints `Daemon stopped` and nothing listens on 7433 (`ss -ltn`).
+2. Back up **after** the stop, so nothing written is missing from it, then test the backup:
+
+   ```
+   cd "$SRC"
+   node scripts/backup-openrig.mjs --target "$KEEP/backups"
+   node scripts/restore-test.mjs --backup "$KEEP/backups/<the new folder>"
+   ```
+
+   Exit 0 from both, or start the old build again and stop here. The backup holds private messages: keep it local.
+3. `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz`
+   `rig` is missing for a moment while npm replaces it, so a seat's `rig` command can fail until the daemon is back up.
+   Tell the seats first.
+4. `rig daemon start`. In the rehearsal it took about 4.4 s, including the 26 migrations.
+
+## Check that it worked
+
+- `rig --version` shows `$NEW`'s short commit, and `rig daemon status` says running on 7433.
+- `tmux list-panes -a -F '#{session_name} #{pane_pid}' | sort | diff "$KEEP/panes-before.txt" -` prints nothing: every
+  seat kept its process.
+- `rig ps --nodes -A --json` lists the same seats as `seats-before.json`; a queue read and `rig watchdog list` work.
+- `rig config get ui.enabled` prints `false`.
+- One `rig send` to a seat that expects it arrives.
+
+Expected, not faults: the Operator may get one task saying its guidance changed, and a seat can get an old message again,
+marked "Recovered queue notification". In the rehearsal windows-t3 and operator-teams-t3 did.
+
+## Go back
+
+1. `rig daemon stop`
+2. `npm install -g "$KEEP/$OLD/openrig-cli-0.7.30.tgz"`
+3. `rig daemon start`, then the checks above, with `rig --version` showing `6937d3c3`.
+
+Keep the live database: the old build opened the upgraded copy, read a row 0.8.4 had written, and created, claimed and
+closed a row of its own. Nothing written since the upgrade is lost this way. Not shown: running the fleet on it for
+days. Upstream calls this route "not established", so use it to get back to work, then plan the next step.
+
+Restore the backup only if the old build fails on the live database. Everything written after the backup is then lost
+(queue rows, messages, notes), so that is Syn's decision. Move the live `openrig.sqlite`, `-wal` and `-shm` aside with
+the daemon stopped, don't delete them, and copy the backup's `openrig.sqlite` in their place. This restore wasn't rehearsed.
+
+## Before joining a network
+
+- Ask whoever runs the hub whether it is ready for OpenRig 0.8.2 or later.
+- Enrolling sends this computer's host name. To send another name: `rig config set host.name <name>` first.
+- A connected seat's name needs exactly one dash before the `@`, with only lowercase letters and digits around it.
+  `operator-agent@kernel` fits; `main-projects-implementer@openrig-maintenance` doesn't.
+
+## What the rehearsal showed (2026-12-23)
+
+On a copy of the live home and database, with no network and 22 stand-in seats, going from 6937d3c3 to 99c191c54, whose
+packaged code is identical to c4d257d9b (`git diff` shows one gate test) and back:
+
+- All 22 seats kept their processes both ways. Apart from the two recovered messages, nothing was typed into them.
+- Rigs, seats, queue rows and watchdogs read back, and the database's integrity check passed.
+- `rig send` reached a seat on 0.8.4, and on the old build before and after.
+- Every installed file that running seats were using is still in the new package.
+
+Not shown: real Claude, Codex or Antigravity sessions; relaunching a seat on 0.8.4; the global `npm install`; more than
+about two minutes of running on either build.
