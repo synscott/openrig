@@ -40,7 +40,7 @@ afterAll(async () => {
   server.closeAllConnections();
   await new Promise<void>((resolve) => { server.close(() => resolve()); });
 });
-beforeEach(() => {
+beforeEach(async () => {
   // Windows can assign this fixture a dynamic port below 32768.
   allowFetchTarget(url);
   db = new Database(":memory:");
@@ -52,6 +52,11 @@ beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation((...v) => { output.push(v.join(" ")); });
   vi.spyOn(console, "error").mockImplementation((...v) => { output.push(v.join(" ")); });
   process.exitCode = undefined;
+  // Building the database blocks this process, which is both the client and the server, and tests with a stand-in client
+  // never let its event loop turn. After several of those, a connection kept open from an earlier test is past its idle
+  // limit with neither side's timer having run: the next request goes out on it, and the server then closes it unread
+  // (ECONNRESET). One turn of the loop lets both timers close it first.
+  await new Promise((resolve) => setTimeout(resolve, 0));
 });
 afterEach(() => { process.exitCode = undefined; vi.unstubAllEnvs(); vi.restoreAllMocks(); db.close(); });
 
