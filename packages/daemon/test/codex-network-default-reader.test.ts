@@ -148,10 +148,8 @@ describe("#275 codexNetworkDefaultReader (fake codex)", () => {
     const deadline = deadlineOnCue(400); // runs only once the loop was seen to move while Codex hangs
     cleanups.push(() => deadline.release());
     const pending = codexNetworkDefaultReader({ launchPath: f.launchPath, deadlineMs: 400, graceMs: 100 })(f.cwd).then((r) => { settled = true; return r; });
-    let ticked = false;
-    setTimeout(() => { ticked = true; }, 10);
+    // A reader that blocked the loop would have settled before this timer could fire.
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(ticked).toBe(true);
     expect(settled).toBe(false);
     deadline.start();
     expect((await pending).apply).toBe(false);
