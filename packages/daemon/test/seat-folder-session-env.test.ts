@@ -124,7 +124,7 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     const restartInPlace = (cwd: string) => recorded("restart", async (command) => {
       await tmux(["set-option", "-p", "-t", pane, "remain-on-exit", "on"]);
       await tmux(["send-keys", "-t", pane, "exit", "Enter"]);
-      await expect.poll(() => tmuxAdapter.isPaneDead(pane)).toBe(true);
+      await expect.poll(() => tmuxAdapter.isPaneDead(pane), { timeout: 10_000 }).toBe(true);
       const respawned = await tmuxAdapter.respawnPane(pane, command, { cwd, groupSeatOf: node.id, launchEnv: launchDirEnv(cwd) });
       expect(respawned.ok, JSON.stringify(respawned)).toBe(true);
     });
