@@ -64,7 +64,10 @@ export async function backupOpenRig({ home, target, includeSecrets = false, incl
 
   const source = new sqlite.DatabaseSync(database, { readOnly: true });
   try {
-    await sqlite.backup(source, join(partial, "openrig.sqlite"));
+    // rate -1 copies every page in one step. SQLite starts a stepwise copy over whenever another process writes between
+    // steps, so on a busy daemon the default (100 pages a step) never finishes. The daemon's database is in WAL mode,
+    // where a long read doesn't hold up its writes.
+    await sqlite.backup(source, join(partial, "openrig.sqlite"), { rate: -1 });
   } finally {
     source.close();
   }

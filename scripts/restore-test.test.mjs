@@ -155,6 +155,31 @@ test("an unfinished backup at the same name is refused and left as it was", asyn
   assert.ok(!existsSync(join(target, "openrig-20261209T060000Z")));
 });
 
+test("a backup finishes while the database is written without a break", async (t) => {
+  const { home, target } = fixture(t);
+  const db = new DatabaseSync(join(home, "openrig.sqlite"));
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF");
+  // About 1,000 pages: ten steps at SQLite's default step size, each one open to a write in between.
+  db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO notes SELECT hex(randomblob(2000)) FROM n");
+  // The writer gives up after LIMIT writes, so a copy that keeps starting over fails here instead of hanging.
+  const LIMIT = 20_000;
+  let writes = 0;
+  let stopped = false;
+  const insert = db.prepare("INSERT INTO notes VALUES ('written meanwhile')");
+  const write = () => { if (stopped || writes >= LIMIT) return; insert.run(); writes += 1; setImmediate(write); };
+  write();
+  try {
+    const { folder } = await backupOpenRig({ home, target });
+    assert.ok(writes < LIMIT, `the copy only finished once the writes had stopped (${writes})`);
+    const copy = new DatabaseSync(join(folder, "openrig.sqlite"), { readOnly: true });
+    assert.equal(copy.prepare("SELECT count(*) AS n FROM notes WHERE body = 'row survives'").get().n, 1);
+    copy.close();
+  } finally {
+    stopped = true;
+    db.close();
+  }
+});
+
 test("without a built daemon the restore test fails instead of skipping the migration check", async (t) => {
   const { home, target } = fixture(t);
   const { folder } = await backupOpenRig({ home, target });
