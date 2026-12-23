@@ -51,7 +51,7 @@ test("the state never counts a GitHub approval as a person's, and keeps only ope
     { id: "t2", isResolved: true, isOutdated: false, comments: { nodes: [] } },
     { id: "t3", isResolved: false, isOutdated: true, comments: { nodes: [] } },
   ];
-  const state = buildState({ pr, threads, verdict: passing, reviewRow: reviewed(HEAD) });
+  const state = buildState({ pr, threads, verdict: passing, reviewRows: [reviewed(HEAD)] });
   assert.equal(state.approvedByHuman, false);
   assert.equal(state.reviewDecision, null);
   assert.deepEqual(state.checks.map(({ name, status }) => [name, status]), [["gate", "success"], ["reviewer-seat", "success"]]);

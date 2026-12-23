@@ -163,9 +163,12 @@ CodeRabbit reads every pull request on the fork, about one an hour for all of th
 ## 5. Tick until it stops
 
 ```
-node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>] > .autopilot/ship-pr-state.json   # reads .autopilot/gate.log too
+node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>]... > .autopilot/ship-pr-state.json   # reads .autopilot/gate.log too
 npx kcd-skills@1.7.0 autopilot ship-pr --input .autopilot/ship-pr-state.json --risk <tier> --config .github/ship-pr.json --json
 ```
+
+Pass `--review-row` once for every review step 6 asks for (at high risk: the seat review and the Codex review). The
+script can't tell that you left one out.
 
 Always tick with `--input` from `ship-pr-state.mjs`: without it, ship-pr's built-in GitHub adapter reads checks from
 GitHub, where there are none (Actions is off), and a low-risk pull request would read as ready with no gate. Never pass
