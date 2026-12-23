@@ -343,6 +343,58 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
   // CodeRabbit on #3044 (the activity grant): only a Claude successor is adopted, and the Claude launch issues no
   // run-bound activity grant, so the failure revoked none and the recovered seat has none to restore. The recovery
   // refuses any other runtime, which keeps it that way.
+  /** A handover cut off by a daemon stop: from the first time `stopped` holds at a wait, the old service never goes on. */
+  async function interruptedHandover(source: string, stopped: () => boolean): Promise<string> {
+    let cut!: () => void;
+    const reached = new Promise<void>((resolve) => { cut = resolve; });
+    void service({ sleep: async (ms) => {
+      if (stopped()) { cut(); return new Promise<void>(() => {}); }
+      elapsed += ms; vi.setSystemTime(startedAtMs + elapsed);
+    } }).handover({ seatRef: SEAT, source, reason: "context-wall" });
+    await reached;
+    elapsed = nativeAt + 1000;
+    vi.setSystemTime(startedAtMs + elapsed);
+    return (calls.respawnPane.mock.calls[0]?.[2] as { env: Record<string, string> }).env.OPENRIG_OCCUPANT_GENERATION!;
+  }
+
+  describe("a daemon stop during the handover", () => {
+    it.each(["fresh", "rebuild"])("%s: the successor it had launched is named at the next start and can be adopted", async (source) => {
+      const generation = await interruptedHandover(source, () => requested);
+      expect(sessionRegistry.isOccupantGenerationRegistered(nodeId, generation)).toBe(false);
+      const next = service();
+      expect(next.interruptedHandovers()).toEqual([expect.stringContaining(`rig seat handover '${SEAT}' --recover`)]);
+
+      const before = inputs();
+      const result = await next.recover({ seatRef: SEAT, reason: "adopt it" });
+      if (!result.ok || !("result" in result)) throw new Error(`expected a committed recovery: ${JSON.stringify(result)}`);
+      expect(result.result.recoveredFrom).toMatchObject({ failureCode: "handover_interrupted" });
+      expect(sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid).toBe(generation);
+      expect(inputs()).toEqual(before);
+      expect(service().interruptedHandovers()).toEqual([]);
+    });
+
+    it("before it launched a successor, nothing is offered", async () => {
+      vi.mocked(tmuxRef.respawnPane).mockImplementation(() => new Promise(() => {}));
+      void service().handover({ seatRef: SEAT, source: "fresh", reason: "context-wall" });
+      await vi.waitFor(() => expect(tmuxRef.respawnPane).toHaveBeenCalled());
+      expect(service().interruptedHandovers()).toEqual([]);
+      expect(await service().recover({ seatRef: SEAT, reason: "adopt it" })).toMatchObject({ ok: false, code: "no_handover_to_recover" });
+    });
+
+    it("a handover that ended by itself, committed or failed, isn't reported as cut off", async () => {
+      await failedHandover();
+      expect(service().interruptedHandovers()).toEqual([]);
+      expect(openHandoverAttempt(db, nodeId)).toMatchObject({ failureCode: "successor_not_ready" });
+
+      requested = false; elapsed = 0; nativeAt = 0;
+      const again = await service().handover({ seatRef: SEAT, source: "fresh", reason: "once more" });
+      expect(again).toMatchObject({ ok: true });
+      expect(service().interruptedHandovers()).toEqual([]);
+      expect(openHandoverAttempt(db, nodeId)).toBeNull();
+      expect(db.prepare("SELECT phase FROM seat_handover_attempts").all()).toEqual([{ phase: "abandoned" }]);
+    });
+  });
+
   it("adopts a Claude successor with no activity grant to restore, and refuses a seat whose runtime is no longer Claude", async () => {
     await failedHandover();
     expect(db.prepare("SELECT COUNT(*) AS n FROM activity_grants WHERE node_id = ?").get(nodeId)).toEqual({ n: 0 });
