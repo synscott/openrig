@@ -37,8 +37,9 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export TMPDIR="$tmp"
-# Vitest's default, one worker per core but one, leaves tests waiting for a CPU until some reach their time limits. On
-# this 16-core host, 10 workers took no longer and left about 6 cores to the fleet (2026-12-22).
+# Why 10: on this 16-core host Vitest starts 15 workers by default. With 15, some task was waiting for a CPU 23% of the
+# time and tests ran into their 20 s limits. With 10 it was 3%, two gates in a row were green, neither took longer, and
+# about 6 cores stayed free for the fleet (2026-12-22). A caller's own VITEST_MAX_WORKERS wins.
 export VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-10}"
 "$(dirname "$0")/run-capped.sh" $require "$memory_max" npm run gate
 code=$?

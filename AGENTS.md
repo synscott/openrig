@@ -30,8 +30,8 @@ you run it:
   Where the cap can't be set it refuses to start (exit 2); `OPENRIG_GATE_ALLOW_SOFT_CAP=1` overrides that.
   Its temporary files live in memory under `/dev/shm` and count against the cap (`OPENRIG_GATE_TMP_ROOT` moves them).
 - **It runs 10 Vitest workers**, not one per core, so timing tests get a CPU (`VITEST_MAX_WORKERS` changes it).
-- **It is red on this host today**, in the tests listed in `fork/gate-known-failures.json` (temporary rule in
-  fork/decisions/0002). Anything else failing is yours.
+- **A red gate is a real failure**: find its cause, don't rerun for luck. Only tests listed in
+  `fork/gate-known-failures.json` are excused (temporary rule in fork/decisions/0002); the list is empty now.
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
 - **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
   counts as dirty (exit 3), and often an untracked `.mcp.json`. Exclude them, and the verdict folder, once per clone:
