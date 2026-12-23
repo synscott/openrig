@@ -15,6 +15,7 @@ export interface NodeBinding extends Binding {
   /** #3766: with a kept pane's `claudeExecutable` (a resolved file), the installation's launcher carried forward from the
    *  running Claude: its launch record, or a reconstruction from its command line and PATH. */
   claudeLauncher?: { path: string; how: string; reconstructed: boolean };
+  claudeScript?: string;
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
   /** Resolved startup selection for the launch, when it can differ from the saved seat. */
   claudeActivitySelected?: boolean;
@@ -50,17 +51,25 @@ export interface NodeBinding extends Binding {
   launchPosture?: "floor" | "full_bypass" | "auto";
   /** Explicit Claude native mode; checked against the bound managed executable. */
   permissionMode?: string;
+  /** Only a recorded automatic new-team choice may use its prior defaults when capability discovery is unavailable. */
+  automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback;
   /** Persisted rig opt-in to per-launch warning acceptance, only at full_bypass. */
   nonInterruptive?: boolean;
   /** Launch-only operational default, derived from the persisted kernel rig and explicit selections. */
   kernelAuthority?: boolean;
   /** Derived at launch only when no authored policy, seat choice or native profile applies. */
   teamPermissionDefault?: boolean;
+  /** A Claude seat on Claude's own mode (native-permission-store): its launch passes no
+   *  permission flag, so the person's settings, else Claude's built-in Auto where available, else Manual decide. */
+  claudeNativeDefault?: boolean;
   /** Reserved successor generation; current tenure remains the input fence until commit. */
   launchGeneration?: string;
   /** Slice 16: a successor staged beside the seat's current occupant on another runtime. That occupant stays the
    *  bound one until the runtime switch commits. */
   runtimeSwitchFrom?: { runtime: string; session: string; pane: string; generation: string };
+  /** A Claude successor's own switch steps (its identity read, the switch's confirmation, its queue reads when it takes
+   *  over), as allow rules in its launch's settings, so a seat in Manual doesn't stop at them. Only the Claude adapter reads it. */
+  runtimeSwitchAllow?: readonly string[];
   /** The canonical Claude occupant that stays bound while a native fork starts beside it. */
   claudeForkFrom?: { session: string; pane: string; generation: string };
   /** A transient fork binding has its own launch evidence until the canonical binding commits. */
@@ -183,7 +192,12 @@ export type HarnessLaunchResult = {
      *  handover recovery, #2985). */
     /** `launcher`: the installation's launcher the launch went through (#3766), when it differs from `path`, the file it
      *  selected (a managed launch runs the file its PATH's `claude` resolved to). */
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    /** `script`: a Node-run Claude's script (Windows npm's cli.js), when `path` is the Node that runs it. Node is the
+     *  process a proof finds; the script is Claude's file. */
+    launchedExecutable?: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    /** A classic launch with no pinned executable: the file its pane shell wrote what its `claude` lookup found to
+     *  (`claudeLookupFile`), for the launch's record. */
+    classicLookupFile?: string;
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
     resumedProcess?: { pid: number; startedAt: string } }
@@ -200,6 +214,11 @@ export type HarnessLaunchResult = {
     appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation;
     /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
     warnings?: string[];
+    /** With `recovery: "attention_required"`: the conversation identity the launch captured before it failed (a fresh or
+     *  forked thread whose composer could not be verified). The live conversation keeps running, so its identity is
+     *  recorded for resume and inspection. */
+    resumeToken?: string;
+    resumeType?: string;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
     /** The native resume probe's code for the startup gate that stopped the launch (for example `hook_trust_gate`),
      *  when one did. Reporting only: it changes no recovery decision. */
@@ -289,7 +308,7 @@ export interface RuntimeAdapter {
   readonly runtime: string;
   /** Check launch preconditions before an in-place handover ends the predecessor.
    * A concrete conflict refuses; an inconclusive check may allow launch with a warning. */
-  preflightLaunch?(binding: NodeBinding): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
+  preflightLaunch?(binding: NodeBinding, opts?: { forkSource?: ForkSource }): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
   /** Native input acknowledgement, when supported. Preparation must precede the paste it acknowledges. */
   prepareInput?(sessionName: string, text: string): PreparedInput;
   /** The file an adapter's project() writes for a skill when it lives outside

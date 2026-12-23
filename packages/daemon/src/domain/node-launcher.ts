@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { listNamedSessionPanes } from "../adapters/session-pane-lookup.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import { SessionAddressConflict, type SessionRegistry } from "./session-registry.js";
@@ -267,6 +268,10 @@ export class NodeLauncher {
       OPENRIG_NODE_ID: node.id,
       OPENRIG_SESSION_NAME: sessionName,
       OPENRIG_RUNTIME: node.runtime ?? undefined,
+      // A dynamically rig-add/grow'd member never gets written back into rig.yaml (OPR.0.3.3.24
+      // dropped that round-trip), so a launcher reading the DB record is the only reliable source.
+      OPENRIG_AGENT_LOGICAL_ID: logicalId,
+      OPENRIG_PERMISSION_POLICY: node.permissionPolicy ?? undefined,
       ...this.sessionEnv,
       ...(node.runtime ? this.runtimeSessionEnv[node.runtime] : undefined),
       // A one-off CLAUDE_CONFIG_DIR or CODEX_HOME is left out: a seat's home comes from its stored env: alone.
@@ -281,7 +286,8 @@ export class NodeLauncher {
     });
     const openRigEnv = launchEnv(opts?.env);
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch." };
+      return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch.",
+        ...failedLaunchWarnings({ warnings: [...coreCopyNotes, ...cwdNotes] }) };
     }
     const tmuxResult = opts?.keepPane
       ? await this.takeOverPane(sessionName, opts.keepPane, sessionCwd, openRigEnv, node.id, node.runtime ?? null, opts.standby, opts.emptyShellRecheck)
@@ -289,24 +295,27 @@ export class NodeLauncher {
       : opts?.processLimitsMode
         ? await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv, { processLimitsMode: opts.processLimitsMode })
         : await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv);
+    // #4372: a failure after this point still reports the warnings collected before it.
+    const terminalWarnings = failedLaunchWarnings(tmuxResult).warnings ?? [];
     if (!tmuxResult.ok) {
       return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
         ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
-        ...failedLaunchWarnings(tmuxResult) };
+        ...failedLaunchWarnings({ warnings: [...coreCopyNotes, ...cwdNotes, ...terminalWarnings] }) };
     }
     // A replacement during the awaited terminal creation must never receive
     // this attempt's new session row. The pane's present owner cannot be
     // proved after this await, so leave it for reconciliation rather than
     // killing a same-name replacement.
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection.",
+        ...failedLaunchWarnings({ warnings: [...coreCopyNotes, ...cwdNotes, ...terminalWarnings] }) };
     }
     // The kept pane's process has ended in place and a bare shell runs there; nothing has launched into it yet.
     if (opts?.keepPane) coreCopyNotes.push(...retireCoreCopies());
 
     // The session's own non-fatal warnings (#771: the parent-session identity cleanup).
-    const launchWarnings: string[] = [...coreCopyNotes, ...cwdNotes, ...(tmuxResult.warnings ?? [])];
+    const launchWarnings: string[] = [...coreCopyNotes, ...cwdNotes, ...terminalWarnings];
 
     // A one-off `rig up --env` value is on the first pane's command line and, because that is how
     // `new-session -e` works, in the session environment, which a respawned pane (a handover
@@ -327,7 +336,7 @@ export class NodeLauncher {
     // that same transaction rather than carrying an unexplained NULL forward.
     const paneObservation = opts?.keepPane ? { ok: true as const, pane: opts.keepPane } : await observeSolePane(this.tmuxAdapter, sessionName);
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection.", ...failedLaunchWarnings({ warnings: launchWarnings }) };
     }
 
     // 3a2. OPR.0.4.6.02 S1 — apply the daemon's tmux option defaults to the
@@ -335,8 +344,11 @@ export class NodeLauncher {
     // + set-clipboard/copy-command server-scope). Touches only this new
     // session, never an existing one (BR-1 never-retro). Option-set failures
     // come back as non-fatal launch warnings.
+    const serverOptionNotes: string[] = [];
     if (this.tmuxOptionDefaults && !opts?.keepPane) {
-      launchWarnings.push(...(await this.tmuxOptionDefaults.applyToFreshSession(sessionName)));
+      const optionWarnings = await this.tmuxOptionDefaults.applyToFreshSessionByScope(sessionName);
+      serverOptionNotes.push(...optionWarnings.server);
+      launchWarnings.push(...optionWarnings.session, ...serverOptionNotes);
     }
 
     // 3b. Start transcript rotation (V1 pre-release CLI/daemon Item 1:
@@ -344,6 +356,7 @@ export class NodeLauncher {
     // mechanism). Failures inside individual rotation ticks are silent
     // (best-effort); only the transcript directory not being writable
     // surfaces a launch warning.
+    const transcriptNotes: string[] = [];
     if (this.transcriptStore?.enabled) {
       const dirOk = this.transcriptStore.ensureTranscriptDir(rig.rig.name);
       if (dirOk) {
@@ -356,13 +369,14 @@ export class NodeLauncher {
           getTranscriptRotationOptionsFromEnv,
         );
       } else {
-        launchWarnings.push(`Transcript directory creation failed for rig ${rig.rig.name}`);
+        transcriptNotes.push(`Transcript directory creation failed for rig ${rig.rig.name}`);
+        launchWarnings.push(...transcriptNotes);
       }
     }
 
     // 4. DB transaction: session + binding + event (atomic)
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings({ warnings: launchWarnings }) };
     }
     let persistedEvent: PersistedEvent;
     let createdSessionId: string | null = null;
@@ -403,19 +417,21 @@ export class NodeLauncher {
       // #4665's class: the registration reads (the selection, the address) before it writes, so it reserves the writer first. A
       // write another connection commits in between would otherwise fail this one on a stale snapshot ("database is locked").
       const event = txn.immediate();
-      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings({ warnings: launchWarnings }) };
       persistedEvent = event;
     } catch (err) {
       // DB failed — best-effort tmux cleanup
       // Only a session this launch created is removed. A kept pane is the person's own, with its scrollback, so it's left
       // for recovery.
-      if (!opts?.keepPane) await this.tmuxAdapter.killSession(sessionName);
+      const sessionRemoved = !opts?.keepPane && (await this.tmuxAdapter.killSession(sessionName)).ok;
       return {
         ok: false,
         code: "db_error",
         message: err instanceof Error ? err.message : String(err),
-        // #3870: a kept pane stays, so its takeover's warnings still describe it; a created session was just removed.
-        ...(opts?.keepPane ? failedLaunchWarnings(tmuxResult) : {}),
+        // #3870: a kept pane stays, and a new session may survive failed cleanup. Only confirmed removal makes its
+        // session-specific warnings irrelevant (#4372); the tmux server, and its server-option warnings, outlive it.
+        ...failedLaunchWarnings({ warnings: sessionRemoved
+          ? [...coreCopyNotes, ...cwdNotes, ...serverOptionNotes, ...transcriptNotes] : launchWarnings }),
       };
     }
 
@@ -450,7 +466,7 @@ export class NodeLauncher {
       | { ok: false; code: string; message: string; retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
         warnings?: string[] }> {
     let panes: Array<{ id: string }> = [];
-    try { panes = await this.tmuxAdapter.listPanes(sessionName); } catch { /* an unreadable session holds no pane to keep */ }
+    try { panes = await listNamedSessionPanes(this.tmuxAdapter, sessionName); } catch { /* an unreadable session holds no pane to keep */ }
     // #3901: the pane's terminal (its session's immutable id and the tmux server), which the stop's effects are held to.
     const terminal = this.tmuxAdapter.paneTerminal ? await this.tmuxAdapter.paneTerminal(pane) : undefined;
     if (!panes.some((candidate) => candidate.id === pane) || (terminal && terminal.sessionName !== sessionName)) {
@@ -462,6 +478,11 @@ export class NodeLauncher {
     await this.tmuxAdapter.seatProcessLimitsRecoveryPlan?.(nodeId);
     // The guard resolves the selected seat before writing to its immutable pane id.
     const inputTarget = this.tmuxAdapter.deliveryGuard ? nodeId : pane;
+    let shell: string | null = null;
+    if (this.tmuxAdapter.isNativeWindows) {
+      shell = await this.tmuxAdapter.getDefaultShell();
+      if (!shell) return { ok: false, code: "default_shell_unavailable", message: "The Windows default shell could not be read, so nothing was stopped. Check the psmux default-shell option and retry." };
+    }
     if (standby) {
       if (standby.nodeId !== nodeId || standby.session !== sessionName || standby.pane !== pane
         || await this.tmuxAdapter.standbyPaneIdentity(standby, true) !== standby.identity) {
@@ -483,7 +504,7 @@ export class NodeLauncher {
     // bare respawn or a new pane doesn't start from the previous occupant's folder. After it has ended, so a failed stop
     // leaves the session as it was.
     const folderWarning = seatFolderEnvWarning(sessionName, await recordSeatFolderEnvInSession(this.tmuxAdapter, sessionName, env));
-    const shell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
+    shell ??= (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
     const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery" });
     if (!respawned.ok) {
       return { ok: false, code: "pane_not_respawned", ...(folderWarning ? { warnings: [folderWarning] } : {}),

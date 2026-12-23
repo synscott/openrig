@@ -1,7 +1,7 @@
 // Answering an ask from the TUI is operator-gated: the daemon checks its operator bearer (OPENRIG_AUTH_BEARER_TOKEN), which
 // can differ from the terminal token every other TUI call carries. The client sends the action headers only on that
 // write. Synthetic credentials; the joined cells run the daemon's real Mission Control and pairing routes in-process.
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { ACTION_UNAUTHORIZED, DaemonClient } from "../src/daemon-client.js";
@@ -71,13 +71,11 @@ describe("the TUI's answer carries the operator bearer; every other call keeps i
 describe("against the daemon's real routes, a pairing answer without the operator bearer stays unauthorized and decides nothing", () => {
   const closes: Array<() => void> = [];
   afterEach(() => { for (const close of closes.splice(0)) close(); });
-  // Every migration against an on-disk file took 4-6 s under a full-suite load and timed these tests out. Migrate once in
-  // memory; each test gets its own copy of the migrated database (a few ms).
-  let migrated: Buffer;
-  beforeAll(() => { const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); migrated = db.serialize(); db.close(); });
 
   async function daemon() {
-    const db = new Database(migrated);
+    // In memory: the full migration set run on a file commits (and fsyncs) per statement, which outlasts the 5 s test
+    // timeout on disk-backed temp storage. Nothing here reopens the database.
+    const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
     const bus = new EventBus(db);
     const registry = { ok: true as const, entities: [{ entityId: "pair-person", class: "human" as const, displayName: "Pairing person",
       address: PERSON, connectorBindings: [], prefs: { deliveryClass: "A" as const } }] };
@@ -90,7 +88,7 @@ describe("against the daemon's real routes, a pairing answer without the operato
       c.set("missionControlWriteContract" as never, contract as never); await next(); });
     app.route("/api/mission-control", missionControlRoutes({ bearerToken: ACTION }));
     app.route("/api/hosts", hostsRoutes({ bearerToken: ACTION, humanRegistry: () => registry }));
-    closes.push(() => db.close());
+    closes.push(() => { db.close(); });
     const fetchImpl = ((url: string | URL | Request, init?: RequestInit) => app.fetch(new Request(String(url), init))) as typeof fetch;
     const issued = await (await fetchImpl("http://daemon/api/hosts/pair-request", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ requester: "requester@far-host" }) })).json() as { pairId: string; approvalQitemId: string };

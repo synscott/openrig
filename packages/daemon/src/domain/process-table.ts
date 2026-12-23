@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { parseLinuxProcessArguments } from "./native-process-arguments.js";
+import { readWindowsProcessesStrict } from "./windows-process-table.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -10,13 +11,18 @@ const execFileAsync = promisify(execFile);
 export interface ProcessTableRow {
   pid: number;
   ppid: number;
-  pgid: number;
-  tpgid: number;
+  /** POSIX-only; absent on Windows. Never use a synthetic foreground group. */
+  pgid?: number;
+  tpgid?: number;
+  platform?: "win32";
+  /** An observed Windows PID/parent with unreadable runtime identity; not an omitted process. */
+  identityReadable?: false;
+  executablePath?: string;
   executableName: string;
   /** lstart, in local time: the identity half of pid + start time. */
   startedAt: string;
   command: string;
-  /** Linux Codex's exact argv from this same /proc cmdline sample; null when unreadable or malformed. */
+  /** Exact argv for Codex and foreground processes from this same /proc sample; null when unreadable or malformed. */
   argv?: string[] | null;
   /** The run state's letter from the same /proc stat line (`Z` is a zombie, proc_pid_stat(5) field 3). Absent where it
    *  wasn't read: `ps` on other platforms isn't asked for it. */
@@ -46,7 +52,8 @@ export function readProcessTable(): Promise<ProcessTableRow[]> {
 
 /** The same shared read, with the omissions relevant to a caller using absence as evidence. */
 export function readProcessTableCensus(): Promise<ProcessTableCensus> {
-  censusInFlight ??= (process.platform === "linux" ? readProcCensus(procRoot)
+  censusInFlight ??= (process.platform === "win32" ? readWindowsProcessesStrict().then(rows => ({ rows, permissionHiddenPids: [] }))
+    : process.platform === "linux" ? readProcCensus(procRoot)
     : readPsTable().then(rows => ({ rows, permissionHiddenPids: [] }))).finally(() => {
       censusInFlight = null;
       inFlight = null;
@@ -58,7 +65,8 @@ export function readProcessTableCensus(): Promise<ProcessTableCensus> {
  *  moment: a shared read still in flight may have listed its processes before a process started. Its permission-hidden
  *  pids are kept, so a caller using absence as evidence can tell it couldn't see every process. */
 export function readProcessTableCensusNow(): Promise<ProcessTableCensus> {
-  return process.platform === "linux" ? readProcCensus(procRoot)
+  return process.platform === "win32" ? readWindowsProcessesStrict().then(rows => ({ rows, permissionHiddenPids: [] }))
+    : process.platform === "linux" ? readProcCensus(procRoot)
     : readPsTable().then(rows => ({ rows, permissionHiddenPids: [] }));
 }
 
@@ -130,7 +138,8 @@ function lstart(epochSeconds: number): string {
  *  /proc/stat's btime is the wall clock less the uptime, so it moves when a VM's slow guest clock is stepped forward
  *  (WSL2: a few seconds about every 35 s) though nothing rebooted. A start time is half a process's identity, so a
  *  process keeps the one it was first read with; one first seen now is dated by the btime read now. An entry goes once
- *  a whole read finishes without its process, unless a later read added it. */
+ *  a whole read finishes without its process, unless a later read added it. A process whose stat that read was
+ *  denied still runs, so its entry stays. */
 const startTimes = new Map<string, Map<string, { startedAt: string; addedBy: number }>>();
 
 function startedAtFor(root: string, read: number, pid: string, ticks: number, bootTime: number): string {
@@ -144,10 +153,13 @@ function startedAtFor(root: string, read: number, pid: string, ticks: number, bo
   return startedAt;
 }
 
-function forgetExited(root: string, read: number, seen: Set<string>): void {
+function forgetExited(root: string, read: number, seen: Set<string>, hiddenPids: number[]): void {
   const known = startTimes.get(root);
   if (!known) return;
-  for (const [key, entry] of known) if (entry.addedBy < read && !seen.has(key)) known.delete(key);
+  const hidden = new Set(hiddenPids.map(String));
+  for (const [key, entry] of known) {
+    if (entry.addedBy < read && !seen.has(key) && !hidden.has(key.slice(0, key.indexOf(":")))) known.delete(key);
+  }
 }
 
 /** What ps prints in the C locale of a name or command line read one character a byte (latin1): a control character
@@ -257,7 +269,7 @@ function startReader(): Worker {
     asked.delete(part.id);
     if (asked.size === 0) worker.unref();
     if ("files" in part) {
-      forgetExited(ask.root, part.id, ask.seen);
+      forgetExited(ask.root, part.id, ask.seen, ask.census.permissionHiddenPids);
       ask.resolve(ask.census);
     }
     else ask.reject(new Error(part.error));
@@ -307,7 +319,7 @@ function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, star
     state: fields[0],
     startedAt: startedAt(Number(fields[19])),
     command,
-    ...(name === "codex" ? { argv: typeof cmdlineFile === "string"
+    ...(name === "codex" || (Number(fields[2]) > 0 && fields[2] === fields[5]) ? { argv: typeof cmdlineFile === "string"
       ? parseLinuxProcessArguments(Buffer.from(cmdlineFile, "latin1")) : null } : {}),
   };
 }

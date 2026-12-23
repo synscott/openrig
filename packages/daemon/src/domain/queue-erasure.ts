@@ -6,6 +6,7 @@ import type Database from "better-sqlite3";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
+import { noteEventsRewritten } from "./event-rewrites.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
 import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 
@@ -144,6 +145,15 @@ export function keptHandoffRecordOf(t: KeptHandoffCandidate): KeptHandoffFields 
   } catch { return null; }
 }
 
+/** Whether this transition is one the daemon wrote as a delivery record (its actor, no identity provenance, no closure reason, the record's
+ *  note prefix) whose note can't be read as one: the JSON doesn't parse, a required field is missing or of the wrong type, or the note isn't
+ *  the record's exact form. Such a transition is not a record (`keptHandoffRecordOf` is null for it), but it is not an absent one either. A
+ *  caller's own transition that only looks like one fails the first test, so it is neither. */
+export function keptHandoffRecordUnreadable(t: KeptHandoffCandidate): boolean {
+  return t.actorSession === REPLY_TO_CHOICE_ACTOR && (t.identityProvenance ?? null) === null && (t.closureReason ?? null) === null
+    && !!t.transitionNote?.startsWith(KEPT_HANDOFF_NOTE_PREFIX) && keptHandoffRecordOf(t) === null;
+}
+
 /** The note a scrub (and a transfer export of a scrubbed row) leaves on a transition: a delivery record's own note, with its destination as
  *  `keptDestination` leaves it, else nothing. A note with anything more in it is cleared whole, never trimmed into a record. What a record
  *  keeps is the host, the destination (or its digest), the successor id and the receiver identity, so a retry after a scrub still finds
@@ -269,8 +279,9 @@ const MEMBERS = "(SELECT value FROM json_each(@members))";
  *  events use these others. */
 const EVENT_ID_KEYS = ["qitemId", "promotedQitemId", "priorQitemId", "nextQitemId"] as const;
 /** The content keys of row-naming events; a scrubbed event keeps its type and ids. closureTarget goes too, unless it
- *  names a successor. */
-const EVENT_CONTENT_KEYS = ["summary", "reason", "error"] as const;
+ *  names a successor. project, mission, slice, filedFrom and gates are copies of the row's tags (queue.created and a tag-add's
+ *  queue.updated carry them for Live), so they go with the tags the scrub clears. */
+const EVENT_CONTENT_KEYS = ["summary", "reason", "error", "project", "mission", "slice", "missions", "filedFrom", "gates"] as const;
 /** instr is a cheap prefilter for row-naming events: every id key ends in "temId" (qitemId, promotedQitemId, ...). */
 const NAMES_A_ROW = "instr(payload, 'temId') > 0";
 
@@ -1213,6 +1224,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
             keeps: row.action === "scrub" || (goneBeforeBatch.has(row.qitemId) && !carried.has(row.qitemId)) })), batch);
         for (const [payload, seq] of planned.events.rewrite) rewriteEvent.run(payload, seq);
         for (const seq of planned.events.remove) removeEvent.run(seq);
+        if (planned.events.rewrite.length || planned.events.remove.length) noteEventsRewritten();
         eraseCopies(st, planned.owned.scrub, "scrub", erasureOutbox, opts.nowIso);
         eraseCopies(st, planned.owned.delete, "delete", erasureOutbox, opts.nowIso);
         const scrub = planned.rows.filter((row) => row.action === "scrub").map((row) => row.qitemId);
