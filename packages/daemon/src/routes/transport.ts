@@ -378,8 +378,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
             body: result.envelopeOmitted && exactText !== undefined ? exactText : text,
             ...sendIdentity,
           });
-          // The input was dispatched successfully; mark its audit row as broadcast does.
-          outbox.markDelivered(entry.outboxId);
+          // As broadcast does: a send that couldn't confirm the seat took the message isn't recorded as delivered.
+          if (result.outcome === "rendered-unconfirmed") outbox.markIndeterminate(entry.outboxId);
+          else outbox.markDelivered(entry.outboxId);
         } catch (err) {
           console.warn(`[transport/send] outbox auto-record failed (send already delivered): ${(err as Error).message}`);
         }
@@ -597,8 +598,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
               body: body.text,
               identityProvenance: "transport:v1",
             });
-            if (r.ok) outbox.markDelivered(entry.outboxId);
-            else if (r.inputPhase === "attempted" || r.inputPhase === "written" || r.sent === true) outbox.markIndeterminate(entry.outboxId);
+            if (r.ok && r.outcome !== "rendered-unconfirmed") outbox.markDelivered(entry.outboxId);
+            else if (r.ok || r.inputPhase === "attempted" || r.inputPhase === "written" || r.sent === true) outbox.markIndeterminate(entry.outboxId);
             else outbox.markFailed(entry.outboxId);
           } catch (err) {
             console.warn(`[transport/broadcast] outbox auto-record failed for ${r.sessionName} (fan-out already dispatched): ${(err as Error).message}`);

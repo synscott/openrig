@@ -243,7 +243,7 @@ export class DraftAwareDelivery {
       if (claimed.length) {
         const state = confirmedUnwrittenRetry(result, inputWritten) ? "retained"
           : result.inputPhase === "attempted" || result.inputPhase === "written" ? "indeterminate"
-          : result.sent === false ? "failed" : result.ok && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
+          : result.sent === false ? "failed" : result.ok && result.outcome !== "rendered-unconfirmed" && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
         try {
           this.db.transaction(() => {
             for (const id of claimed) {
@@ -292,7 +292,7 @@ export class DraftAwareDelivery {
     // A claimed checked send's ID does deduplicate (one effect), as an activity-bound one does.
     if (opts.deliveryId && !opts.committedOutboxIds && opts.expectedActivity === undefined && !opts.deliveryClaimed) result = { ...result,
       warning: [result.warning, "Delivery IDs do not deduplicate requests; this is a new input attempt."].filter(Boolean).join(" ") };
-    const state = noWrite ? "retained" : result.sent === false ? "failed" : result.ok && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
+    const state = noWrite ? "retained" : result.sent === false ? "failed" : result.ok && result.outcome !== "rendered-unconfirmed" && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
     const superseded: string[] = [];
     if (recorded) {
       try {
