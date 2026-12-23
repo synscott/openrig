@@ -94,8 +94,23 @@ Never use `rig down`: it stops the seats.
    while the daemon runs, and puts the old build back if the new one doesn't answer. A seat's `rig` command still fails
    until the daemon is back up, so tell the seats first.
    If the script fails, `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz` does the same job, with `rig` missing for about 30 s.
-4. Start the daemon with the command in [The daemon's environment](#the-daemons-environment). It took about 5 s,
+4. Move OpenRig's copies of its plugin and skills aside, so the new build writes fresh ones when it starts. The daemon
+   replaces a copy only when the version number goes up, and fork builds keep upstream's number. Without this step,
+   changed plugin files never reach the seats:
+
+   ```
+   (cd ~ && for d in .openrig/plugins/openrig-core $(ls .claude/skills/*/.openrig-vendor-version .agents/skills/*/.openrig-vendor-version | xargs -n1 dirname); do
+     mkdir -p "$KEEP/$OLD/copies/$(dirname "$d")" && mv -T "$d" "$KEEP/$OLD/copies/$d" && echo "moved $d"; done)
+   ```
+
+   Do it right before the start: running Claude seats load their hooks from that folder, and the hooks fail while it's
+   gone. It moves only skill folders OpenRig marked as its own. Not used on the live install yet.
+5. Start the daemon with the command in [The daemon's environment](#the-daemons-environment). It took about 5 s,
    including the 26 migrations.
+
+Codex keeps its own copy of the plugin, in `~/.codex/plugins/cache/openrig/openrig-core/<version>`. The step above doesn't
+reach it. OpenRig replaces that copy only when the version differs, and only when a Codex seat starts while no other Codex
+seat runs. If the folder there already has the new build's plugin version, Codex seats keep the old files.
 
 ## Check that it worked
 
@@ -105,6 +120,8 @@ Never use `rig down`: it stops the seats.
 - `rig ps --nodes -A --json` lists the same seats as `seats-before.json`; a queue read and `rig watchdog list` work.
 - `rig config get ui.enabled` prints `false`.
 - One `rig send` to a seat that expects it arrives.
+- `diff -rq "$(npm prefix -g)/lib/node_modules/@openrig/cli/daemon/assets/plugins/openrig-core" ~/.openrig/plugins/openrig-core`
+  prints nothing, unless `skills.core_leave_out` is set: then it names only those skills.
 - Then delete the saved environment: `rm -f "$ENVF"`. Do that after giving up or going back too.
 
 Expected, not faults: the Operator may get one task saying its guidance changed, and a seat can get an old message again,
@@ -121,7 +138,13 @@ The rehearsal's starts detached none.
 2. `rig daemon stop`. Go on only if it prints `Daemon stopped` and nothing listens on 7433 (`ss -ltn`).
 3. `node scripts/switch-build.mjs switch "$OLD"` from `$SRC`, while the old build is still in `$KEEP/standby`. Otherwise
    `npm install -g "$KEEP/$OLD/openrig-cli-0.7.30.tgz"`.
-4. Start it with the saved environment, then run the checks above, with `rig --version` showing `6937d3c3`.
+4. Put the old build's copies back, if the switch moved them:
+
+   ```
+   (cd "$KEEP/$OLD/copies" && for d in .openrig/plugins/openrig-core $(ls -d .claude/skills/* .agents/skills/*); do
+     mkdir -p "$KEEP/$NEW/copies/$(dirname "$d")" && { [ ! -e ~/"$d" ] || mv -T ~/"$d" "$KEEP/$NEW/copies/$d"; } && mv -T "$d" ~/"$d" && echo "put back $d"; done)
+   ```
+5. Start it with the saved environment, then run the checks above, with `rig --version` showing `6937d3c3`.
 
 This keeps the live database, so nothing is replaced with an older copy. It has only been tried on a copy, where the old
 build:

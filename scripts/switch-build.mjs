@@ -76,7 +76,9 @@ function switchTo(live, standby, commit) {
   exchange(from, to);
   const now = versionIn(live);
   if (!isBuild(now, commit)) {
-    exchange(from, to);
+    try { exchange(from, to); } catch (error) {
+      throw new Refused(`The new build printed ${now ?? "nothing"} and is still installed, because putting the old one back failed: ${error.message}. The old build is in ${standby}.`);
+    }
     throw new Refused(`The new build printed ${now ?? "nothing"} once installed, so it's back on ${versionIn(live)}.`);
   }
   // A command only the new build has. One only the old build had keeps its link, for going back.
