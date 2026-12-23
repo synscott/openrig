@@ -4017,8 +4017,51 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
       repo.recordKeptHandoff({ source: repo.getById(item.qitemId)!, fromSession: "orch@test", toSession: "flatseat", successorId: `qitem-successor-${n}`, hostId, receiver: "", boundary: 0 });
     const states = () => f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%'").pluck().all();
     await vi.waitFor(() => expect(states()).toEqual(["failed", "failed"]));
-    return { f, repo, states };
+    return { f, repo, states, qitemId: item.qitemId };
   }
+
+  it.each((["offer", "clear pass"] as const).flatMap(by => ([1, 2, 3] as const).map(at => [by, at] as const)))(
+    "two notices on one row, and another send's newer result on it (%s, before send %i): the result stays, and both notices arrive once", async (by, at) => {
+      let owed = false;
+      const { f, repo, states, qitemId } = await twoNoticesOnOneRow(() => owed);
+      const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+      const newer = "indeterminate:another send, unconfirmed", result = () => repo.getById(qitemId)!.lastNudgeResult;
+      const send = f.transport.send.bind(f.transport);
+      let sends = 0;
+      const other = () => { repo.recordNudgeAttempt(qitemId, newer); owed = true; };
+      const spy = vi.spyOn(f.transport, "send").mockImplementation((...args) => { if (++sends === at) other(); return send(...args); });
+      f.bodies.a = "";
+      await pass();
+      if (at === 3) other(); // after the second
+      expect(states()).toEqual([at > 1 ? "delivered" : "failed", at > 2 ? "delivered" : "failed"]);
+      expect(result()).toBe(newer);
+      expect(repo.draftRefusedWakeSeats()).toHaveLength(at > 2 ? 0 : 1);
+      owed = false;
+      await pass(); await pass();
+      expect(states()).toEqual(["delivered", "delivered"]);
+      expect(spy.mock.calls.length - (at > 2 ? 0 : 1)).toBe(2);
+      expect(repo.draftRefusedWakeSeats()).toEqual([]);
+    });
+
+  it("refused notices whose row was reopened are not sent, and are no longer offered", async () => {
+    const { f, repo, qitemId } = await twoNoticesOnOneRow();
+    repo.update({ qitemId, actorSession: "orch@test", state: "pending", reopen: true, transitionNote: "reopened" });
+    repo.recordNudgeAttempt(qitemId, "verified");
+    f.bodies.a = "";
+    const sent = vi.spyOn(f.transport, "send");
+    await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(sent).not.toHaveBeenCalled();
+    expect(repo.draftRefusedWakeSeats()).toEqual([]);
+  });
+
+  it("a notice refused before notices kept their own refusal is still found by its row's result", async () => {
+    const { f, repo, states } = await twoNoticesOnOneRow();
+    f.db.prepare("UPDATE outbox_entries SET tags = NULL").run();
+    expect(repo.draftRefusedWakeSeats()).toHaveLength(1);
+    f.bodies.a = "";
+    await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(states()).toContain("delivered");
+  });
 
   it("several notices on one row: a pass stops at the first one refused, and all arrive once the draft goes", async () => {
     const { f, repo, states } = await twoNoticesOnOneRow();
