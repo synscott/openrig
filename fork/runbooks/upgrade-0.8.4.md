@@ -1,5 +1,8 @@
 # Move the fleet from 0.7.30 (6937d3c3) to the fork's 0.8.4
 
+**Done on 2026-12-23**: `0.8.4 (c4d257d9)` has run since 03:15Z. [What happened](#what-happened-on-2026-12-23) has the
+details. The steps below include what that install taught us. Use them for the next build with new migrations, and for going back.
+
 Syn says yes first. operator-agent@kernel runs it. It adds to [rollback](rollback.md); it doesn't replace it.
 
 Set these once, in the shell that runs the steps:
@@ -16,7 +19,7 @@ KEEP=~/openrig-builds
 1. Keep the running build's package:
 
    ```
-   mkdir -p -m 700 "$KEEP/$OLD" "$KEEP/$NEW" "$KEEP/backups"
+   mkdir -p -m 700 "$KEEP" && mkdir -p -m 700 "$KEEP/$OLD" "$KEEP/$NEW" "$KEEP/backups"
    cp ~/code/openrig-run/packages/cli/openrig-cli-0.7.30.tgz "$KEEP/$OLD/"
    sha256sum "$KEEP/$OLD/openrig-cli-0.7.30.tgz"
    ```
@@ -57,7 +60,16 @@ KEEP=~/openrig-builds
    cd ~/code/openrig-fork && git pull --ff-only && npm ci && npm run build -w packages/work-rules && npm run build -w packages/daemon
    ```
 
-6. Write down what is running: `rig ps --nodes -A --json > "$KEEP/seats-before.json"` and
+6. Save the running daemon's environment. A daemon started from a seat's shell takes on that seat's `OPENRIG_*` and
+   `CLAUDE_*` variables, so start it with the old daemon's environment instead. The file can hold secrets: keep it
+   private and delete it when you're done.
+
+   ```
+   PID=$(ss -ltnp | grep '127.0.0.1:7433 ' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+   (umask 077; cat "/proc/$PID/environ" > "$KEEP/daemon-env.bin")
+   ```
+
+7. Write down what is running: `rig ps --nodes -A --json > "$KEEP/seats-before.json"` and
    `tmux list-panes -a -F '#{session_name} #{pane_pid}' | sort > "$KEEP/panes-before.txt"`.
 
 ## The switch
@@ -77,7 +89,11 @@ Never use `rig down`: it stops the seats.
 3. `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz`
    `rig` is missing for a moment while npm replaces it, so a seat's `rig` command can fail until the daemon is back up.
    Tell the seats first.
-4. `rig daemon start`. In the rehearsal it took about 4.4 s, including the 26 migrations.
+4. Start the daemon with the saved environment. It took about 5 s, including the 26 migrations.
+
+   ```
+   python3 -c 'import os,subprocess,sys; e=dict(x.split(b"=",1) for x in open(sys.argv[1],"rb").read().split(b"\0") if b"=" in x); sys.exit(subprocess.run([sys.argv[2],"daemon","start"],cwd=os.path.expanduser("~"),env={k:v for k,v in e.items() if not k.startswith(b"OPENRIG_")}).returncode)' "$KEEP/daemon-env.bin" "$(npm prefix -g)/bin/rig"
+   ```
 
 ## Check that it worked
 
@@ -100,7 +116,7 @@ The rehearsal's starts detached none.
 
 1. `rig daemon stop`
 2. `npm install -g "$KEEP/$OLD/openrig-cli-0.7.30.tgz"`
-3. `rig daemon start`, then the checks above, with `rig --version` showing `6937d3c3`.
+3. Start it as in step 4 of the switch, then run the checks above, with `rig --version` showing `6937d3c3`.
 
 Keep the live database: the old build opened the upgraded copy, read a row 0.8.4 had written, and created, claimed and
 closed a row of its own. Nothing written since the upgrade is lost this way. Not shown: running the fleet on it for
@@ -113,13 +129,29 @@ the daemon stopped, don't delete them, and copy the backup's `openrig.sqlite` in
 ## Before joining a network
 
 - Ask whoever runs the hub whether it is ready for OpenRig 0.8.2 or later.
-- This machine's network ID is `host-a28ad54f` (`selfHostId` in `curl -s http://127.0.0.1:7433/healthz`).
+- This machine's network ID is `selfHostId` in `curl -s http://127.0.0.1:7433/healthz`. Keep it out of this public repository.
 - On a network you own, if your account lists this machine as your own computer, enrolling also shares the fleet
   inventory by default: machines, rigs, seats, runtimes, states and last activity, every 5 minutes. To stop it:
   `rig network sharing <network> off`. The first upload may already have gone out by then.
 - Enrolling sends this computer's host name. To send another name: `rig config set host.name <name>` first.
 - A connected seat's name needs exactly one dash before the `@`, with only lowercase letters and digits around it.
   `operator-agent@kernel` fits; `main-projects-implementer@openrig-maintenance` doesn't.
+
+## Turn Studio on
+
+A separate step, after the checks: `rig config set ui.enabled true`, then stop and start the daemon again, because the
+setting is read once at start. Studio then adds daily Press reminders for team leads. Look at them with `rig watchdog list`
+and stop the ones nobody wants. Studio has no sign-in: any program on this PC can use it as you.
+
+## What happened on 2026-12-23
+
+- operator-agent@kernel ran the steps. The service was down for 78 seconds: stop at 03:13:53Z, the backup and its
+  restore test 41 s, the install 31 s, the start 5 s.
+- Every seat kept its process, none showed as detached, and all 22 seats read back.
+- One thing differed from the steps: the daemon was started with the old daemon's environment (now step 6).
+- Studio was then turned on. It added 8 reminders and operator-agent stopped 4. The rehearsal had said 5, because it
+  stopped looking 15 seconds after the start.
+- Going back wasn't needed, so it is still only rehearsed.
 
 ## What the rehearsal showed (2026-12-23)
 

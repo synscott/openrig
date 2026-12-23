@@ -1,11 +1,13 @@
 # Rollback: back to the previous fork build
 
-The fleet runs a **fork build**, not the npm release. On 2026-12-10 `rig --version` prints `0.7.30 (6937d3c3)`: fork
-`main` at pull request #16, installed at 14:02. The build before it was `0dcfc208` (pull request #11), installed
-2026-12-09. Rolling back means installing the previous fork build's tarball again. Going back to the npm release is the
-last resort, under [Back to the npm release](#back-to-the-npm-release).
+The fleet runs a **fork build**, not the npm release. Since 2026-12-23 `rig --version` prints `0.8.4 (c4d257d9)`: fork
+`main` at pull request #49. The build before it was `0.7.30 (6937d3c3)`, and its tarball is kept in
+`~/openrig-builds/6937d3c3/`. Between those two builds there are 26 migrations: go back with
+[the 0.8.4 runbook](upgrade-0.8.4.md#go-back).
 
-Every fork build reports the same version, `0.7.30`. Only the commit in brackets tells two builds apart.
+Rolling back means installing the previous fork build's tarball again. Going back to the npm release is the last resort, under [Back to the npm release](#back-to-the-npm-release).
+
+Fork builds on the same OpenRig release report the same version. Only the commit in brackets tells them apart.
 
 ## Is a fork build running, and which one?
 
@@ -49,7 +51,8 @@ start and verification steps, and the cases where you stop and hand back. For th
 1. Run `rig daemon stop`. Check that the listener on 7433 and the daemon process are gone.
 2. Install the previous build: `npm install -g ~/openrig-builds/<previous commit>/openrig-cli-0.7.30.tgz`.
    Install after the stop and before the start, so the old daemon never runs over replaced files.
-3. Run `rig daemon start`.
+3. Run `rig daemon start`. From a seat's shell, start it with the old daemon's environment instead
+   ([how](upgrade-0.8.4.md#the-switch), step 4).
 
 In the drill, a stub seat's pane process kept the same pid through the stop, the install and the start, both ways.
 That shows a daemon switch doesn't relaunch a seat. Check real seats with the step 9 checks below.
@@ -60,7 +63,8 @@ Pick the database:
 - **The new build applied migrations:** start the previous build against the live database first. Check
   `rig daemon status`, `rig ps --nodes -A --json` and a queue read. Restore the pre-switch backup only if the previous
   build fails against the live database. A restore loses everything recorded since the backup, so it is Syn's decision.
-  The drill didn't exercise this case: no migrations separate the two builds it used.
+  The drill didn't exercise this case: no migrations separate the two builds it used. The
+  [0.8.4 rehearsal](upgrade-0.8.4.md#go-back) did, on a copy.
 
 If no tarball was kept, rebuild one from the commit in the build worktree: check out the commit, run `npm ci` and
 `npm run build:package`, then run `npm pack` in `packages/cli`. `build:package` assembles the daemon, UI and TUI

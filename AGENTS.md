@@ -81,7 +81,7 @@ fact: "clean clone of fork main (`git status -sb`)". If you didn't run one, writ
   (`.agents/skills/developing-openrig/SKILL.md`).
 - Checking a running OpenRig without disturbing it: the `control-openrig` skill.
 - Friction and cleanup cards: the `friction-log` skill; triage rules in fork/decisions/0004.
-- Runbooks: [rollback](fork/runbooks/rollback.md), [backup and restore](fork/runbooks/backup-restore.md),
+- Runbooks: [rollback](fork/runbooks/rollback.md), [move to 0.8.4 and back](fork/runbooks/upgrade-0.8.4.md), [backup and restore](fork/runbooks/backup-restore.md),
   [automations](fork/runbooks/automations.md). Flags: [fork/flags.md](fork/flags.md).
 
 ## Two OpenRigs
