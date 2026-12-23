@@ -7,6 +7,8 @@
 # 137 with a "MEMORY CAP HIT" line when the cap killed one of its processes: that is a leak to find, not a test to rerun.
 # Without systemd user scopes it warns and caps each Node process's heap instead (NODE_OPTIONS=--max-old-space-size),
 # which does not bound the total. With --require-hard-cap before <max>, it refuses instead (exit 2).
+# While a gate runs it doesn't start the command (exit 3), or only warns when that names a few test files
+# (scripts/beside-gate.mjs). OPENRIG_BESIDE_GATE=1 starts it anyway.
 set -u
 require_hard_cap=
 if [ "${1:-}" = "--require-hard-cap" ]; then
@@ -35,6 +37,12 @@ if [ -n "${OPENRIG_RUN_CAPPED_SCOPE:-}" ]; then
   fi
   exit "$code"
 fi
+
+# Only its own "stop" stops the run: where the check itself can't run, the command still does.
+node "$(dirname "$0")/beside-gate.mjs" run-capped "$@"
+[ $? = 3 ] && exit 3
+# What runs inside has been let through, so a run it starts in turn isn't asked again.
+export OPENRIG_BESIDE_GATE=1
 
 # OpenRig gives seats DBUS_SESSION_BUS_ADDRESS=disabled:, which systemd-run can't connect to. Without the variable it
 # finds the user's systemd through XDG_RUNTIME_DIR. The inner `env` gives the command its caller's value back.

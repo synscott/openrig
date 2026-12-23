@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+// A gate elsewhere on the machine must not stop these runs; beside-gate.test.mjs covers that.
+process.env.OPENRIG_BESIDE_GATE = "1";
 const script = fileURLToPath(new URL("./run-capped.sh", import.meta.url));
 const { DBUS_SESSION_BUS_ADDRESS: _bus, ...noBus } = process.env;
 const runIn = (env, ...args) => spawnSync(script, args, { encoding: "utf8", timeout: 60_000, env });

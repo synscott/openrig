@@ -33,6 +33,8 @@ you run it:
 - **A red gate is a real failure**: find its cause, don't rerun for luck. Only tests listed in
   `fork/gate-known-failures.json` are excused (temporary rule in fork/decisions/0002); the list is empty now.
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
+  Meanwhile `run-capped.sh` and the pre-push hook don't start (exit 3), because extra load has turned gates red. One to
+  three named test files only get a warning. `OPENRIG_BESIDE_GATE=1` overrides both.
 - **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
   counts as dirty (exit 3), and often an untracked `.mcp.json`. Exclude them, and the verdict folder, once per clone:
   `printf '/CLAUDE.md\n/.mcp.json\n.autopilot/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"`
