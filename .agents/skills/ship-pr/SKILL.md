@@ -107,6 +107,12 @@ through the check. It reads all the text, then runs `gh` only when the text is c
 node scripts/publish-check.mjs gh pr create --repo synscott/openrig --base main --head <branch> --title <title> --body-file <file>
 ```
 
+`gh pr edit` fails on this repository. To change a pull request's text, use `gh api`, then read the body back:
+
+```
+node scripts/publish-check.mjs gh api -X PATCH repos/synscott/openrig/pulls/<number> -F body=@<file>
+```
+
 When it stops a command, write `<name>` in place of the name and run it again. The pre-push hook checks commits the same
 way; there, rewrite the unpushed commit that holds the name. If it says the name can't be read, look for the name yourself
 before posting.
@@ -123,7 +129,8 @@ Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
 - **Risk tier** and why.
 - **Review**: the outcome of the seat review (step 4) and what it found.
 - **System recap**: two or three sentences on how the system now behaves.
-- **Skills used**: the skills you loaded for this change, by name.
+- **Skills used**: for each stage this change went through ([Skills per stage](#skills-per-stage)), the skills you
+  loaded, by name, or "not loaded" and why.
 
 ## 4. Review (every tier)
 
