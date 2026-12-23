@@ -1509,6 +1509,38 @@ export class StartupOrchestrator {
   }
 
   /**
+   * At a daemon start, before anything here launches: a start the previous process never finished says it needs
+   * attention. What its agent already received isn't known, so it isn't offered for continuing, and a live prompt
+   * doesn't clear it. Only the seat's running session counts, and only when its own start began: a plain launch opens a
+   * terminal and stays pending for good, and a seat being stopped is its stop's to settle. Returns the session names.
+   */
+  markInterruptedStartups(): string[] {
+    const seats = this.db.prepare(`
+      SELECT n.rig_id AS rigId, n.id AS nodeId, s.id AS sessionId, s.session_name AS sessionName
+      FROM nodes n
+      JOIN rigs r ON r.id = n.rig_id
+      JOIN sessions s ON s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY created_at DESC, id DESC LIMIT 1)
+      WHERE r.archived_at IS NULL AND s.status = 'running' AND s.startup_status = 'pending' AND s.intentionally_stopped = 0
+        AND (SELECT type FROM events WHERE node_id = n.id
+          AND type IN ('node.launched', 'node.startup_pending', 'node.startup_ready', 'node.startup_failed')
+          ORDER BY seq DESC LIMIT 1) = 'node.startup_pending'
+    `).all() as Array<{ rigId: string; nodeId: string; sessionId: string; sessionName: string }>;
+    for (const { rigId, nodeId, sessionId, sessionName } of seats) {
+      const event = this.db.transaction(() => {
+        this.sessionRegistry.updateStartupStatus(sessionId, "attention_required");
+        return this.eventBus.persistWithinTransaction({
+          type: "node.startup_failed", rigId, nodeId, sessionId, hasPendingWork: true,
+          error: "The daemon stopped before this seat's startup finished, so it may have missed its identity prompt or startup files. "
+            + `Look at ${sessionName} and supply by hand what it missed, then run:\nrig seat clear-attention ${shellQuote(sessionName)} --reason "startup context checked"`,
+          notContinuable: "the daemon stopped during this start, so what the seat already received isn't known",
+        });
+      })();
+      this.eventBus.notifySubscribers(event);
+    }
+    return seats.map((seat) => seat.sessionName);
+  }
+
+  /**
    * Wait for harness readiness with exponential backoff.
    * Backoff: 1s → 2s → 4s → 8s → 16s (capped); the caller supplies the deadline.
    */
