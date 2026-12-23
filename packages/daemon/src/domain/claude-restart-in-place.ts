@@ -8,7 +8,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { EventBus } from "./event-bus.js";
 import type { ResumeMetadataRefresher } from "./resume-metadata-refresher.js";
-import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegistry } from "./session-registry.js";
+import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation, type ClaudeConversationRow, type ClaudeLaunchFenceSnapshot, type SessionRegistry } from "./session-registry.js";
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
 import {
@@ -104,8 +104,8 @@ export interface ClaudeRestartDeps {
   daemonStartedAt?: Date;
   /** The hook bridge, whose in-memory arm for the seat ends when its Claude is about to be stopped (#3766). */
   hookBridge?: { retireArm(nodeId: string): void } | null;
-  /** Brings the seat's stored conversation to the one its running Claude is in before a restart plans to resume it. */
-  conversations?: Pick<ResumeMetadataRefresher, "followOwnClaude"> | null;
+  /** Finds the conversation the seat's running Claude is in: a plan previews it, the restart records it. */
+  conversations?: Pick<ResumeMetadataRefresher, "followOwnClaude" | "previewOwnClaude"> | null;
 }
 
 export interface ClaudeRestartTarget {
@@ -331,6 +331,13 @@ export class ClaudeInPlaceRestart {
     }
     const fleet = input.fleetRun ? { fleetRun: input.fleetRun } : {};
     const { sessionName, seat } = target;
+    // The restart itself records the conversation its plan found. One that moved since the plan was compared stops it here.
+    await this.deps.conversations?.followOwnClaude({ nodeId: seat.nodeId, sessionId: target.sessionId, sessionName, cwd: target.binding.cwd });
+    if (this.sessionRow(target.sessionId)?.resume_token?.trim() !== report.conversation.requested) {
+      return { ok: false, code: "plan_changed", plan: { ...report, message: "The plan this restart started from." },
+        message: "The seat's conversation changed while the restart was starting; nothing was stopped.",
+        guidance: "Show the plan again and run the restart again if it's still wanted." };
+    }
     return whileRestartInFlight(seat.nodeId, async () => {
       this.persist({
         type: RESTART_STARTED, runtime: "claude-code", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
@@ -596,8 +603,8 @@ export class ClaudeInPlaceRestart {
       return { ok: false, code: "pane_unverified", message: `Session "${sessionName}" must have exactly the seat's bound pane ${pane ?? "(none)"}; observed ${panes.map((p) => p.id).join(", ") || "no panes"}. Nothing was stopped.` };
     }
 
-    await this.deps.conversations?.followOwnClaude({ nodeId: seat.nodeId, sessionId: target.sessionId, sessionName, cwd: binding.cwd });
-    const row = this.sessionRow(target.sessionId);
+    const row = await this.deps.conversations?.previewOwnClaude({ nodeId: seat.nodeId, sessionId: target.sessionId, sessionName, cwd: binding.cwd })
+      ?? this.sessionRow(target.sessionId);
     const token = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
     if (!token) {
       return { ok: false, code: "resume_binding_unverified", message: "The seat's session has no stored Claude conversation id, so there is nothing to resume in place.",
@@ -865,10 +872,8 @@ export class ClaudeInPlaceRestart {
   }
 
 
-  private sessionRow(sessionId: string) {
-    return this.deps.db.prepare("SELECT resume_type, resume_token, resume_provenance, resume_rotated_from, resume_rotated_process, resume_launch_process FROM sessions WHERE id = ?")
-      .get(sessionId) as { resume_type: string | null; resume_token: string | null; resume_provenance: string | null; resume_rotated_from: string | null;
-        resume_rotated_process: string | null; resume_launch_process: string | null } | undefined;
+  private sessionRow(sessionId: string): ClaudeConversationRow | undefined {
+    return this.deps.db.prepare(`SELECT resume_type, ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`).get(sessionId) as ClaudeConversationRow | undefined;
   }
 
   /** The conversation the replacement is on: the requested one, or a rotation of it that this launch's own process

@@ -1479,8 +1479,13 @@ describe("rig seat restart --keep-conversation, Claude: a /clear whose hook neve
   it.each(["shell_backed", "direct_native"] as const)("plans and resumes the conversation Claude is in now, not the stored one (%s)", async (shape) => {
     const w = world({ shape, liveConversation: ROTATED });
     w.sessionRegistry.recordHookSessionIdentity(w.session.id, "claude_id", TOKEN, { source: "startup", currentGeneration: true });
+    const recorded = () => w.db.prepare("SELECT * FROM sessions ORDER BY id").all();
+    const before = recorded();
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(plan).toMatchObject({ ok: true, conversation: { requested: ROTATED, proof: "rotation" } });
+    // A plan only reads: the restart is what records the conversation it found.
+    expect(recorded()).toEqual(before);
+    expect(w.stored()).toBe(TOKEN);
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", conversation: { requested: ROTATED } });
     expect(w.builds.map((build) => build.resumeToken)).toEqual([ROTATED]);
     expect(w.stored()).toBe(ROTATED);

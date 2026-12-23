@@ -56,6 +56,7 @@ const CLEAR_ROTATION_ON_TOKEN_CHANGE =
 
 /** The columns `claudeResumeRotation` reads. */
 export const CLAUDE_RESUME_ROTATION_COLUMNS = "resume_token, resume_provenance, resume_rotated_from, resume_rotated_process, resume_launch_process";
+export type ClaudeConversationRow = Record<"resume_type" | "resume_token" | "resume_provenance" | "resume_rotated_from" | "resume_rotated_process" | "resume_launch_process", string | null>;
 
 function launchedProcess(json: string | null | undefined): (ClaudeLaunchedProcess & { token?: unknown }) | null {
   try {
@@ -1025,6 +1026,20 @@ export class SessionRegistry {
       { resume_token: string | null; resume_launch_process: string | null } | undefined;
     const process = launchedProcess(row?.resume_launch_process);
     return { token: row?.resume_token?.trim() || null, process: process ? { pid: process.pid, startedAt: process.startedAt } : null };
+  }
+
+  /** This row's conversation record as `write` would leave it; `write`'s changes are rolled back. */
+  claudeConversationAfter(sessionId: string, write: () => void): ClaudeConversationRow | undefined {
+    const undo = new Error("preview only");
+    let row: ClaudeConversationRow | undefined;
+    try {
+      this.db.transaction(() => {
+        write();
+        row = this.db.prepare(`SELECT resume_type, ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`).get(sessionId) as ClaudeConversationRow | undefined;
+        throw undo;
+      })();
+    } catch (error) { if (error !== undo) throw error; }
+    return row;
   }
 
   /** Record the conversation the seat's own Claude was read to be in now, for a `/clear` whose hook never arrived. It is
