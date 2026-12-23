@@ -13,6 +13,11 @@ import { reusedStatement } from "../db/reused-statement.js";
 import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
+/** False on a store from before migration 167. */
+function hasHandoverAttempts(db: Database.Database): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_handover_attempts'").get() !== undefined;
+}
+
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
 export type OccupantKind = "initial" | "handover" | "adopt" | "fresh";
 export interface OccupantTenure {
@@ -613,6 +618,33 @@ export class SessionRegistry {
     return Boolean(this.db.prepare(
       "SELECT 1 FROM occupant_tenures WHERE node_id = ? AND generation_uuid = ? LIMIT 1",
     ).get(nodeId, generationUuid));
+  }
+
+  /** Every generation whose work ends when `retiring` gives way: its own, the seat's earlier ones (a restore registers the
+   *  same conversation again, so one agent's work can carry several), and the successors of the seat's failed handovers.
+   *  Never a later one or `successor`. Only `retiring` when the ledger doesn't know it. */
+  generationsRetiredWith(retiring: string, successor?: string): string[] {
+    const tenure = this.db.prepare("SELECT node_id, generation_ordinal FROM occupant_tenures WHERE generation_uuid = ?")
+      .get(retiring) as { node_id: string; generation_ordinal: number } | undefined;
+    if (!tenure) return [retiring];
+    const earlier = this.db.prepare("SELECT generation_uuid AS generation FROM occupant_tenures WHERE node_id = ? AND generation_ordinal <= ?")
+      .all(tenure.node_id, tenure.generation_ordinal) as Array<{ generation: string }>;
+    const unadopted = hasHandoverAttempts(this.db)
+      ? this.db.prepare(`SELECT successor_generation AS generation FROM seat_handover_attempts a WHERE node_id = ?
+          AND NOT EXISTS (SELECT 1 FROM occupant_tenures t WHERE t.generation_uuid = a.successor_generation)`)
+        .all(tenure.node_id) as Array<{ generation: string }>
+      : [];
+    return [...earlier, ...unadopted].map((row) => row.generation).filter((generation) => generation !== successor);
+  }
+
+  /** The generation to stamp on what this request does as `sessionName`, when it isn't the seat's registered one: that of
+   *  a failed handover's successor, which runs and works in the seat before `--recover` registers it. The caller's own
+   *  claim counts only when it names exactly that successor; otherwise undefined, and the registered one is used. */
+  unadoptedSuccessorGeneration(sessionName: string, claimed: string): string | undefined {
+    if (!hasHandoverAttempts(this.db)) return undefined;
+    const nodeId = this.resolveAddress(sessionName)?.nodeId;
+    return nodeId && this.db.prepare("SELECT 1 FROM seat_handover_attempts WHERE node_id = ? AND phase = 'failed' AND successor_generation = ?")
+      .get(nodeId, claimed) ? claimed : undefined;
   }
 
   /** True when this generation is registered for this node and only no-launch adoptions ('adopt': reconcile, bind,

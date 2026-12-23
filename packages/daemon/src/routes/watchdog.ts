@@ -14,6 +14,7 @@ import {
 import { parseWatchdogSpec, type WatchdogPolicyEngine } from "../domain/watchdog-policy-engine.js";
 import { updateWatchdogJob } from "../domain/watchdog-job-update.js";
 import { requireSenderIdentity } from "./require-sender-identity.js";
+import { unadoptedCallerGeneration } from "./runtime-switch-custody.js";
 
 /** The most jobs one page of GET /list returns. */
 const WATCHDOG_LIST_PAGE_MAX = 1000;
@@ -183,6 +184,7 @@ export function watchdogRoutes(): Hono {
         activeWakeIntervalSeconds: body.activeWakeIntervalSeconds,
         scanIntervalSeconds: body.scanIntervalSeconds,
         registeredBySession: sender.session,
+        registrantGeneration: unadoptedCallerGeneration(c, sender.session),
         watchedFilePath,
         thresholdBytes: isContextUsageThreshold
           ? (body.thresholdBytes ?? specThresholdBytes)

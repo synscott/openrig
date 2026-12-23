@@ -1,7 +1,16 @@
 import type Database from "better-sqlite3";
+import type { Context } from "hono";
+import type { SessionRegistry } from "../domain/session-registry.js";
 
 /** The caller's occupant generation from its seat env, stamped by the CLI (`X-OpenRig-Occupant-Generation`). */
 export const OCCUPANT_GENERATION_HEADER = "x-openrig-occupant-generation";
+
+/** The generation to stamp on this request's work when the caller is the running successor of its seat's failed handover,
+ *  which isn't registered until it is recovered; undefined for every other caller. */
+export function unadoptedCallerGeneration(c: Context, session: string): string | undefined {
+  const claimed = c.req.header(OCCUPANT_GENERATION_HEADER);
+  return claimed ? (c.get("sessionRegistry" as never) as SessionRegistry | undefined)?.unadoptedSuccessorGeneration(session, claimed) : undefined;
+}
 
 export interface RuntimeSwitchCustodyRefusal {
   status: 409;

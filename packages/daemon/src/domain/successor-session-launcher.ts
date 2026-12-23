@@ -253,6 +253,9 @@ export class SuccessorSessionLauncher {
     occupantGeneration?: string | null;
     /** Synchronous physical-cutover observer; runs after the retiree is proven gone and before respawn. */
     onReplacementStarted?: () => void;
+    /** Runs once the successor's harness was launched into the pane, before the wait for it to become ready. */
+    onSuccessorLaunched?: (launched: { tmuxPane: string; retireeExit: "graceful" | "forced"; resumeToken?: string; resumeType?: string;
+      appliedLaunch?: AppliedLaunchObservation; launchedExecutable?: { path: string; isScript: boolean } }) => void;
     /** OPR.0.5.5.5 fork source: the successor launches as a NATIVE FORK of this
      *  resolved id (adapter forkSource seam) — it carries the incumbent's
      *  conversation from its first byte; the returned resume token is the NEW
@@ -442,7 +445,8 @@ export class SuccessorSessionLauncher {
     //    can tell the operator that a retry would end it.
     // A community harness's successor records the harness and its preset's runner declaration as launched (at commit).
     const communityHarness = launchedCommunityHarness(adapter);
-    const started = await this.startAgent(input.node, departingSession, pane.id, cwd, input.forkSource, input.occupantGeneration, undefined, binding, adapter, input.firstInputText);
+    const started = await this.startAgent(input.node, departingSession, pane.id, cwd, input.forkSource, input.occupantGeneration, undefined, binding, adapter, input.firstInputText,
+      (launched) => input.onSuccessorLaunched?.({ tmuxPane: pane.id, retireeExit: terminated.path, ...launched }));
     warnings.push(...(started.notes ?? []));
     if (!started.ok) {
       return { ok: false, code: started.code, step: "start_agent", message: started.message, replacementStarted: true,
@@ -632,6 +636,8 @@ export class SuccessorSessionLauncher {
     /** The adapter a handover already resolved and preflighted; a staged switch resolves its target here. */
     resolvedAdapter?: RuntimeAdapter,
     firstInputText?: string,
+    onLaunched?: (launched: { resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation;
+      launchedExecutable?: { path: string; isScript: boolean } }) => void,
   ): Promise<{ ok: true; firstInput?: FirstInputPassed; activityGrantId?: string; resumeToken?: string; resumeType?: string; resumeProvenance?: "launcher" | "passed"; launchResultFile?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[]; launchedExecutable?: { path: string; isScript: boolean } }
     | { ok: false; firstInput?: FirstInputPassed; code: string; message: string; notes?: string[]; launched?: true; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; launchedExecutable?: { path: string; isScript: boolean } }> {
     const adapter = resolvedAdapter ?? this.adapterFor(node.runtime);
@@ -689,6 +695,7 @@ export class SuccessorSessionLauncher {
     }
     const launchedExecutable = launch.launchedExecutable ? { launchedExecutable: launch.launchedExecutable } : {};
     const appliedLaunch = launch.appliedLaunch ? { appliedLaunch: launch.appliedLaunch } : {};
+    onLaunched?.({ ...(resumeToken ? { resumeToken, resumeType } : {}), ...appliedLaunch, ...launchedExecutable });
 
     // OPR.0.4.3.04 rev2 code-review fix — checkReady/waitForReady can THROW after
     // createSession already succeeded (adapter/socket/permission errors rethrow).

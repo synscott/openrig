@@ -3660,6 +3660,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     watchdog: watchdogJobsRepoInstance,
     // The names that reach a seat, so a job addressed to its logical or physical spelling counts as its own.
     addresses: sessionRegistry,
+    generations: sessionRegistry,
     // (e/Class-B) queue store — in-progress items claimed by the retiring generation release to pending.
     queue: queueRepoInstance,
     log: (msg) => console.warn(msg),
@@ -3677,6 +3678,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     for (const warning of await switches.recoverAll()) console.warn(`[runtime-switch] recovery: ${warning}`);
     const handovers = new SeatHandoverService(lifecycle);
     for (const warning of await handovers.recoverInterruptedClaudeForks()) console.warn(`[claude-fork] recovery: ${warning}`);
+    for (const warning of handovers.interruptedHandovers()) console.warn(`[seat-handover] ${warning}`);
   }
 
   // OPR.0.3.4.9 — periodic snapshot scheduler (crash-insurance floor).

@@ -895,8 +895,10 @@ export class SeatRuntimeSwitchService {
       observations.invalidateGeneration(ctx.predecessorGeneration);
       if (ctx.appliedLaunch) observations.recordGeneration(ctx.successorGeneration, ctx.appliedLaunch);
       // The claims stay with the seat: moved to the successor before ordinary invalidation could release them.
-      claimsMoved = this.deps.queueRepo?.transferClaimsByGeneration(ctx.predecessorGeneration, ctx.successorGeneration,
-        `moved: the seat's runtime switch ${ctx.id} (${node.runtime} → ${target}) committed; the claim is the successor's`, ctx.sessionName) ?? 0;
+      for (const generation of sessionRegistry.generationsRetiredWith(ctx.predecessorGeneration, ctx.successorGeneration)) {
+        claimsMoved += this.deps.queueRepo?.transferClaimsByGeneration(generation, ctx.successorGeneration,
+          `moved: the seat's runtime switch ${ctx.id} (${node.runtime} → ${target}) committed; the claim is the successor's`, ctx.sessionName) ?? 0;
+      }
       this.deps.occupantInvalidator?.invalidateRetiringOccupant({ retiringSessionName: ctx.sessionName, successorSessionName: ctx.sessionName,
         retiringGeneration: ctx.predecessorGeneration });
       db.prepare("UPDATE discovered_sessions SET status = 'vanished', claimed_node_id = NULL WHERE claimed_node_id = ?").run(node.id);

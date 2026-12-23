@@ -52,7 +52,7 @@ describe("#handover-wake: a blocked row's park timer across an occupant swap", (
     queue.attachWatchdogJobsRepository(jobs);
     invalidator = new DefaultOccupantInvalidator({
       enforcer: { invalidateOccupant() {} }, contextUsage: { invalidateOccupantSidecar() {} }, watchdog: jobs, queue,
-      addresses: sessionRegistry,
+      addresses: sessionRegistry, generations: sessionRegistry,
     });
   });
   afterEach(() => db.close());
@@ -211,6 +211,34 @@ describe("#handover-wake: a blocked row's park timer across an occupant swap", (
     swap();
 
     expect(jobState(own.jobId)).toBe("stopped");
+  });
+
+  // A restore resumes the same conversation but registers the seat again, so the agent's work is spread over two generations.
+  it("what the occupant set and claimed before a restore ends with it too, and the successor's own stays", async () => {
+    const earlier = reminderFor(SEAT);
+    const row = await queue.create({ sourceSession: "orch-lead@seat-rig", destinationSession: SEAT, body: "work" } as never);
+    queue.claim({ qitemId: row.qitemId, destinationSession: SEAT });
+    const { qitemId, wakeRef } = await park();
+    const others = reminderFor(SEAT, { registeredBy: OTHER });
+    const register = () => sessionRegistry.updateStatus(sessionRegistry.registerSession(seatNodeId, SEAT).id, "running");
+    const first = gen(SEAT);
+    register();
+    const retiring = gen(SEAT)!;
+    expect(retiring).not.toBe(first);
+    const later = reminderFor(SEAT);
+    register(); // the successor
+    const successors = reminderFor(SEAT);
+    const claimed = await queue.create({ sourceSession: "orch-lead@seat-rig", destinationSession: SEAT, body: "next" } as never);
+    queue.claim({ qitemId: claimed.qitemId, destinationSession: SEAT });
+
+    invalidator.invalidateRetiringOccupant({ retiringSessionName: SEAT, successorSessionName: SEAT, retiringGeneration: retiring });
+
+    expect([earlier, later].map((job) => jobState(job.jobId))).toEqual(["stopped", "stopped"]);
+    expect(queue.getById(row.qitemId)!.state).toBe("pending");
+    expect([successors, others].map((job) => jobState(job.jobId))).toEqual(["active", "active"]);
+    expect(queue.getById(claimed.qitemId)!.state).toBe("in-progress");
+    expect(jobState(wakeRef)).toBe("active");
+    expect(wakeLive(qitemId)).toBe(true);
   });
 
   it("control: an operator watchdog attached to the blocked row still stops (custom job, not queue-generated)", async () => {
