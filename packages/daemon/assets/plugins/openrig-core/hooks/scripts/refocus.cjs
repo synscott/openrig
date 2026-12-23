@@ -620,6 +620,8 @@ function runsForThisSeatsProject(env = process.env) {
   try { input = JSON.parse((await readStdin()) || "{}") || {}; } catch {}
   const event = input.hook_event_name || "UserPromptSubmit";
   const harness = runtime();
+  // A Claude subagent shares the seat's session; agent_id marks its events. They say nothing about the seat's own context.
+  if (harness === "claude" && input.agent_id) process.exit(0);
   const prepareForOmp = harness === "omp" && event === "UserPromptSubmit" && input.omp_prepare === true;
   const acceptForOmp = harness === "omp" && event === "OmpRefocusAccepted";
 
