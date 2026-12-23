@@ -1,6 +1,7 @@
 # 0003. Review by a seat, not by GitHub approvals
 
-Status: accepted, 2026-12-09 (Syn).
+Status: accepted, 2026-12-09 (Syn). Reviews for low and high risk changed on 2026-12-23
+([0006](0006-operator-agent-merges.md)).
 
 ## Context
 
@@ -9,7 +10,7 @@ the author looked. There is no AI-reviewer app on the repository and none is wan
 
 ## Decision
 
-- Medium and high risk pull requests are reviewed by an OpenRig reviewer seat that did not write the change. main-lead
+- Every pull request is reviewed by an OpenRig reviewer seat that did not write the change. main-lead
   routes the review as a queue row. The reviewer writes findings into the pull request body (a "Review" section) and
   closes the row; it scrutinizes any changed test expectation.
 - The ship loop counts the review through the check `reviewer-seat`, and never treats a GitHub approval as a person's
@@ -18,8 +19,8 @@ the author looked. There is no AI-reviewer app on the repository and none is wan
   where the transition log shows the tag was added before the close by the reviewer who closed it (the row's
   destination), not by the author.
   Denied, canceled or superseded is a failure; anything else, including a review of an earlier commit, is pending.
-  So every new commit on a medium or high pull request needs a fresh review.
-- There is no approval gate on GitHub. High risk also waits for Syn.
+  So every new commit needs a fresh review.
+- There is no approval gate on GitHub. High risk also needs an independent Codex review and a written way back (0006).
 - No preview environments: the repository's private-daemon and stub-agent harnesses stand in for them.
 
 ## Consequences

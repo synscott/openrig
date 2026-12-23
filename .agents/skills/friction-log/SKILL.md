@@ -22,8 +22,8 @@ The body has three parts:
 - **How to reproduce.** Commands someone else can run.
 
 Priority: `P0` breaks work now; `P1` costs real time every week; `P2` recurring annoyance; `P3` minor. Add
-`needs-decision` when Syn must choose before anyone can act. While the ship loop is new, windows-t3@kernel holds the
-backlog: check `rig queue list -A --tag friction` first and add to an existing row instead of filing a duplicate.
+`needs-decision` when main-lead must choose before anyone can act. main-lead holds the backlog: check
+`rig queue list -A --tag friction` first and add to an existing row instead of filing a duplicate.
 
 No friction: say so, with the reason, in your hand-off ("friction: none, because ...").
 
