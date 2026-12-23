@@ -54,7 +54,7 @@ KEEP=~/openrig-builds
    backup's restore test otherwise fails with `unknownToThisCheckout`:
 
    ```
-   cd ~/code/openrig-fork && git pull --ff-only && npm ci && npm run build -w packages/daemon
+   cd ~/code/openrig-fork && git pull --ff-only && npm ci && npm run build -w packages/work-rules && npm run build -w packages/daemon
    ```
 
 6. Write down what is running: `rig ps --nodes -A --json > "$KEEP/seats-before.json"` and

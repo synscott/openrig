@@ -36,7 +36,7 @@ Run it from a checkout of this repository that has fetched `main`.
 2. Back up the home: `node scripts/backup-openrig.mjs --target <backup target>`
    ([backup and restore](backup-restore.md)). Then run `node scripts/restore-test.mjs --backup <the new folder>` and
    write down the folder. Run the restore test from a checkout of the new build with a built daemon
-   (`npm run build -w packages/daemon`). Without the build, the step `migrations-known` fails.
+   (`npm run build -w packages/work-rules && npm run build -w packages/daemon`). Without the build, the step `migrations-known` fails.
 3. Read the restore test's `pending` count. It is the number of migrations the new build will apply to the live
    database. Once they are applied, the old build runs against a schema it doesn't know. Between `0dcfc208` and
    `6937d3c3` the count was 0.

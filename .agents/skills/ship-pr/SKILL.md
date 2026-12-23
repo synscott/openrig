@@ -83,7 +83,7 @@ These four pass in host mode on main (e15201b, 2026-12-11). The others are not r
 the runner uses `packages/cli/dist`, and an old build tests old code:
 
 ```
-scripts/run-capped.sh 8G sh -c 'npm run build -w packages/daemon && npm run build -w packages/cli'
+scripts/run-capped.sh 8G sh -c 'npm run build -w packages/work-rules && npm run build -w packages/daemon && npm run build -w packages/cli'
 scripts/run-capped.sh 4G node --import tsx packages/daemon/scripts/run-scenarios.mjs packages/test-system/scenarios/<scenario>.yaml 2>&1 | tee .autopilot/scenario.log
 ```
 
