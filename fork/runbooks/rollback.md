@@ -53,7 +53,8 @@ start and verification steps, and the cases where you stop and hand back. For th
 3. Install the previous build: `npm install -g ~/openrig-builds/<previous commit>/openrig-cli-<its version>.tgz`.
    Install after the stop and before the start, so the old daemon never runs over replaced files.
    If the previous build is still in `~/openrig-builds/standby`, `node scripts/switch-build.mjs switch <previous commit>`
-   does this in one step instead, without `rig` going missing.
+   does this in one step instead, without `rig` going missing. Run it from a checkout of this repository that has the script.
+   If the switch to the newer build moved the plugin and skill copies aside, [put them back](upgrade-0.8.4.md#go-back) before the start.
 4. Start the daemon with the saved environment (same section). A plain `rig daemon start` from a seat's shell would give
    the daemon that seat's identity.
 
