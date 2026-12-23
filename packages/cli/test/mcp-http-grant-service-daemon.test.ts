@@ -20,6 +20,7 @@ import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../../daemon/src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../../daemon/src/domain/mission-control/mission-control-action-log.js";
+import { confirmedDaemonClients } from "./helpers/confirmed-daemon.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 import { addHumanFragment, loadHumanRegistry } from "../../daemon/src/domain/gateway/human-registry.js";
 import { setDefaultPerson } from "../../daemon/src/domain/gateway/participants.js";
@@ -65,6 +66,8 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
   let answer: () => [number, unknown];
   /** A daemon route made to fail: its answer, or undefined to serve the request as usual. */
   let broken: ((req: Request) => Response | undefined) | undefined;
+  /** The request handler of the daemon at daemonUrl. */
+  let route: (request: Request) => Response | Promise<Response>;
   let asked: Array<{ headers: http.IncomingHttpHeaders; body: string }>;
   const closers: Array<() => Promise<void>> = [];
   const saved = { home: process.env.OPENRIG_HOME, session: process.env.OPENRIG_SESSION_NAME };
@@ -83,7 +86,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     appDeps = { queueRepo: repo, missionControlWriteContract, filesAllowlist: [{ name: "proof", canonicalPath: shared }] };
     setup = createTestApp(db, { appDeps });
     broken = undefined;
-    const fetchRoute = (...args: Parameters<typeof setup.app.fetch>) => broken?.(args[0]) ?? setup.app.fetch(...args);
+    const fetchRoute = route = (...args: Parameters<typeof setup.app.fetch>) => broken?.(args[0]) ?? setup.app.fetch(...args);
     daemon = await new Promise<ServerType>((resolve) => { const s = serve({ fetch: fetchRoute, port: 0, hostname: "127.0.0.1" }, () => resolve(s)); });
     daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
     setSelfHostId(INSTANCE);
@@ -125,7 +128,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
 
   async function listen(header?: { name: string; value: string }, taskDestination?: string) {
     const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-      taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 5_000 } });
+      clientFactory: confirmedDaemonClients(request => route(request)), taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 5_000 } });
     closers.push(() => served.close());
     return served;
   }
@@ -817,7 +820,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       const gated = createTestApp(db, { appDeps: { ...appDeps, missionControlBearerToken: token } });
       const carried: Array<[string, string, boolean]> = [];
       const gatedDaemon = await new Promise<ServerType>((resolve) => {
-        const s = serve({ fetch: (...args: Parameters<typeof gated.app.fetch>) => {
+        const s = serve({ fetch: route = (...args: Parameters<typeof gated.app.fetch>) => {
           carried.push([args[0].method, new URL(args[0].url).pathname, args[0].headers.has("authorization")]);
           return gated.app.fetch(...args);
         }, port: 0, hostname: "127.0.0.1" }, () => resolve(s));
@@ -965,7 +968,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       const tokenFile = path.join(home, "mcp-http-tokens.json");
       const token = await addGrant(tokenFile, { name: "phone-assistant", seat: "assistant@team-a", rigs: ["team-a"], roots: [],
         workspace: false, owner: opts.owner === true, ...(opts.person ? { person: opts.person } : {}) });
-      const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile });
+      const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile, clientFactory: confirmedDaemonClients(request => route(request)) });
       closers.push(() => served.close());
       return { url: served.url, token, tokenFile };
     };
@@ -1051,7 +1054,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
         fs.writeFileSync(tokenFile, JSON.stringify(file));
       };
       if (corruptBeforeStart) damageBinding();
-      const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile });
+      const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile, clientFactory: confirmedDaemonClients(request => route(request)) });
       closers.push(() => served.close());
       if (!corruptBeforeStart) damageBinding();
       return { url: served.url, affected, other };
@@ -1713,7 +1716,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     const tokenFile = path.join(home, "owner-tokens.json");
     const token = await addGrant(tokenFile, { name: "owner", seat: "owner@team-a", rigs: ["team-a"], roots: [],
       workspace: false, owner: true });
-    const ownerServer = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile });
+    const ownerServer = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile, clientFactory: confirmedDaemonClients(request => route(request)) });
     closers.push(() => ownerServer.close());
     const asOwner = await connect(ownerServer.url, token);
     const owner = await asOwner("rig_queue_show", { qitemId });

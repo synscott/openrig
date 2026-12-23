@@ -24,8 +24,7 @@ import { makeQueuePorts } from "../../daemon/src/domain/gateway/slack/queue-acce
 import { SlackNoticeContentDedup } from "../../daemon/src/domain/gateway/slack/notice-content-dedup.js";
 import { addHumanFragment, loadHumanRegistry, projectionPath, type LoadResult } from "../../daemon/src/domain/gateway/human-registry.js";
 import { addGrant, startMcpHttpServer } from "../src/mcp-http.js";
-import { DaemonClient } from "../src/client.js";
-import { nodeHttpFetch } from "../src/long-request-fetch.js";
+import { confirmedDaemonClients } from "./helpers/confirmed-daemon.js";
 
 const LEAD = "lead@team";
 
@@ -46,6 +45,7 @@ describe("bounded rig_queue_show over HTTP", () => {
   let onRegistryRead: (() => void) | undefined;
   let registryUnreadable: boolean;
   let useDiskRegistry: boolean;
+  let route: (request: Request, env?: object) => Response | Promise<Response>;
   let interceptDaemon: ((request: Request) => Promise<Response | undefined>) | undefined;
   const savedHome = process.env.OPENRIG_HOME;
   const savedDb = process.env.OPENRIG_DB;
@@ -76,10 +76,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     token = await addGrant(tokenFile, { name: "lead", seat: LEAD, rigs: [], roots: [], workspace: false, owner: false, person: "fixture-person" });
     otherToken = await addGrant(tokenFile, { name: "other", seat: "other@elsewhere", rigs: [], roots: [], workspace: false, owner: false });
     mcp = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile,
-      // The client names its caller only to a daemon that says within a second that it is this host's. That limit isn't
-      // tested here, and a busy machine can miss it, so the fixture daemon's own answer is given at once.
-      clientFactory: (url, sessionName, principal, fileRoots) => new DaemonClient(url, { sessionName, principal, fileRoots, longFetchImpl: nodeHttpFetch,
-        fetchImpl: async (input, init) => String(input).endsWith("/healthz") ? Response.json({ selfHostId: "queue-wait-fixture" }) : fetch(input, init) }) });
+      clientFactory: confirmedDaemonClients(request => route(request)) });
     client = new Client({ name: "wait-fixture", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(mcp.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   });
@@ -104,9 +101,8 @@ describe("bounded rig_queue_show over HTTP", () => {
     const settingsStore = new SettingsStore(path.join(home, "config.json"));
     const { app } = createTestApp(db, { appDeps: { queueRepo: repo, eventBus: bus, settingsStore } });
     return new Promise<ServerType>(resolve => {
-      const server = serve({ fetch: async (request, env) => {
-        return await interceptDaemon?.(request) ?? app.fetch(request, env);
-      }, port, hostname: "127.0.0.1" }, () => resolve(server));
+      route = async (request, env) => await interceptDaemon?.(request) ?? app.fetch(request, env);
+      const server = serve({ fetch: route, port, hostname: "127.0.0.1" }, () => resolve(server));
     });
   }
 
