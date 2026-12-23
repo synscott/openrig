@@ -42,7 +42,22 @@ KEEP=~/openrig-builds
    ```
 
    In the rehearsal 0.8.4 kept the value and added no reminders. With Studio on, 5 appeared within 15 seconds.
-4. Write down what is running: `rig ps --nodes -A --json > "$KEEP/seats-before.json"` and
+4. Check that this shell installs over the build the daemon runs. Both must name the same folder:
+
+   ```
+   npm prefix -g
+   ps -o args= -p "$(ss -ltnp | grep '127.0.0.1:7433 ' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+   ```
+
+   The daemon's path starts with the prefix, then `/lib/node_modules/@openrig/cli/`. If not, stop: the install would go elsewhere.
+5. Rebuild the daemon in the checkout the daily backup runs from. After `main` moves to a build with new migrations, the
+   backup's restore test otherwise fails with `unknownToThisCheckout`:
+
+   ```
+   cd ~/code/openrig-fork && git pull --ff-only && npm ci && npm run build -w packages/daemon
+   ```
+
+6. Write down what is running: `rig ps --nodes -A --json > "$KEEP/seats-before.json"` and
    `tmux list-panes -a -F '#{session_name} #{pane_pid}' | sort > "$KEEP/panes-before.txt"`.
 
 ## The switch
@@ -93,6 +108,10 @@ the daemon stopped, don't delete them, and copy the backup's `openrig.sqlite` in
 ## Before joining a network
 
 - Ask whoever runs the hub whether it is ready for OpenRig 0.8.2 or later.
+- This machine's network ID is `host-a28ad54f` (`selfHostId` in `curl -s http://127.0.0.1:7433/healthz`).
+- On a network you own, if your account lists this machine as your own computer, enrolling also shares the fleet
+  inventory by default: machines, rigs, seats, runtimes, states and last activity, every 5 minutes. To stop it:
+  `rig network sharing <network> off`. The first upload may already have gone out by then.
 - Enrolling sends this computer's host name. To send another name: `rig config set host.name <name>` first.
 - A connected seat's name needs exactly one dash before the `@`, with only lowercase letters and digits around it.
   `operator-agent@kernel` fits; `main-projects-implementer@openrig-maintenance` doesn't.
