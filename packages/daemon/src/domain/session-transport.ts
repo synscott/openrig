@@ -4713,13 +4713,14 @@ export class SessionTransport {
       if (cancel?.aborted) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the paste");
       beforeEnter?.();
     } : opts?.beforeWrite;
-    // A retry no one asked for reads the box once more after the buffer setup: what a person typed since the check above
-    // stops it with nothing pasted, and it stays owed. OpenRig's own leftover isn't a draft: the guard, which submits it at
-    // the paste, reads the box itself.
+    const boxClear = (box: InputBoxAnnotation | null): boolean => box?.status === "empty" || (box?.status === "likely-suggestion" && box.confidence === "high");
+    // A retry no one asked for reads the box once more after the buffer setup and goes only onto a clear one: a draft typed
+    // since the check above, or a box that can't be read, stops it with nothing pasted, and it stays owed. OpenRig's own
+    // leftover isn't a draft: the guard, which submits it at the paste, reads the box itself.
     const preserveInput = opts?.leaveDraft && boxRuntime && !guardOwnLeftover ? async () => {
-      const box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
-      if (box.status === "typed" || box.status === "typed-with-suggestion")
-        throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, "A draft was typed while the held message's retry was prepared; nothing was pasted.");
+      const box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName).catch(() => null);
+      if (!boxClear(box))
+        throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, `The input box wasn't clear just before the held message's retry (it reads ${box?.status ?? "unknown"}); nothing was pasted.`);
     } : opts?.preserveInput ? async () => {
       const readBox = async () => runtime === "claude-code" || runtime === "codex"
         ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName) : null;
@@ -4727,7 +4728,7 @@ export class SessionTransport {
         ? (await this.readAtReadableSize(sessionName, { width: 120, height: 40 }, { remainingMs: CAPTURE_READABLE_BUDGET_MS }, readBox)).value
         : await readBox();
       if (bindingChanged()) throw new DeliveryGuardError("draft_input_changed", "The managed input target changed; no input was written.");
-      const clear = box?.status === "empty" || (box?.status === "likely-suggestion" && box.confidence === "high");
+      const clear = boxClear(box);
       const typed = box?.status === "typed" || box?.status === "typed-with-suggestion";
       if (!clear && (opts?.preserveInput !== "typed" || typed)) {
         heldInputBox = box?.status ?? "unknown";

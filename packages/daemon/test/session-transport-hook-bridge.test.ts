@@ -53,6 +53,7 @@ async function seat({ withEvents = false }: { withEvents?: boolean } = {}) {
   vi.spyOn(tmux, "isPaneInMode").mockResolvedValue(false);
   const screen = { text: "● ready\n────────\n❯ \n────────" };
   vi.spyOn(tmux, "capturePaneContent").mockImplementation(async () => screen.text);
+  vi.spyOn(tmux, "getPaneCursorPosition").mockResolvedValue({ x: 2, y: 2, width: 120, height: 40 });
   vi.spyOn(ProcessCensus.prototype, "list").mockResolvedValue([{ pid: 10, ppid: 1, command: "zsh" }, { pid: 20, ppid: 10, command: "claude" }] as never);
   const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name), async () => {});
   tmux.deliveryGuard = guard;
