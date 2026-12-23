@@ -334,10 +334,10 @@ ones at that seat into itself (`retired_by: outbox@system`, reason `coalesced in
 draft, which keeps its own outcome (below). The newest names them: `rig seat
 held-messages` shows `coalesced: { count, outboxIds }` on it, and each coalesced
 record stays readable with `--id`. Held messages are never replayed, except a message
-held only for a draft (below), and a `draft-aware` queue wake's bounded retry, below,
-delivers only an entry still held, so this changes
-no delivery. A `draft-aware` attempt takes its sender's place only once it settles
-as held; one that is then delivered leaves the held messages as they are. A queue
+held only for a draft and a `draft-aware` queue wake's bounded retry (both below).
+That retry also sends a wake that was coalesced while its own row still waits, so each
+of a sender's rows is announced. A `draft-aware` attempt takes its sender's place only
+once it settles as held; one that is then delivered leaves the held messages as they are. A queue
 wake to a `draft-aware` seat counts its sender's held message there as room, by the
 same rule. At a full quota, a sender with nothing held there is still refused, and
 nothing from another sender is touched. A committed wake is never refused, and the
