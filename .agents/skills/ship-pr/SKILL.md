@@ -121,21 +121,22 @@ Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
   preview for daemon or CLI code (step 2), and for medium/high
   the private-harness proof (the `control-openrig` skill; stub scenarios for arteries).
 - **Risk tier** and why.
-- **Review**: filled in by the reviewer seat.
+- **Review**: the outcome of the seat review (step 4) and what it found.
 - **System recap**: two or three sentences on how the system now behaves.
 - **Skills used**: the skills you loaded for this change, by name.
 
 ## 4. Review (every tier)
 
 Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
---tags review,ship-pr --summary "Review PR #<n> at <head sha>" --body-file <file>`). Keep that row's id: the check
+--tags review,ship-pr --summary "Review <branch> at <head sha>" --body-file <file>`). Keep that row's id: the check
 follows it through every hand-off to the row that holds the review.
 
 The reviewer compares **Skills used** with [Skills per stage](#skills-per-stage) for the stages this pull request went
 through. A missing skill is friction (area `practice`, the `friction-log` skill), not a finding that blocks the merge.
 
-The reviewer is not the author, writes findings into the pull request's Review section, and scrutinizes every changed
-test expectation. A review is bound to the commit it read:
+The reviewer is not the author, writes findings into the row, and scrutinizes every changed test expectation. The
+review comes before the first push, so the author puts its outcome in the pull request's Review section. A review is
+bound to the commit it read:
 
 - **Passes:** tag the row before you close it; the check ignores a tag added later.
   `rig queue tag <row> --add reviewed:<full head sha>`, then
