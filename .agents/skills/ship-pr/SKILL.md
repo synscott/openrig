@@ -93,8 +93,19 @@ show it fails the same way on `main` and report it.
 
 ## 3. Open the pull request
 
-`gh pr create --repo synscott/openrig --base main --head <branch> --body-file <file>`. Leave upstream's
-`.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
+The fork is public and GitHub keeps every old version of an edited text, so Syn's Windows user name must be caught
+before it is posted. Run every `gh` command that posts text (a new pull request, an edit, a comment, a review, `gh api`)
+through the check. It reads all the text, then runs `gh` only when the text is clean:
+
+```
+node scripts/publish-check.mjs gh pr create --repo synscott/openrig --base main --head <branch> --title <title> --body-file <file>
+```
+
+When it stops a command, write `<name>` in place of the name and run it again. The pre-push hook checks commits the same
+way; there, rewrite the unpushed commit that holds the name. If it says the name can't be read, look for the name yourself
+before posting.
+
+Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
 
 - **Intent**: what a user or seat gets.
 - **Why**: the problem, with evidence.

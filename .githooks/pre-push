@@ -1,4 +1,6 @@
 #!/bin/sh
 # Fork only. Enable once per clone: git config core.hooksPath .githooks
-# Typechecks every package before a push. Skip it once with: git push --no-verify
+# Before a push: looks for the Windows user name in the new commits, then typechecks every package.
+# git push --no-verify skips both, and a name that gets out stays public: fix the commits instead.
+node "$(dirname "$0")/../scripts/publish-check.mjs" pre-push "$1" "$2" || exit 1
 exec npm run lint
