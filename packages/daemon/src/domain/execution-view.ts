@@ -959,7 +959,8 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
           lastMeaningfulAt: transition?.at, postClaimMotionCount: Number(row.post_claim_motion ?? 0),
           activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
           backgroundWork: activity?.backgroundWork ?? null, compaction: readPickupCompaction(deps.pickupCompaction, row.destination_session),
-          inboxCheckInAt: () => lastInboxCheckInAt(deps.db, row.destination_session), now: now() })
+          inboxCheckInAt: () => lastInboxCheckInAt(deps.db, row.destination_session),
+          personWait: (sinceMs, untilMs) => deps.personWait?.(row.destination_session, sinceMs, untilMs) ?? null, now: now() })
           : { state: "unknown", evidence: "unrecognized queue state" },
         activity: activity ? { activity: activity.activity, needs_input: activity.needsInput,
           decided_by: activity.decidedBy, changed_at: activity.changedAt,

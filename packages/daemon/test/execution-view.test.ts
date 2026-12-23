@@ -373,6 +373,17 @@ describe("execution view — S27 (OPR.0.5.6.27)", () => {
         ? { state: "needs-input", evidence: "owner may need input (not verified: permission_request_unverified)" }
         : { state: "working", grace: signal });
     });
+    it("doesn't count the owner's answered permission-prompt wait against a mission obligation, as its queue row doesn't", async () => {
+      add("row");
+      const old = new Date(fixedNow.getTime() - 10 * 60_000).toISOString();
+      db.prepare("UPDATE queue_items SET claimed_at = ? WHERE qitem_id = 'row'").run(old);
+      arbitratedBySession.set(SEAT_A, { activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, decidedBy: "fixture", changedAt: old });
+      expect(work(await read()).items[0]!.pickup).toMatchObject({ state: "stalled-after-claim" });
+      const doc = await buildExecutionView({ db, slicesRoot: () => missionsRoot, rigsRoot: () => rigsRoot, now: () => fixedNow,
+        seatActivity: { getSeatStateBySession: (name: string) => arbitratedBySession.get(name) ?? null },
+        personWait: () => ({ waitedMs: 9 * 60_000, lastEndedAt: fixedNow.toISOString() }) }, { mission: MISSION, project: "demo" });
+      expect(work(doc).items[0]!.pickup).toMatchObject({ state: "working" });
+    });
     it.each(["done", "handed-off", "canceled", "failed", "denied"])("counts terminal %s without an open task or proof promotion", async state => {
       const before = await read(); add("closed", undefined, state);
       const after = await read();
