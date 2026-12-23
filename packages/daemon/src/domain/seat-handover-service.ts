@@ -49,7 +49,7 @@ import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./cla
 import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
-import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
+import { abandonOpenHandoverAttempt, closeHandoverAttempt, dropUnfinishedHandover, HANDOVER_INTERRUPTED, openHandoverAttempt, recordFailedHandoverAttempt, unfinishedHandovers, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
 import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
@@ -871,7 +871,28 @@ export class SeatHandoverService {
         forkSource, reason, operator, launchRequest, launchAdditionNotes, startedWithoutRequired, recordPrompt, corePluginDir,
       });
     }
-    const launch = await this.successorLauncher.createSuccessor(launchRequest);
+    // The successor is recorded from its launch on, so a daemon stop before the handover ends leaves it adoptable. A
+    // failure's own record replaces this one, and a commit removes it.
+    type LaunchedSuccessor = Parameters<NonNullable<Parameters<SuccessorSessionLauncher["createSuccessor"]>[0]["onSuccessorLaunched"]>>[0];
+    const recordUnfinished = (launched: LaunchedSuccessor, step: string, contextDelivery: SeatHandoverAttempt["contextDelivery"],
+      sourceOutcome?: SeatHandoverMutationResult["sourceOutcome"]): void => {
+      const token = this.successorLaunchToken(forkSource, launched.resumeToken, launched.resumeType, latestSession.id);
+      const recorded = this.recordUnadoptedSuccessor({ node, latestSession, occupantGeneration, predecessorGeneration,
+        sourceRaw: parsed.source.raw, reason, operator, pane: launched.tmuxPane, launchToken: token, contextDelivery,
+        departingProcess: launched.retireeExit === "forced" ? "ended-forced" : "ended-graceful", launchAdditionNotes, startedWithoutRequired,
+        appliedLaunch: launched.appliedLaunch ?? null, launchedExecutable: launched.launchedExecutable ?? null, sourceOutcome,
+        failedStep: step, failureCode: HANDOVER_INTERRUPTED });
+      if (recorded && token) recordPrompt(token.token);
+    };
+    const endUnfinished = (): void => {
+      try {
+        if (unfinishedHandovers(this.db).some((attempt) => attempt.successorGeneration === occupantGeneration)) {
+          abandonOpenHandoverAttempt(this.db, node.id, "the handover failed in a way its successor can't be adopted from");
+        }
+      } catch { /* the handover's own failure is what matters */ }
+    };
+    const launch = await this.successorLauncher.createSuccessor({ ...launchRequest,
+      onSuccessorLaunched: (launched) => recordUnfinished(launched, "start_agent", firstInputText !== undefined ? "unconfirmed" : "not_sent") });
     const firstInput = firstInputText !== undefined ? launch.firstInput : undefined;
     if (firstInput) {
       this.eventBus.emit({ type: "seat.handover_first_input_passed", rigId: statusResult.status.rig_id, nodeId: node.id,
@@ -920,6 +941,7 @@ export class SeatHandoverService {
             : unadoptedNote),
         };
       }
+      endUnfinished();
       return {
         ok: false,
         code: "successor_create_failed",
@@ -947,6 +969,7 @@ export class SeatHandoverService {
       restorePacket = { status: "unconfirmed", firstInput, consumption: "unconfirmed",
         reason: "The complete restore packet was passed at launch; submission and consumption are unconfirmed. Do not resend it or repeat the handover on that basis." };
     } else if (parsed.source.mode === "fresh") {
+      recordUnfinished(launch, "deliver-restore-packet", "unconfirmed");
       const delivered = await this.deliverRestorePacket(launch.tmuxSession, { ...freshPacketInfo, ...(authoredRecapInfo ?? {}) });
       if (!delivered.ok) {
         // Partial: the successor is live in the preserved pane but the context packet never landed —
@@ -1025,6 +1048,7 @@ export class SeatHandoverService {
       sourceOutcome = { mode: "rebuild", primedArtifacts, gaps, ...(permissionContinuity ? { permissions: permissionContinuity } : {}),
         ...(node.runtime === "codex" ? { model: { requested: node.model?.trim() || null, predecessorCompared: false as const } } : {}),
         ...(emptyChainReason ? { emptyChainReason } : {}) };
+      recordUnfinished(launch, "deliver-rebuild-priming", "unconfirmed", sourceOutcome);
       const delivered = await this.deliverRebuildPrimingPacket(launch.tmuxSession, {
         runtime: node.runtime,
         seatRef: input.seatRef,
@@ -1066,7 +1090,7 @@ export class SeatHandoverService {
 
     // 4. Verify continuity + rebind via the EXISTING discovered->commit path.
     //    On any failure, unwind the created successor (no binding to unwind).
-    return this.finalizeWithDiscovered({
+    const finalized = await this.finalizeWithDiscovered({
       seatRef: input.seatRef,
       status: statusResult.status,
       node,
@@ -1101,6 +1125,8 @@ export class SeatHandoverService {
         launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
         launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "finalize", failureCode }),
     });
+    if (!finalized.ok) endUnfinished();
+    return finalized;
   }
 
   /** Claude may accept a fork at its prompt before it saves a conversation. Try the next fork beside
@@ -1537,6 +1563,13 @@ export class SeatHandoverService {
       recovered: { attempt, ...(held?.shared ? { continuity: "resumed" as const } : {}),
         ...(proof.currentUnread ? { conversationUnconfirmed: UNREAD_CURRENT_CONVERSATION } : {}) },
     });
+  }
+
+  /** At daemon start: the handovers a stop cut off after they launched their successor, each with how to adopt it. */
+  interruptedHandovers(): string[] {
+    return unfinishedHandovers(this.db).filter((attempt) => this.attemptStillCurrent(attempt.nodeId, attempt))
+      .map((attempt) => `The handover of ${attempt.canonicalSession} was cut off after its successor was launched in pane "${attempt.pane}". `
+        + `${this.recoverLine(shellQuote(attempt.canonicalSession))} Another handover ends that successor.`);
   }
 
   /** #2985: the attempt still replaces the seat's current occupant: no launch or handover took the seat since (an
@@ -2698,6 +2731,7 @@ export class SeatHandoverService {
         ...(input.recovered?.conversationUnconfirmed ? { conversationUnconfirmed: input.recovered.conversationUnconfirmed } : {}),
       });
       // A later handover took the seat: a successor an earlier failed one left is no longer adoptable.
+      if (!input.recovered && input.occupantGeneration) dropUnfinishedHandover(this.db, input.occupantGeneration);
       if (!input.recovered) abandonOpenHandoverAttempt(this.db, input.node.id, "a later handover took the seat");
       return { newSessionId: newSession.id, previousSessionIdsSuperseded, event, provenanceRecordWritten };
     });

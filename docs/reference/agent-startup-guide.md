@@ -313,7 +313,9 @@ handover or `rig seat launch <seat> --fresh --stop --reason <why>` ends it if it
 respawned pane (the readiness window closed, the context packet didn't land, or the final binding step refused for a
 reason that can change), it records the attempt for a Claude Code successor whose launch named its session id, and its
 guidance leads with `rig seat handover <seat> --recover --reason <why>` and says not to retry the handover, which
-would end that successor. The recovery adopts the successor that is running there and keeps its conversation. It
+would end that successor. A daemon that stops during a handover, once the successor was launched, leaves the same
+record: the next start names the seat and the recovery command in the daemon's log. The recovery adopts the successor
+that is running there and keeps its conversation. It
 first proves, reading only, that the attempt still replaces the seat's current occupant and that the pane is the seat
 session's only pane, with exactly one foreground Claude that names the session id OpenRig generated for that launch,
 the same process in two samples, proven as the launch's readiness proves it (a `#!` wrapper that starts Claude without
