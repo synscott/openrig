@@ -82,7 +82,12 @@ export function killServer(name: string, dir: string): void {
   delete env["TMUX"]; delete env["TMUX_PANE"];
   const socketPath = path.join(dir, name);
   // -L can resolve to a different root, leaving a live server behind after unlink.
-  const kill = spawnSync("tmux", ["-S", socketPath, "kill-server"], { stdio: "ignore", timeout: 10_000, env });
+  const kill = spawnSync("tmux", ["-S", socketPath, "kill-server"], { stdio: ["ignore", "ignore", "pipe"], timeout: 10_000, env });
+  // No server was there to exit, so there is nothing to wait for: hundreds of dead sockets would take 2 s each below.
+  if (!kill.error && kill.status !== 0 && /no server running/i.test(String(kill.stderr ?? ""))) {
+    try { fs.rmSync(socketPath, { force: true }); } catch { /* leave it */ }
+    return;
+  }
   // The server unlinks its socket as it exits, which can trail the command's return.
   for (let i = 0; i < 20 && fs.existsSync(socketPath); i++) {
     spawnSync("sleep", ["0.1"], { stdio: "ignore", timeout: 1_000 });
