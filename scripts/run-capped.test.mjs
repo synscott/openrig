@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // A gate elsewhere on the machine must not stop these runs; beside-gate.test.mjs covers that.
@@ -62,4 +65,20 @@ test("runs the command when the hard cap is required and there", needsScopes, ()
   const r = runIn(seat, "--require-hard-cap", "256M", "echo", "ran");
   assert.equal(r.status, 0);
   assert.equal(r.stdout, "ran\n");
+});
+
+test("says to build first when a vitest run finds no built daemon, and still runs it", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "openrig-run-capped-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "packages", "daemon"), { recursive: true });
+  const runAt = (cwd, ...command) => spawnSync(script, ["256M", ...command], { encoding: "utf8", timeout: 60_000, env: process.env, cwd });
+  const hint = /run-capped: packages\/daemon\/dist is missing/;
+  for (const cwd of [root, join(root, "packages", "daemon")]) {
+    const r = runAt(cwd, "echo", "vitest", "run");
+    assert.equal(r.stdout, "vitest run\n");
+    assert.match(r.stderr, hint);
+  }
+  assert.doesNotMatch(runAt(root, "echo", "other").stderr, hint);
+  mkdirSync(join(root, "packages", "daemon", "dist"));
+  assert.doesNotMatch(runAt(root, "echo", "vitest", "run").stderr, hint);
 });
