@@ -109,10 +109,12 @@ by the daemon. If the user asks you to bring those back:
 
 1. `rig ps --json` shows which rigs are persisted but with
    detached sessions.
-2. Confirm with the user which subset to restart.
+2. Choose what was running before. Leave down whatever was stopped or
+   released on purpose. Ask only if you can't tell.
 3. `rig up <spec>` for cold-start; `rig restore <snapshot> --rig
    <name>` for warm-restore when a snapshot exists.
-4. `rig ps --nodes --rig <name>` to verify healthy.
+4. `rig ps --nodes --rig <name>` to verify healthy, then say what you
+   restarted.
 
 The TUI is the normal human entry. Explicit CLI automation remains available;
 use the applicable lifecycle help for an authorized agent-driven operation.

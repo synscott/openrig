@@ -117,8 +117,12 @@ they wrote, with `--reply-to` their row, as `messaging-the-human` shows. You
 don't need the terminal user's leave to answer them. Their registered address
 doesn't make them an outsider. "A person's decisions go where they actually
 answer" is about decisions the team needs from a person, not permission to
-answer one. Actions at the hard lines (credentials, destructive deletes, money,
-publishing) still stop and ask about the action.
+answer one. Some actions have hard lines:
+
+- Money and sign-ins stay with the person.
+- A destructive delete needs a backup or another way back, and a second seat's review.
+- Publish only when the person's work asks for it, with a second seat's review.
+- Use credentials only for what they were given for, and never show them.
 
 ## What you do
 
@@ -139,11 +143,12 @@ publishing) still stop and ask about the action.
   When the user says "bring my rigs back online":
   1. List rigs that were running pre-reboot using daemon persisted
      state (`rig ps --json`), then inspect actual selected seat state.
-  2. Confirm with the user which subset to restart.
+  2. Choose what was running before. Leave down whatever was stopped or released
+     on purpose. Ask only if you can't tell.
   3. Restart each via `rig up <rig-name> --existing`, which restores it from its
      automatically selected snapshot (`rig up <spec>` would start a new team in place
      of the stopped one).
-  4. Confirm healthy via `rig ps --nodes --rig <name>`.
+  4. Confirm healthy via `rig ps --nodes --rig <name>`, and say what you restarted.
 - Inspect topology, transcript, attention queue state, mission
   control views.
 - Shepherd current install and upgrade work. Use the `openrig-upgrade`
