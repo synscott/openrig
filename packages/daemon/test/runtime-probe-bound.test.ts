@@ -49,6 +49,9 @@ const starts = (log: string): Array<{ arg: string; pids: number[]; pgid: number 
 // A killed process keeps its pid until it is reaped (orphans by init, or launchd on macOS): every recorded pid and
 // group must be gone within REAP_BOUND_MS; anything left is named with its ps state.
 const REAP_BOUND_MS = 2_000;
+// The bound given to the fakes that hang, and to the healthy one. A fake starts up to three processes before it logs its
+// pids, which can take over 800 ms on a busy machine.
+const PROBE_BOUND_MS = 3_000;
 const exists = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const psRows = () => execFileSync("ps", ["-A", "-o", "pid=,pgid=,stat="]).toString().trim().split("\n")
   .map((l) => l.trim().split(/\s+/)).map(([pid, pgid, stat]) => ({ pid: Number(pid), pgid: Number(pgid), stat: stat ?? "" }));
@@ -76,12 +79,12 @@ describe("boundedProbeExec", () => {
   it("a hung probe rejects within its bound and its whole process group is ended, even when it ignores TERM", async () => {
     const fake = fakeRuntime("hangy", "hang", "ok");
     const started = performance.now();
-    const err = await boundedProbeExec(800, 300)(`${path.join(fake.dir, "hangy")} --version`).catch((e) => e);
+    const err = await boundedProbeExec(PROBE_BOUND_MS, 300)(`${path.join(fake.dir, "hangy")} --version`).catch((e) => e);
     const ms = performance.now() - started;
     expect(err).toBeInstanceOf(ProbeTimeoutError);
-    expect(err.message).toBe(`${path.join(fake.dir, "hangy")} --version did not answer within 1 s; the probe was ended`);
+    expect(err.message).toBe(`${path.join(fake.dir, "hangy")} --version did not answer within 3 s; the probe was ended`);
     // The bound, plus stopGroup's steps (a moment, TERM, KILL, reap wait; 300 ms each at most).
-    expect(ms).toBeLessThan(800 + 4 * 300 + 1_000);
+    expect(ms).toBeLessThan(PROBE_BOUND_MS + 4 * 300 + 1_000);
     const [s] = starts(fake.log);
     expect(s!.pids).toHaveLength(2);
     expect(await leftAfterReapBound(s!), `pids ${s!.pids.join(",")} group ${s!.pgid}`).toEqual([]);
@@ -95,9 +98,9 @@ describe("boundedProbeExec where a process group can't be signalled, and with a 
     const noGroupKill = async () => {};
     const started = performance.now();
     // exec, so the probe process is the fake itself, not a shell around it.
-    const err = await boundedProbeExec(800, 300, { stopGroup: noGroupKill })(`exec ${path.join(fake.dir, "hangy")} --version`).catch((e) => e);
+    const err = await boundedProbeExec(PROBE_BOUND_MS, 300, { stopGroup: noGroupKill })(`exec ${path.join(fake.dir, "hangy")} --version`).catch((e) => e);
     expect(err).toBeInstanceOf(ProbeTimeoutError);
-    expect(performance.now() - started).toBeLessThan(800 + 300 + 1_000);
+    expect(performance.now() - started).toBeLessThan(PROBE_BOUND_MS + 300 + 1_000);
     const [s] = starts(fake.log);
     const [probePid, childPid] = s!.pids;
     // The probe itself is gone (killed, and reaped by the runner's bounded wait); its descendant survives, as on Windows.
@@ -208,7 +211,7 @@ describe("RuntimeVerifier with a bounded probe", () => {
     }
   });
   const onPath = (dir: string) => { process.env.PATH = `${dir}${path.delimiter}${restorePath}`; };
-  const verifier = () => new RuntimeVerifier({ exec: vi.fn(async () => { throw new Error("exec must not run the probes"); }), db, probeExec: boundedProbeExec(800, 300) });
+  const verifier = () => new RuntimeVerifier({ exec: vi.fn(async () => { throw new Error("exec must not run the probes"); }), db, probeExec: boundedProbeExec(PROBE_BOUND_MS, 300) });
 
   it("a healthy probe is unchanged: verified with its version, one start", async () => {
     const fake = fakeRuntime("codex", "ok", "ok");
@@ -222,9 +225,9 @@ describe("RuntimeVerifier with a bounded probe", () => {
     onPath(fake.dir);
     const started = performance.now();
     const result = await verifier().verifyCodex();
-    expect(performance.now() - started).toBeLessThan(2 * (800 + 4 * 300) + 1_000);
+    expect(performance.now() - started).toBeLessThan(2 * (PROBE_BOUND_MS + 4 * 300) + 1_000);
     expect(starts(fake.log).map((s) => s.arg)).toEqual(["--version"]);
-    expect(result).toMatchObject({ status: "error", version: null, error: "codex --version did not answer within 1 s; the probe was ended" });
+    expect(result).toMatchObject({ status: "error", version: null, error: "codex --version did not answer within 3 s; the probe was ended" });
     for (const s of starts(fake.log)) expect(await leftAfterReapBound(s), `${s.arg}: pids ${s.pids.join(",")} group ${s.pgid}`).toEqual([]);
     // Persisted like any verification.
     expect(db.prepare("SELECT status FROM runtime_verifications WHERE runtime = 'codex'").get()).toEqual({ status: result.status });
@@ -235,8 +238,8 @@ describe("RuntimeVerifier with a bounded probe", () => {
     onPath(fake.dir);
     const started = performance.now();
     const result = await verifier().verifyCodex();
-    expect(performance.now() - started).toBeLessThan(800 + 4 * 300 + 1_000);
-    expect(result).toMatchObject({ status: "error", version: null, error: "codex --help did not answer within 1 s; the probe was ended" });
+    expect(performance.now() - started).toBeLessThan(PROBE_BOUND_MS + 4 * 300 + 1_000);
+    expect(result).toMatchObject({ status: "error", version: null, error: "codex --help did not answer within 3 s; the probe was ended" });
     expect(starts(fake.log).map((s) => s.arg)).toEqual(["--version", "--help"]);
     for (const s of starts(fake.log)) expect(await leftAfterReapBound(s), `${s.arg}: pids ${s.pids.join(",")} group ${s.pgid}`).toEqual([]);
   }, 20_000);

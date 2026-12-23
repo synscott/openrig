@@ -187,7 +187,7 @@ describe("a one-off --env value stays with the first launch (real tmux)", () => 
     expect(await adapter.getSessionEnv(SEAT, "REMOVED")).toBe("declared-again");
     await tmux(`send-keys -t ${q(pane)} -l -- exit`);
     await tmux(`send-keys -t ${q(pane)} Enter`);
-    await expect.poll(() => adapter.isPaneDead(pane)).toBe(true);
+    await expect.poll(() => adapter.isPaneDead(pane), { timeout: 10_000 }).toBe(true);
     expect(await adapter.respawnPane(pane, "/bin/sh")).toMatchObject({ ok: true });
     expect((await paneEnviron("bare-restart")).REMOVED).toBe("declared-again");
     expect(forkedFrom).toEqual(["synthetic-parent", "synthetic-next-1", "synthetic-next-2", "synthetic-next-3", "synthetic-next-4", "synthetic-next-5"]);
