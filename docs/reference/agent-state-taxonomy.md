@@ -141,7 +141,10 @@ attention stays unknown while its existing prompt, startup and error hints remai
   activity is `unknown` the verdict is `indeterminate`, never parked or not-parked. Queryable
   at rig and seat level with `rig parked [seat] [--rig <name>] [--json]`; the join lives in the
   parked query, never inside the oracle (the oracle's non-inference contract: it never reads
-  queue state).
+  queue state). A seat whose own background command still runs is waiting, not parked:
+  `rig parked` shows it as `waiting`, for up to 60 minutes from when the command was first
+  seen. After that it reads parked, so a forgotten command still surfaces. Only a runtime that
+  reports its background commands gets this (Claude Code does; Codex doesn't).
 - **HELD** — the deliberate counterpart: a queue-level hold with a named owner and an
   armed wake (`rig view show held`). Stopping on purpose is HELD; stopping by accident is
   PARKED. A HELD row is healthy only while its wake is live, and not fired-but-unconsumed
