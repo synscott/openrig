@@ -594,7 +594,14 @@ edges: []
       path.join(tmpDir, "agents", "impl", "agent.yaml"),
       "name: impl\nversion: \"1.0.0\"\nresources:\n  skills: []\nprofiles:\n  default:\n    uses:\n      skills: []\n",
     );
-    fs.writeFileSync(path.join(bin, "codex"), "#!/bin/sh\nsleep 1\necho ok\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh
+touch "${tmpDir}/probe-started"
+for i in $(seq 200); do
+  if [ -f "${tmpDir}/release" ]; then touch "${tmpDir}/probe-released"; echo ok; exit 0; fi
+  sleep 0.05
+done
+exit 1
+`, { mode: 0o755 });
     const specPath = writeSpec(`version: "0.2"
 name: probe-rig
 pods:
@@ -615,8 +622,10 @@ edges: []
 
     const oldPath = process.env.PATH;
     process.env.PATH = `${bin}:${oldPath ?? ""}`;
-    const ticks: number[] = [performance.now()];
-    const interval = setInterval(() => ticks.push(performance.now()), 10);
+    // The probe ends only when this timer has run while it waits. A probe that blocked the event loop would keep it from running.
+    const interval = setInterval(() => {
+      if (fs.existsSync(path.join(tmpDir, "probe-started"))) fs.writeFileSync(path.join(tmpDir, "release"), "");
+    }, 10);
     try {
       const result = await orch.bootstrap({ mode: "plan", sourceRef: specPath, sourceKind: "rig_spec" });
       expect(result.status, JSON.stringify(result.errors)).toBe("planned");
@@ -624,9 +633,7 @@ edges: []
       clearInterval(interval);
       process.env.PATH = oldPath;
     }
-    ticks.push(performance.now());
-    const longestGap = Math.max(...ticks.slice(1).map((t, i) => t - ticks[i]!));
-    expect(longestGap).toBeLessThan(500);
+    expect(fs.existsSync(path.join(tmpDir, "probe-released"))).toBe(true);
   });
 
   // T2: Apply --yes executes all stages

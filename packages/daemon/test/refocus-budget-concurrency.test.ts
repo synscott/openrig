@@ -152,9 +152,11 @@ describe.concurrent("refocus: the time budget", () => {
 
   it("with no budget selected, gives main's result: each lookup keeps its 2 s cap, unclipped, inside the 60 s bound", async ({ expect, onTestFinished }) => {
     // Lookups each under their own 2 s cap (with room for a slow runner's process start-up) that together pass the 4.5 s lookup budget: on
-    // main's 5 s registration this was killed; now it completes as main's code does.
+    // main's 5 s registration this was killed; now it completes as main's code does. The hook itself starts 3 s late, so each
+    // lookup stays 1.4 s under its cap and a pause of the machine doesn't end one.
+    const lateStart = { NODE_OPTIONS: "--import data:text/javascript,await%20new%20Promise(r=>setTimeout(r,3000))" };
     const f = fixture(onTestFinished);
-    const slow = { STUB_WHOAMI_MS: "1550", STUB_TRACE_MS: "1550", STUB_CONTEXT_MS: "1550", OPENRIG_REFOCUS_CONTENT_REF: "refocus/team.md",
+    const slow = { ...lateStart, STUB_WHOAMI_MS: "600", STUB_TRACE_MS: "600", STUB_CONTEXT_MS: "600", OPENRIG_REFOCUS_CONTENT_REF: "refocus/team.md",
       OPENRIG_REFOCUS_WORK_NODE: "", OPENRIG_REFOCUS_TREES: "both" };
     await hook(f, "PostCompact", "s1");
     const r = await hook(f, "UserPromptSubmit", "s1", slow);
@@ -162,10 +164,10 @@ describe.concurrent("refocus: the time budget", () => {
     expect(context(r)).toContain("TRACE OK: work and topology");
     expect(context(r)).toContain("CONFIGURED REFOCUS CONTENT");
     expect(stateOf(f, "s1")).toMatchObject({ firedOn: "UserPromptSubmit" });
-    // A content-REF seat with a slow whoami gets main's full 2 s trace, not a shorter one (completes on main in ~2.9 s).
+    // A content-REF seat with a slow whoami gets main's full 2 s trace, not a shorter one (completes on main in ~4.5 s).
     const g = fixture(onTestFinished);
     await hook(g, "PostCompact", "s1");
-    const ref = await hook(g, "UserPromptSubmit", "s1", { STUB_WHOAMI_MS: "1000", STUB_TRACE_MS: "1500", STUB_CONTEXT_MS: "300",
+    const ref = await hook(g, "UserPromptSubmit", "s1", { ...lateStart, STUB_WHOAMI_MS: "600", STUB_TRACE_MS: "600", STUB_CONTEXT_MS: "300",
       OPENRIG_REFOCUS_CONTENT_REF: "refocus/team.md", OPENRIG_REFOCUS_WORK_NODE: "", OPENRIG_REFOCUS_TREES: "both" });
     expect(context(ref)).toContain("TRACE OK: work and topology");
     expect(context(ref)).not.toContain("TRACE GAP");
