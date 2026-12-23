@@ -165,7 +165,7 @@ export interface SeatLifecycleDeps {
   /** The hook bridge: a Claude in-place restart ends the seat's in-memory waiter arm before its stop (#3766). */
   hookBridge?: { retireArm(nodeId: string): void } | null;
   /** Finds the conversation a Claude seat is in now, so its restart in place doesn't resume an older one. */
-  resumeMetadataRefresher?: Pick<ResumeMetadataRefresher, "followOwnClaude">;
+  resumeMetadataRefresher?: Pick<ResumeMetadataRefresher, "followOwnClaude" | "previewOwnClaude">;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
   transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPathForSession(threadId: string, sessionName: string): string | null | Promise<string | null> };

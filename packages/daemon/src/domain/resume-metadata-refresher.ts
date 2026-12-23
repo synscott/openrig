@@ -300,7 +300,8 @@ export class ResumeMetadataRefresher {
     opts: { onlyIfMoved?: boolean; listProcesses?: NativeProcessLister } = {}): Promise<{ current?: string; recorded: boolean }> {
     const { sessionId } = session;
     try {
-      await this.completeInterruptedLaunch(session, opts.listProcesses);
+      const interrupted = await this.interruptedLaunch(session, opts.listProcesses);
+      if (interrupted) this.sessionRegistry.recordResumeLaunchProcess(sessionId, interrupted.token, interrupted.process);
       const stored = this.sessionRegistry.claudeConversationState(sessionId);
       if (opts.onlyIfMoved) {
         const named = stored.process ? readClaudePidSessionId({ configDir: this.configDirOf(session.nodeId, session.cwd), ...stored.process }) : undefined;
@@ -316,10 +317,27 @@ export class ResumeMetadataRefresher {
     } catch { return { recorded: false }; }
   }
 
+  /** The seat's conversation record as `followOwnClaude` would leave it, with nothing written: what a plan reads. Undefined
+   * when it couldn't be worked out; the record as it stands then applies, as it does for `followOwnClaude`. */
+  async previewOwnClaude(session: { nodeId?: string; sessionId: string; sessionName: string; cwd?: string | null }): Promise<ReturnType<SessionRegistry["claudeConversationAfter"]>> {
+    const { sessionId } = session;
+    try {
+      const interrupted = await this.interruptedLaunch(session);
+      const stored = this.sessionRegistry.claudeConversationState(sessionId);
+      const live = await this.observeClaudeConversation(session.sessionName, session);
+      return this.sessionRegistry.claudeConversationAfter(sessionId, () => {
+        if (interrupted) this.sessionRegistry.recordResumeLaunchProcess(sessionId, interrupted.token, interrupted.process);
+        if (live && !this.sessionRegistry.resumeTokenMatches(sessionId, "claude_id", live.token)) {
+          this.sessionRegistry.recordOwnClaudeConversation(sessionId, stored.token, live);
+        }
+      });
+    } catch { return undefined; }
+  }
+
   /** A restart in place that ended without publishing its process (the daemon stopped, say) leaves the seat's launch fence
-   * pending, and every later identity report refused. Publish the process the launch path would have: the pane's one
-   * stable foreground Claude, started on the conversation that launch resumed. Anything else stays pending. */
-  private async completeInterruptedLaunch(session: { nodeId?: string; sessionId: string }, listProcesses?: NativeProcessLister): Promise<void> {
+   * pending, and every later identity report refused. This finds the process the launch path would have published: the
+   * pane's one stable foreground Claude, started on the conversation that launch resumed. Anything else stays pending. */
+  private async interruptedLaunch(session: { nodeId?: string; sessionId: string }, listProcesses?: NativeProcessLister): Promise<{ token: string; process: ClaudeLaunchedProcess } | undefined> {
     const { nodeId, sessionId } = session;
     if (!nodeId) return;
     const pending = () => restartInFlight(nodeId) ? null : this.sessionRegistry.pendingLaunchConversation(nodeId, sessionId);
@@ -327,7 +345,7 @@ export class ResumeMetadataRefresher {
     const target = token ? this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane : null;
     if (!token || !target) return;
     const process = await observeClaudeResumeLaunch({ target, tmux: this.tmuxAdapter, token, listProcesses: listProcesses ?? this.listClaudeProcesses });
-    if (process && pending() === token) this.sessionRegistry.recordResumeLaunchProcess(sessionId, token, process);
+    return process && pending() === token ? { token, process } : undefined;
   }
 
   private configDirOf(nodeId: string | undefined, cwd: string | null | undefined): string {
