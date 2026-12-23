@@ -52,6 +52,12 @@ export async function runAsyncSite<T>(site: string, fn: () => Promise<T>): Promi
   return recorder?.runStage ? recorder.runStage(site, fn) : fn();
 }
 
+/** runAsyncSite for a site that runs all day, where a record per call would push older records out of the bounded log:
+ *  it records only a call that failed or took at least the recorder's slow threshold. */
+export async function runAsyncSiteWhenSlow<T>(site: string, fn: () => Promise<T>): Promise<T> {
+  return recorder?.runStage ? recorder.runStage(site, fn, undefined, { onlySlow: true }) : fn();
+}
+
 /**
  * Offers one diagnostic record to the configured recorder's bounded log, only when `elapsedMs` reached the slow
  * threshold, so a hot path adds no record per call. Measurement only: no recorder, a dropped record or a throwing
