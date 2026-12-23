@@ -38,6 +38,8 @@ replaces it.
 
 - Ready pull requests go to operator-agent@kernel as queue rows (the `ship-pr` skill, step 6). The ship loop checks only the
   gate, and the seat review for medium and high. The row names the other reviews.
+  Before merging high risk, operator-agent checks the Codex review and the way back itself, because the ship loop no longer
+  stops there.
 - A new commit after the gate or a review needs both again.
 - `needs-decision` rows (0004) are for main-lead.
 - `humanApprovalFor` in `.github/ship-pr.json` is empty. A high-risk pull request still stops at "park" like every other

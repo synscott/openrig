@@ -77,7 +77,8 @@ migrations the restore is unproven, so it is never reported as a pass.
 
 ## A real restore
 
-Restoring over a live home replaces the team's state. Don't do it without Syn. The steps: stop the daemon (the
-`openrig-upgrade` skill), move the live home aside (never delete it), unpack the backup (`openrig.sqlite` plus
-`files.tar.gz`) into a fresh home, set up the credentials the backup left out, start the daemon, and verify as after
-a rollback (fork/runbooks/rollback.md).
+Restoring over a live home replaces the team's state. First take a fresh backup of the live home as it is now
+(`scripts/backup-openrig.mjs`, which is safe while the daemon runs), and have a second seat agree. The steps: stop the
+daemon (the `openrig-upgrade` skill), move the live home aside (never delete it), unpack the older backup
+(`openrig.sqlite` plus `files.tar.gz`) into a fresh home, set up the credentials the backup left out, start the daemon,
+and verify as after a rollback (fork/runbooks/rollback.md).
