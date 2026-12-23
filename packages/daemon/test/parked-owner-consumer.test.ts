@@ -954,6 +954,15 @@ describe("#2661: a live background shell defers the parked reminder up to its ce
     expect(store.appended).toEqual([]);
   });
 
+  it("a seat that reads waiting on its shell keeps an open refusal record: it isn't seen as done with its work", async () => {
+    const store = new RowStore();
+    store.record(ROW_IDS[0]!, "watchdog@system", "in-progress", `${RESERVE_PREFIX} ${SEAT}|abc#1; generation gen-1; ids: ${ROW_IDS[0]}`);
+    const waiting = { ...withShell(20 * 60_000), parked: false as const, waitingOnBackgroundCommand: { until: new Date(NOW + 40 * 60_000).toISOString() } };
+    const ev = await evaluate(waiting, store);
+    expect((ev as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "background-shell" }]);
+    expect(store.appended).toEqual([]);
+  });
+
   it("past the ceiling the reminder goes, and its evidence names the shell", async () => {
     const ev = await evaluate(withShell(CEILING_MS + 60_000));
     expect(ev.action).toBe("send");

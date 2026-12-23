@@ -241,3 +241,44 @@ describe("S19 A7 — rig-level: 'are we parked?'", () => {
     expect(d.reason).toMatch(/node-2|indeterminate/i);
   });
 });
+
+describe("a stopped seat whose own background command still runs", () => {
+  const STARTED = Date.parse("2026-08-26T23:00:00.000Z");
+  const minutesIn = (m: number) => () => STARTED + m * 60_000;
+  const shell = (overrides: Partial<ArbitratedSeatState> = {}) => oracleState({
+    decidedBy: "self-report", backgroundWork: { rung: "self-report", observedAt: new Date(STARTED).toISOString() }, ...overrides });
+  const claimed: ObligationRow = { qitemId: "qitem-1", state: "in-progress", summary: "run the tests" };
+
+  it("is waiting, not parked, and the rig isn't either", () => {
+    const d = diagnoseSeatParked({ ...deps(shell(), [claimed, heldRow]), now: minutesIn(59) }, SEAT);
+    expect(d.parked).toBe(false);
+    expect(d.waitingOnBackgroundCommand).toEqual({ until: "2026-08-27T00:00:00.000Z" });
+    expect(d.reason).toContain("background command");
+    expect(d.obligations.openCount).toBe(1); // the work it owes stays in view
+    expect(diagnoseRigParked({ ...deps(shell(), [claimed]), now: minutesIn(59) }, [SEAT]).parked).toBe(false);
+  });
+
+  it("is parked once the command has run past the limit, and the reason still names it", () => {
+    const d = diagnoseSeatParked({ ...deps(shell(), [claimed]), now: minutesIn(60) }, SEAT);
+    expect(d.parked).toBe(true);
+    expect(d.waitingOnBackgroundCommand).toBeUndefined();
+    expect(d.reason).toContain("background command");
+  });
+
+  it.each([
+    ["a prompt is open", shell({ needsInput: { count: 1, reason: "permission prompt" } })],
+    ["it is at its usage limit", shell({ usageLimit: { rung: "lifecycle-hooks", observedAt: "2026-08-26T23:00:00.000Z", resetsAt: null } })],
+    ["the start can't be read", shell({ backgroundWork: { rung: "self-report", observedAt: "not a time" } })],
+    ["no command runs", oracleState({})],
+  ])("is parked when %s", (_why, state) => {
+    const d = diagnoseSeatParked({ ...deps(state, [claimed]), now: minutesIn(1) }, SEAT);
+    expect(d.parked).toBe(true);
+    expect(d.waitingOnBackgroundCommand).toBeUndefined();
+  });
+
+  it("has nothing to wait for on an empty board", () => {
+    const d = diagnoseSeatParked({ ...deps(shell(), []), now: minutesIn(1) }, SEAT);
+    expect(d.parked).toBe(false);
+    expect(d.waitingOnBackgroundCommand).toBeUndefined();
+  });
+});

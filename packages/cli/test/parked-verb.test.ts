@@ -85,6 +85,23 @@ describe("rig parked (S19 A7)", () => {
     }
   });
 
+  it("rig-level: a seat waiting on its own background command is shown as waiting, not parked", async () => {
+    const waiting = { ...SEAT_DIAG, sessionName: "waiting@rig", parked: false, waitingOnBackgroundCommand: { until: "2026-08-27T00:00:00.000Z" },
+      reason: "idle-at-prompt, waiting on its own background command" };
+    const { server, url } = await stubParkedDaemon({ ok: true, rig: { parked: false, reason: "no seat is parked", seats: [waiting] } });
+    process.env.OPENRIG_URL = url;
+    try {
+      const p = createProgram();
+      p.exitOverride();
+      await p.parseAsync(["node", "rig", "parked"]);
+      const out = logSpy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(out).toContain("rig: not parked");
+      expect(out).toContain("waiting@rig: waiting — idle-at-prompt, waiting on its own background command");
+    } finally {
+      server.close();
+    }
+  });
+
   it("seat-level --json passes the full diagnosis through (both confidences visible)", async () => {
     const { server, url } = await stubParkedDaemon({ ok: true, seat: SEAT_DIAG });
     process.env.OPENRIG_URL = url;
