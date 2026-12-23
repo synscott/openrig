@@ -337,6 +337,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         dangerously_interact_requires_reason: 400,
         wait_for_idle_timeout: 409,
         target_needs_input: 409,
+        prompt_opened_before_enter: 409,
         target_activity_unknown: 409,
         target_runtime_conflict: 409,
         target_runtime_not_running: 409,

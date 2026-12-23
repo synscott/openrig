@@ -124,7 +124,10 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    Bracketed paste preserves multiline input in supporting TUIs; the payload
    never enters a shell argument. A `--dangerously-interact` answer is pasted
    without `-p` (`session-transport.ts:1541`) and Enter is pressed only if the
-   whole answer is still staged (`:1562`–`1570`). A successful paste proves
+   whole answer is still staged (`:1562`–`1570`). For a Claude Code or Codex seat
+   without the typing guard's input check, the screen is read once more before
+   Enter: a permission prompt or menu that opened after the paste gets no Enter,
+   and the send fails with `prompt_opened_before_enter`. A successful paste proves
    transport execution, not runtime consumption.
    The transport's prompt reader uses the shared `composer-prompts.ts` matchers
    from Mr-Neutr0n's #635. Its cursor-aware extension preserves capture styling
@@ -136,8 +139,9 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    For draft-aware seats, `TmuxAdapter` checks the current composer after buffer
    preparation and again immediately before keys. The delivery lease records
    the pasted text and any observed collapsed-paste label; Enter requires that
-   owned input. Late human input, changed recipients or stopped queue wakes refuse
-   further input or hold the message; ambiguous writes remain indeterminate. Nothing
+   owned input. Late human input or a changed recipient refuses further input or
+   holds the message. A queue wake that stops applying is refused only until its
+   paste; after that it is submitted. Ambiguous writes remain indeterminate. Nothing
    is retried automatically. Unicode cell widths use the daemon's direct
    `string-width` dependency. See [per-seat terminal delivery](../../reference/seat-delivery.md)
    for activation, persistence, inspection and lifecycle tradeoffs.
