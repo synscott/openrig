@@ -1534,9 +1534,12 @@ describe("network connector", () => {
     await finishAll();
     // A full backlog of new work whose every claim is slow: taking all of it would outlast the pass.
     for (let i = 0; i < 200; i++) hub.add(`hub-n${i}`);
-    hub.duringClaim = () => new Promise((resolve) => setTimeout(resolve, 20));
-    const slow = { ...deps, passTimeoutMs: 1000 };
-    const result = await runNetworkBindingPass(slow, bindings.get(b.id)!);
+    // The claims take their time on the pass's own clock, so how busy this host is doesn't use up reporting's share.
+    let clock = performance.now();
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    hub.duringClaim = async () => { clock += 1_200; };
+    const slow = { ...deps, passTimeoutMs: 60_000 };
+    const result = await runNetworkBindingPass(slow, bindings.get(b.id)!).finally(() => spy.mockRestore());
     expect(result.error).toBeUndefined();
     expect(result.resultsSent).toBe(20);
     expect(result.taken).toBeGreaterThan(0);

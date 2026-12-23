@@ -111,8 +111,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // Section 7 lets a runner drop a person's words (OpenRig's `said`) and still keep the contract, so passing them on is
   // reported on its own, like the shutdown duty.
   it("reports a runner that drops the person's words as an advisory result that doesn't fail the run", async () => {
-    const clock = scaledClock();
-    const { code, report } = await check(["--cases", "4b,4c", ...clock.args], " --break drop-words", [], 90_000, clock.env);
+    // Runs in which case 4b must pass use the real clock, as in runner-conformance-ask-withdraw.
+    const { code, report } = await check(["--cases", "4b,4c"], " --break drop-words");
     const words = report.results.find((r) => r.id === "4c")!;
     expect(words).toMatchObject({ status: "advisory", met: false });
     expect(words.checks.filter((c) => !c.ok).map((c) => c.name)).toContainEqual(expect.stringContaining("the person's words are queued to the agent as a prompt"));
@@ -176,18 +176,17 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     const bin = mkdtempSync(join(tmpdir(), "runner-check-slow-tmux-"));
     const realTmux = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
     expect(realTmux).not.toBe("");
-    // Delayed process completion must not block the check's own HTTP stand-in. The scaled clock and every bound stay
-    // unchanged, including case 4's 2 s response limit and case 4b's late-answer/withdrawal checks.
-    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nsleep 0.12\nexec ${shellQuote(realTmux)} "$@"\n`, { mode: 0o755 });
-    const clock = scaledClock();
+    // Delayed process completion must not block the check's own HTTP stand-in. Every bound stays unchanged,
+    // including case 4's 2 s response limit and case 4b's late-answer/withdrawal checks.
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nsleep 0.48\nexec ${shellQuote(realTmux)} "$@"\n`, { mode: 0o755 });
     try {
-      const { code, report } = await check(["--cases", "4,4b", ...clock.args], " --startup-idle 0 --accepted-delay 4000", [], 90_000,
-        { ...clock.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` });
+      const { code, report } = await check(["--cases", "4,4b"], " --startup-idle 0 --accepted-delay 4000", [], 180_000,
+        { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` });
       expect(failing(report)).toEqual([]);
       expect(report.results.map(r => [r.id, r.status])).toEqual([["4", "pass"], ["4b", "pass"]]);
       expect(code).toBe(0);
     } finally { rmSync(bin, { recursive: true, force: true }); }
-  }, 90_000);
+  }, 200_000);
 
   // tmux leaves its socket file behind when its server ends, so a check that didn't remove its own would add one per run.
   it("leaves no tmux socket behind", async () => {
@@ -228,8 +227,7 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // counts idle Stops from that accepted post, in the runner's order, so it waits for the post rather than counting the
   // startup report as an idle Stop while the ask waits.
   it("passes case 4b for a runner whose accepted post arrives after its startup idle report and the ask", async () => {
-    const clock = scaledClock();
-    const { code, report } = await check(["--cases", "4b", ...clock.args], " --startup-idle 0 --accepted-delay 4000", [], 90_000, clock.env);
+    const { code, report } = await check(["--cases", "4b"], " --startup-idle 0 --accepted-delay 4000");
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
     expect(code).toBe(0);
