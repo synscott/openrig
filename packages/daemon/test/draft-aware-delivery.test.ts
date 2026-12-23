@@ -2856,6 +2856,17 @@ describe("plain messages held for a draft", () => {
     expect(f.submissions.filter(s => s.includes("first request") || s.includes("second request"))).toHaveLength(2);
   });
 
+  it("records a held message as uncertain, not delivered, when its Enter is lost each time", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    await f.transport.send("worker@test", "first request", { actorSession: "pm@test" });
+    expect(held(f).map(r => r.delivery_state)).toEqual(["retained"]);
+    f.bodies.a = "";
+    vi.spyOn(f.tmux, "sendKeys").mockResolvedValue({ ok: true });   // tmux takes the Enter, the seat never gets it
+    await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
+    expect(f.bodies.a).toContain("first request");
+    expect(held(f).map(r => r.delivery_state)).toEqual(["indeterminate"]);
+  });
+
   it("keeps them held while the draft stays, typing nothing over it", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
     await f.transport.send("worker@test", "first request", { actorSession: "pm@test" });
