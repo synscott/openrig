@@ -5,6 +5,7 @@
 // A Codex seat gets the same (#14 on Codex): its box is read with Codex's reader, and its report is its openrig-core
 // hooks' UserPromptSubmit when they run. Before, the next message was pasted onto the leftover and both reached Codex as
 // one turn.
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -15,6 +16,9 @@ import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const SEAT = "dev-impl@my-rig";
+const recorded = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+const CLAUDE_DIALOGS = JSON.parse(recorded("claude-dialogs-2.1.330-2.1.339.json")) as Record<string, string>;
+const CODEX_APPROVAL = recorded("codex-command-approval-0.171.0.txt");
 // Codex 0.171.0's footer in an 80-column pane with no client attached (captured on a TEST lane): the status line wraps.
 const CODEX_0171_STATUS = "  gpt-5.1-codex default · ~/project · OpenRig-generated identity context (not a\n  project task): d…";
 const CODEX_0171_HINT_EMPTY = "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view";
@@ -51,11 +55,11 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     sessionRegistry.updateBinding(node.id, { tmuxSession: SEAT });
     const hook = (rawEvent: string) => eventBus.emit({ type: "agent.activity", rigId: rig.id, nodeId: node.id, sessionName: SEAT, runtime,
       activity: { state: "running", reason: rawEvent, evidenceSource: "runtime_hook", sampledAt: new Date().toISOString(), eventAt: new Date().toISOString(), rawEvent } } as never);
-    const state = { composer: draft, lost, pastes: 0, label: "" };
+    const state = { composer: draft, lost, pastes: 0, label: "", dialog: "" };
     const submitted: string[] = [];
     const calls: string[] = [];
     // What happens at the seat meanwhile: a caller giving up, or a person at its terminal.
-    const at: { capture?: (lines: number | undefined) => void; enter?: () => void; adapterCheck?: () => Promise<void> } = {};
+    const at: { pasted?: () => void; capture?: (lines: number | undefined) => void; enter?: () => void; adapterCheck?: () => Promise<void> } = {};
     // Claude 2.1.330 draws a multi-line paste as `[Pasted text #N +M lines]`, M the paste's newline count.
     const drawn = () => state.label || state.composer;
     // Codex draws the input itself, its first row after `› ` and later rows indented two columns, or its placeholder.
@@ -74,6 +78,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
         state.composer += text;
         state.pastes++;
         state.label = runtime !== "codex" && text.includes("\n") && !draft ? `[Pasted text #${state.pastes} +${text.split("\n").length - 1} lines]` : "";
+        at.pasted?.();
         return { ok: true as const };
       }),
       // As TmuxAdapter.sendKeys runs: its awaited checks (the pane read, a caller's beforeKeys, the guard's input read),
@@ -98,6 +103,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
       // folder, thread name) wrapped onto two rows above the hint row, as an unattached seat's pane shows it.
       capturePaneContent: vi.fn(async (_target: string, lines?: number) => {
         at.capture?.(lines);
+        if (state.dialog) return state.dialog;
         if (runtime === "codex") return `• Previous turn\n\n${codexRows().join("\n")}\n\n${CODEX_0171_STATUS}\n${state.composer ? CODEX_0171_HINT_TYPED : CODEX_0171_HINT_EMPTY}\n`;
         return `● Previous turn\n${"─".repeat(40)}\n❯ ${drawn()}\n${"─".repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`;
       }),
@@ -185,6 +191,33 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(result.error).toContain("If it's OpenRig's own earlier message");
     expect(result.error).toContain("rig capture dev-impl@my-rig");
     expect(s.calls).toEqual([]);
+  });
+
+  it.each([
+    ["Claude's Bash permission", "claude-code", CLAUDE_DIALOGS.bash330!],
+    ["Claude's Bash permission (2.1.339)", "claude-code", CLAUDE_DIALOGS.bash339!],
+    ["Claude's question", "claude-code", CLAUDE_DIALOGS.ask339!],
+    ["Codex's command approval", "codex", CODEX_APPROVAL],
+  ])("%s that opens after the paste gets no Enter, and the send says so", async (_name, runtime, dialog) => {
+    const s = seat({ runtime });
+    s.at.pasted = () => { s.state.dialog = dialog; };
+    const result = await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there"]);
+    expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "prompt_opened_before_enter" });
+    expect(result.error).toContain("Enter was not sent");
+
+    // Answered: the message is still in the box, so the next send submits it first.
+    s.at.pasted = undefined;
+    s.state.dialog = "";
+    expect(await send(s, "second message")).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    expect(s.submitted).toEqual(["hello there", "second message"]);
+  });
+
+  it("Codex: a message that quotes a whole approval is submitted: it's in the input box, not an open prompt", async () => {
+    const s = seat({ runtime: "codex" });
+    const quoted = `What does this ask?\n${CODEX_APPROVAL.trim().split("\n").slice(-12).join("\n")}`;
+    await send(s, quoted);
+    expect(s.submitted).toEqual([quoted]);
   });
 
   it("a collapsed label with a terminal client active since the paste isn't taken for OpenRig's: no more Enter", async () => {
