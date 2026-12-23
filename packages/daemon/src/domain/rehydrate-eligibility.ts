@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { activeOccupantAmbiguityError, deriveRehydrateOccupantsByNode, freshSeatLaunchCommand, resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
+import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation } from "./session-registry.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
@@ -124,7 +125,9 @@ export type CurrentSeatSessionFollow =
  * and so does a seat that never reached a ready start and has no recorded conversation id on any session: it has had no
  * conversation to return to, so an explicit launch starts it as before (after a stop before its first start, or a first
  * start that failed).
- * The same session whose Claude resume rotated away from the id the snapshot saved is resumed at its recorded rotation.
+ * The same session is resumed at an id recorded after the snapshot when that id's source accounts for it: a rotation from
+ * the saved id, the seat's own Claude moving on since (`claudeResumeRotation`), or an operator's correction. Any other
+ * changed id is distrusted, and the snapshot stands.
  */
 export function followCurrentSeatSession(
   db: Database.Database,
@@ -151,15 +154,15 @@ export function followCurrentSeatSession(
   }
   if (!current) return { kind: "snapshot" };
   if (current.id === snapshotSourceId) {
-    // The same session, whose Claude resume rotated to a new id after the snapshot saved the old one: the rotation the hook
-    // recorded from exactly the saved id (resume_rotated_from) names the session's current conversation.
     const saved = snapshotSourceToken?.trim();
     const live = current.resumeToken?.trim();
     if (!saved || !live || live === saved) return { kind: "snapshot" };
-    let rotatedFrom: string | null = null;
-    try { rotatedFrom = (db.prepare("SELECT resume_rotated_from FROM sessions WHERE id = ?").get(current.id) as { resume_rotated_from: string | null } | undefined)?.resume_rotated_from?.trim() || null; }
+    let row: Parameters<typeof claudeResumeRotation>[0];
+    try { row = db.prepare(`SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`).get(current.id) as typeof row; }
     catch { return { kind: "snapshot" }; } // a database without the rotation record
-    return rotatedFrom === saved ? { kind: "resume", session: current } : { kind: "snapshot" };
+    // A rotation names the id its process was launched on, which an earlier /clear can have moved past the saved one.
+    const accounted = row?.resume_provenance === "operator" || row?.resume_rotated_from?.trim() === saved || !!claudeResumeRotation(row);
+    return accounted ? { kind: "resume", session: current } : { kind: "snapshot" };
   }
   if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
   const kind = resumeTypeForRuntime(runtime ?? null);

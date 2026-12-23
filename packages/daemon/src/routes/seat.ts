@@ -611,6 +611,7 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,
     hookBridge: (c.get("hookBridge" as never) as import("../domain/hook-bridge.js").HookBridge | undefined) ?? undefined,
+    resumeMetadataRefresher: (c.get("resumeMetadataRefresher" as never) as import("../domain/resume-metadata-refresher.js").ResumeMetadataRefresher | undefined) ?? undefined,
   });
 }
 
