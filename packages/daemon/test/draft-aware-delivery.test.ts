@@ -3726,6 +3726,35 @@ describe("draft-held queue wake offers: the terminal's quiet window, a paused of
     return intent()!.id;
   };
 
+  // One sender's held messages at a seat fold into its newest, which frees the seat's held quota. The folded wake's row
+  // still waits, so its notice is still owed.
+  it("announces every row one sender gave the seat while a draft was in the way, each once", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    const ids = [await heldWake(f), await heldWake(f), await heldWake(f)];
+    const announced = () => f.submissions.flatMap(s => ids.filter(id => s.includes(id))).sort();
+    ids.sort();
+    expect(f.outbox.heldForNode("a").items).toHaveLength(1);
+
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");   // the draft is still there
+    expect(announced()).toEqual([]);
+    expect(f.outbox.heldForNode("a").items).toHaveLength(1);
+
+    f.bodies.a = "";
+    await expect(f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle")).resolves.toBe("done");
+    expect(announced()).toEqual(ids);
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");
+    expect(announced()).toEqual(ids);
+  });
+
+  it("leaves a held wake that someone retired by hand retired", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    const id = await heldWake(f);
+    f.outbox.retire(`wake-intent-${id}`, "human@test", "told them myself");
+    f.bodies.a = "";
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");
+    expect(f.submissions).toEqual([]);
+  });
+
   // The ladder leaves a held wake of a row that wasn't handed off to the idle retry, so the retry has to find it whichever
   // intent holds it: here an unpark's, not the row's own.
   it("tries a held unpark wake, not only the row's own intent, and it goes once the draft is gone", async () => {
