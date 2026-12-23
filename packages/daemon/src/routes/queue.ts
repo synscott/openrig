@@ -3218,6 +3218,7 @@ export function queueRoutes(opts: {
     const lookups = {
       getRow: (qitemId: string) => repo.getById(qitemId) ?? null,
       continuationOf: (qitemId: string) => repo.currentParkContinuation(qitemId),
+      parkNoteOf: (qitemId: string) => repo.currentParkNote(qitemId),
     };
     // When no single work node is settled, the plain answer names every in-progress
     // candidate and asks the agent to choose, rather than a count alone.
