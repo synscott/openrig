@@ -61,6 +61,9 @@ try { opts = parseArgs(process.argv.slice(2)); } catch (error) { console.error(`
 if (spawnSync("tmux", ["-V"]).status !== 0) { console.error("tmux is required: the check drives your runner in a tmux pane, as OpenRig does."); process.exit(2); }
 
 const socket = `openrig-runner-check-${process.pid}`;
+// Where tmux puts a -L socket: TMUX_TMPDIR when it names a folder that exists, else /tmp.
+const socketRoot = process.env.TMUX_TMPDIR && existsSync(process.env.TMUX_TMPDIR) ? process.env.TMUX_TMPDIR : "/tmp";
+const socketFile = join(socketRoot, `tmux-${process.getuid()}`, socket);
 // The same process serves the runner's permission requests. Waiting synchronously for a tmux command would block
 // those replies and charge the check's own process latency to the runner's response and withdrawal windows.
 const tmux = (...args) => new Promise((resolve) => {
@@ -912,7 +915,10 @@ try {
     try { return await cases[id](); } catch (error) { return { id, title: id, status: "fail", checks: [{ name: "the case ran", ok: false, detail: error.message }] }; }
   }));
 } finally {
-  await tmux("kill-server");
+  const killed = await tmux("kill-server");
+  // tmux can leave its socket file behind when it exits. It's removed only once the server is ending or gone, so a server
+  // that couldn't be reached keeps the path that leads to it.
+  if (killed.status === 0 || /no server running/i.test(killed.stderr)) rmSync(socketFile, { force: true });
   server.close();
   // A runner or agent can still be writing its last lines as its pane closes, so cleanup waits a moment and never fails the report.
   await sleep(scale(300));
