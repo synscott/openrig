@@ -84,11 +84,16 @@ const isDirectRun = (() => {
 
 if (isDirectRun) {
   const file = process.argv[2];
+  let close: (() => void) | undefined;
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    close?.();
+    if (error.code !== "EPIPE") throw error;
+  });
   try {
     if (!file) throw new Error("Missing daemon log path");
     if (process.argv.includes("--follow")) {
-      const close = followLog(file, (text) => process.stdout.write(text));
-      for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => close());
+      close = followLog(file, (text) => process.stdout.write(text));
+      for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => close?.());
     } else process.stdout.write(lastLogLines(file).text);
   } catch (error) {
     console.error(`Cannot read daemon log: ${(error as Error).message}`);
