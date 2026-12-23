@@ -128,8 +128,9 @@ Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
 ## 4. Review (every tier)
 
 Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
---tags review,ship-pr --summary "Review <branch> at <head sha>" --body-file <file>`). Keep that row's id: the check
-follows it through every hand-off to the row that holds the review.
+--tags review,ship-pr --summary "Review <branch> at <head sha>" --body-file <file>`). The body names the stages the
+change went through and the skills used in each: there is no pull request to read them in yet. Keep that row's id: the
+check follows it through every hand-off to the row that holds the review.
 
 The reviewer compares **Skills used** with [Skills per stage](#skills-per-stage) for the stages this pull request went
 through. A missing skill is friction (area `practice`, the `friction-log` skill), not a finding that blocks the merge.
@@ -156,8 +157,8 @@ CodeRabbit reads every pull request on the fork, about one an hour for all of th
 - Push only a commit that has passed its seat review, and agree with the other seats whose pull request goes next.
 - When its comment says "Review limit reached", it also says when the next review is available. After that, comment
   `@coderabbitai review`.
-- It has finished once it has submitted a review of your exact head after you asked. Its replies on threads show up as
-  reviews in the API too; they don't count.
+- It has finished once it has submitted a review of your exact head, whether it began by itself or you asked. Its
+  replies on threads show up as reviews in the API too; they don't count.
 - Collect all its points, settle each one (fixed, or answered on its thread), and push the fixes together.
 
 ## 5. Tick until it stops
