@@ -1,8 +1,7 @@
 {
   "_comment": [
-    "Fork only. Tests known to fail in npm run gate on this host, identically on fork main 84bc8403d (fork/decisions/0002, temporary rule).",
-    "scripts/ship-pr-state.mjs reads it: a red gate whose every failing test is listed here reads as pending for a human to judge, never as green.",
-    "Removing an entry is ordinary work (its Cleanup row says when). Adding one is high risk: it widens what can merge red."
+    "Fork only. This list is empty and stays empty: a red gate gets fixed (fork/decisions/0002 and 0006).",
+    "scripts/ship-pr-state.mjs still reads this file, so leave it in place."
   ],
   "entries": []
 }

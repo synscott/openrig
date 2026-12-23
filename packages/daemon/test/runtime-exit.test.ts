@@ -124,6 +124,18 @@ describe("an effect held to the pane's terminal (#3901)", () => {
       + "(the server may have been replaced), so nothing more was sent to it." });
   });
 
+  it("a server already replaced before the exit starts: reported as that, without reading the pane's processes", async () => {
+    const pane = claudePane();
+    const tmux = pane.tmux();
+    const pin = pinTerminal(tmux, (await tmux.paneTerminal("%1"))!);
+    pane.server = { pid: "4001", start: "1764061290" };
+    const outcome = await exitPaneRuntime(tmux, { pane: "%1", inputTarget: "%1", runtime: "claude-code", pin }, timing, pane.list);
+    expect(outcome).toMatchObject({ state: "terminal_changed" });
+    expect(pin.changed).toBe(true);
+    expect(pane.list).not.toHaveBeenCalled();
+    expect(pane.effects).toEqual([]);
+  });
+
   it("a terminal unreadable just before KILL: KILL isn't sent, and the end is unverified, not a change", async () => {
     const pane = claudePane();
     pane.runtimeIgnores.add("TERM");

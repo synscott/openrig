@@ -355,7 +355,10 @@ describe("Starter specs", () => {
     expect(role).toContain("You don't need the terminal user's leave to answer them. Their registered address doesn't make them an outsider.");
     // An @external address alone doesn't name a registered person: a shared channel's unregistered writer has one too.
     expect(role).not.toContain("`@external` marks a registered person");
-    expect(role).toContain("Actions at the hard lines (credentials, destructive deletes, money, publishing) still stop and ask about the action.");
+    expect(role).toContain("Money and sign-ins stay with the person.");
+    expect(role).toContain("A destructive delete needs a backup or another way back, and a second seat's review.");
+    expect(role).toContain("Publish only when the person's work asks for it. Where a mistake would be costly, get a second seat's review first.");
+    expect(role).toContain("Use credentials only for what they were given for, and never show them.");
     // The decision-routing lines stay as they were.
     expect(role).toContain("A person's decisions go where they actually answer: this pane while they talk to you here;");
   });

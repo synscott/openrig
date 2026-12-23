@@ -3,7 +3,7 @@
 **Done on 2026-12-23**: `0.8.4 (c4d257d9)` has run since 03:15Z. [What happened](#what-happened-on-2026-12-23) has the
 details. The steps below include what that install taught us. Use them for the next build with new migrations, and for going back.
 
-Syn says yes first. The operator seat runs it. It adds to [rollback](rollback.md); it doesn't replace it.
+The operator seat runs it, after a second seat has read the plan and agreed. It adds to [rollback](rollback.md); it doesn't replace it.
 
 It covers one setup only: the default home (`~/.openrig`), database and port (7433), started by `rig daemon start`. Step 6
 checks that. A daemon with another home or database needs its own steps: the backup script copies only
@@ -124,7 +124,7 @@ That doesn't show that the old build understands or keeps everything 0.8.4 write
 Upstream calls this route "not established". Use it to get back to work, then plan the next step.
 
 Restore the backup only if the old build fails on the live database. Everything written after the backup is then lost
-(queue rows, messages, notes), so that is Syn's decision. This restore wasn't rehearsed. With the daemon stopped and nothing
+(queue rows, messages, notes), so have a second seat agree first. This restore wasn't rehearsed. With the daemon stopped and nothing
 listening on 7433, move the live `openrig.sqlite`, `-wal` and `-shm` aside, don't delete them, and copy the backup's
 `openrig.sqlite` in their place.
 
