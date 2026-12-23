@@ -34,6 +34,8 @@ you run it:
 - **A red gate is a real failure**: find its cause and fix it, don't rerun for luck. It isn't merged, and
   `fork/gate-known-failures.json` stays empty (fork/decisions/0006).
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
+  Meanwhile `run-capped.sh` and the pre-push hook don't start (exit 3), because extra load has turned gates red. One to
+  three named test files only get a warning. `OPENRIG_BESIDE_GATE=1` overrides both.
 - **It needs a clean tree.** OpenRig writes an untracked `CLAUDE.md` into restored seat worktrees, which the gate
   counts as dirty (exit 3), and often an untracked `.mcp.json`. Exclude them, and the verdict folder, once per clone:
   `printf '/CLAUDE.md\n/.mcp.json\n.autopilot/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"`
@@ -82,7 +84,7 @@ fact: "clean clone of fork main (`git status -sb`)". If you didn't run one, writ
   (`.agents/skills/developing-openrig/SKILL.md`).
 - Checking a running OpenRig without disturbing it: the `control-openrig` skill.
 - Friction and cleanup cards: the `friction-log` skill; triage rules in fork/decisions/0004.
-- Runbooks: [rollback](fork/runbooks/rollback.md), [backup and restore](fork/runbooks/backup-restore.md),
+- Runbooks: [rollback](fork/runbooks/rollback.md), [move to 0.8.4 and back](fork/runbooks/upgrade-0.8.4.md), [backup and restore](fork/runbooks/backup-restore.md),
   [automations](fork/runbooks/automations.md). Flags: [fork/flags.md](fork/flags.md).
 
 ## Two OpenRigs

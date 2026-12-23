@@ -14,11 +14,16 @@ import type Database from "better-sqlite3";
  * It is given `workerData.file` (the database file) and `workerData.requireFrom` (where to resolve better-sqlite3 from),
  * besides the caller's own workerData.
  *
+ * The worker is never terminated, only asked to stop: terminate() while the thread is inside better-sqlite3 (loading it,
+ * opening the file, running a statement) makes the addon abort the whole process, not just the thread
+ * ("FATAL ERROR: Error::New napi_get_last_error_info", SIGABRT). A busy worker reads "stop" when it is done.
+ *
  * Stopping is the same whatever state the worker is in:
  * - Ready: the worker is asked to stop and given `stopTimeoutMs` to close its connection.
- * - Still starting: the worker is not waited for. It is terminated at once, and stop() waits up to `stopTimeoutMs` for
- *   the thread to end; a "ready" that arrives after that is ignored, so the worker never becomes active.
+ * - Still starting: the same, and stop() waits for the thread to end; a "ready" that arrives after stop() began is
+ *   ignored, so the worker never becomes active.
  * - Failed or lost: nothing is left to stop.
+ * A worker that outlasts the wait is left to stop by itself. It doesn't keep the process alive.
  * Every stop() call shares the one bounded wait, so a second call made after the wait ran out does not wait again on a
  * thread that is still inside a synchronous SQLite call.
  */
@@ -102,22 +107,28 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
   let closedWatch: ReturnType<typeof setInterval> | undefined;
   let resolveReady: (ready: boolean) => void = () => {};
   const ready = new Promise<boolean>((resolve) => { resolveReady = resolve; });
+  let exited: () => void = () => {};
+  const exitedPromise = new Promise<void>((resolve) => { exited = resolve; });
   // Settles when the worker says "stopped", or its thread ends.
   let ended: () => void = () => {};
   const endedPromise = new Promise<void>((resolve) => { ended = resolve; });
 
   const startTimer = setTimeout(() => startFailed("did not start in time"), spec.startTimeoutMs ?? SQLITE_WORKER_START_TIMEOUT_MS);
 
+  function askToStop(): void {
+    worker.unref();
+    worker.postMessage("stop");
+  }
+
   function startFailed(why: string): void {
     if (phase !== "starting" || stopping) return;
     phase = "ended";
     clearTimeout(startTimer);
     spec.onStartFailed(why);
-    // terminate() resolves when the thread has ended, and a thread inside a synchronous SQLite call (opening the file
-    // on a stalled disk) ends only when that call returns. Startup waits a moment for a tidy end and then goes on
-    // without it: the thread ends at its next return to JavaScript.
-    worker.unref();
-    startFailing = boundedWait(worker.terminate(), SQLITE_WORKER_START_FAILED_EXIT_WAIT_MS).then(() => resolveReady(false));
+    // A thread inside a synchronous SQLite call (opening the file on a stalled disk) reads "stop" only when that call
+    // returns. Startup waits a moment for a tidy end and then goes on without it.
+    askToStop();
+    startFailing = boundedWait(exitedPromise, SQLITE_WORKER_START_FAILED_EXIT_WAIT_MS).then(() => resolveReady(false));
   }
 
   function becameReady(): void {
@@ -126,7 +137,7 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
     // The caller's hook runs inside the worker's message listener, where a throw would escape as an uncaught exception
     // and leave `ready` unsettled. (The checkpointer's hook writes a pragma on the main connection, which throws if that
     // connection was closed while the worker started.) A hook that throws is a failed start: the caller falls back,
-    // `ready` settles false, and the thread is terminated within the start-failure bound.
+    // `ready` settles false, and the worker is asked to stop.
     try {
       spec.onReady?.();
     } catch (error) {
@@ -159,7 +170,7 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
     else spec.onMessage?.(message);
   });
   worker.on("error", (error) => threadEnded(`stopped with an error (${error.message})`));
-  worker.on("exit", () => threadEnded("exited"));
+  worker.on("exit", () => { exited(); threadEnded("exited"); });
 
   function stop(): Promise<void> {
     stopping ??= stopOnce();
@@ -170,21 +181,19 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
     const was = phase;
     phase = "ended";
     if (was === "starting" && !startFailing) {
-      // Shutdown came before readiness: don't wait for the worker to finish opening. Terminate it, and wait for its
-      // thread within the same bound a ready worker gets.
+      // Shutdown came before readiness: the worker closes as soon as it has finished opening.
       clearTimeout(startTimer);
-      worker.unref();
-      await boundedWait(worker.terminate(), stopTimeoutMs);
+      askToStop();
+      await boundedWait(exitedPromise, stopTimeoutMs);
       resolveReady(false);
     } else if (startFailing) {
       // A failed start's cleanup keeps its own bound and still settles `ready`; stop() waits for it only as long as
       // the caller's stop timeout allows.
       await boundedWait(startFailing, stopTimeoutMs);
     } else {
-      worker.postMessage("stop");
+      askToStop();
       // Work in flight on a throttled disk can outlast the wait; shutdown goes on without it.
       await boundedWait(endedPromise, stopTimeoutMs);
-      void worker.terminate().catch(() => undefined);
     }
     spec.onStopped?.();
   }

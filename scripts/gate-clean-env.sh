@@ -21,6 +21,8 @@ for name in $(env | sed -n 's/^\(OPENRIG_[A-Za-z0-9_]*\|RIGGED_[A-Za-z0-9_]*\|TM
 done
 OPENRIG_GATE_VERDICT="$verdict"
 export OPENRIG_GATE_VERDICT
+# The gate takes the lane itself, and refuses when it's taken; what it runs must not be stopped by its own lock.
+export OPENRIG_BESIDE_GATE=1
 # The first line binds the log to a commit: scripts/ship-pr-state.mjs reads a log only for its verdict's candidateSha.
 echo "gate-clean-env: HEAD $(git rev-parse HEAD)"
 # A gate holds a lock on its folder while it runs. A folder without one was left by a killed gate and still uses memory.

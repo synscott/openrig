@@ -127,12 +127,14 @@ test("image-load success, failure and deadline all retain status and remove only
     writeFileSync(join(root, "bin/git"), "#!/bin/sh\nprintf 'fake-source\\n'\n", { mode: 0o755 });
     writeFileSync(join(root, "bin/npm"), "#!/bin/sh\ntouch fixture.tgz\nprintf 'fixture.tgz\\n'\n", { mode: 0o755 });
     writeFileSync(join(root, "bin/mktemp"), '#!/bin/sh\nexec /usr/bin/mktemp "$@" "$HOME/tmp.XXXXXXXX"\n', { mode: 0o755 });
-    // Use the real deadline helper with a short test deadline. No Docker daemon,
+    // Use the real deadline helper, with a short deadline only for the container that never ends. Every other step keeps the
+    // script's own: each starts a Node process, which can take longer than a short deadline on a busy machine. The short
+    // one leaves the stand-in container time to start and record itself first. No Docker daemon,
     // build, package install or network is involved; the marker models a remote
     // container surviving the client process until an explicit named removal.
     writeFileSync(join(root, "bin/node"), `#!${process.execPath}
 import {spawnSync} from 'node:child_process';const args=process.argv.slice(2);
-if(args[1]==='timeout')args[2]='0.4';
+if(process.env.LOAD_CASE==='timeout'&&args[1]==='timeout'&&args[4]==='run')args[2]='2';
 const p=spawnSync(${JSON.stringify(process.execPath)},args,{stdio:'inherit'});process.exit(p.status??1);
 `, { mode: 0o755 });
     writeFileSync(join(root, "bin/docker"), `#!${process.execPath}
