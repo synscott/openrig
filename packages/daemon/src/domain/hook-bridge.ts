@@ -85,7 +85,7 @@ interface BridgeReceipt {
   ackedAt?: string;
 }
 interface QueuedRow { outboxId: string; body: string; senderSession: string; sessionName: string; auditPointer: string | null; queuedAt: string;
-  occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean; heldRetry: boolean }
+  session: string; occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean; heldRetry: boolean }
 
 export type HookBridgeEvent = Extract<RigEvent, { type: `transport.hook_bridge_${string}` }>;
 
@@ -154,6 +154,8 @@ export class HookBridge {
     lease?: <T>(nodeId: string, fn: () => T) => Promise<T>;
     /** Whether the seat's rig is in a delivery drain (the queue's deliveryDrains.holds). */
     drained?: (sessionName: string) => boolean;
+    /** Whether this tmux session still owes a step of its restore after a compaction. */
+    restoreOwed?: (session: string) => boolean;
   } = {}) {
     this.now = deps.now ?? Date.now;
   }
@@ -292,8 +294,9 @@ export class HookBridge {
         audit_pointer: string | null; guard_binding: string; guard_delivery: string }>;
     return rows.map((r) => {
       const receipt = JSON.parse(r.guard_delivery) as BridgeReceipt;
+      const target = JSON.parse(r.guard_binding) as HookBridgeTarget;
       return { outboxId: r.outbox_id, body: r.body, senderSession: r.sender_session, sessionName: r.destination_session, auditPointer: r.audit_pointer, queuedAt: receipt.queuedAt,
-        occupant: (JSON.parse(r.guard_binding) as HookBridgeTarget).occupant ?? null, admission: receipt.admission ?? null, automatic: receipt.automatic === true,
+        session: target.session, occupant: target.occupant ?? null, admission: receipt.admission ?? null, automatic: receipt.automatic === true,
         heldRetry: receipt.heldRetry === true };
     });
   }
@@ -306,6 +309,12 @@ export class HookBridge {
       console.error(`[hook-bridge] ${row.sessionName}'s delivery drain couldn't be read; delivering:`, error);
       return false;
     }
+  }
+
+  /** Whether an automatic delivery waits: for the rig's delivery drain to end, or for the seat to get its context back
+   *  after a compaction, which a typed retry waits for too. */
+  private waits(row: QueuedRow): boolean {
+    return this.drainHolds(row) || ((row.automatic || row.heldRetry) && this.deps.restoreOwed?.(row.session) === true);
   }
 
   /** The transfer fence applies to every row-bound wake, even explicit notices. Only automatic wakes also expire
@@ -329,22 +338,22 @@ export class HookBridge {
     });
   }
 
-  /** The queued messages a typed send may take now, oldest first: everything but what a delivery drain holds (and
-   *  superseded wakes, which end). The rule the poll and the fallback both apply, for an on-demand sweep. */
+  /** The queued messages a typed send may take now, oldest first: everything but what waits (and superseded
+   *  wakes, which end). The rule the poll and the fallback both apply, for an on-demand sweep. */
   queuedForTyping(nodeId: string): string[] {
-    return this.current(nodeId).filter((row) => !this.drainHolds(row)).map((row) => row.outboxId);
+    return this.current(nodeId).filter((row) => !this.waits(row)).map((row) => row.outboxId);
   }
 
-  /** Checked again at the final handback, under the seat's lease, just before a typed fallback takes a row: whether a
-   *  drain now holds it, or its wake no longer applies (then it's ended not delivered). Null to go ahead. */
-  handbackRefusal(nodeId: string, outboxId: string): "drained" | "superseded" | null {
+  /** Checked again at the final handback, under the seat's lease, just before a typed fallback takes a row: whether it
+   *  now waits, or its wake no longer applies (then it's ended not delivered). Null to go ahead. */
+  handbackRefusal(nodeId: string, outboxId: string): "waits" | "superseded" | null {
     const row = this.queued(nodeId).find((r) => r.outboxId === outboxId);
     if (!row) return null; // claimed or gone: the release decides
     if (this.superseded(row)) {
       this.abandon(nodeId, row.sessionName, outboxId, "the queue wake no longer applies: its row was claimed, closed or moved on");
       return "superseded";
     }
-    return this.drainHolds(row) ? "drained" : null;
+    return this.waits(row) ? "waits" : null;
   }
 
   /** Why the bridge can't deliver this queued row to `generation` now, or null when it can. */
@@ -369,9 +378,9 @@ export class HookBridge {
       const ids: string[] = [];
       let reason: string | null = null;
       for (const row of this.current(nodeId)) {
-        // Held by the rig's delivery drain: not due, so not typed. What a drain doesn't hold (a direct send, an explicit
-        // notice) passes it, in its own order, as on the typed path.
-        if (this.drainHolds(row)) continue;
+        // Waiting for the rig's delivery drain or the seat's restore: not due, so not typed. What doesn't wait (a direct
+        // send, an explicit notice) passes it, in its own order, as on the typed path.
+        if (this.waits(row)) continue;
         const why = this.undeliverable(nodeId, row, generation);
         // A message admitted just before this turn's deadline must not add another live-bound wait after it.
         const stale = !live && ((turnDeadline !== null && this.now() >= turnDeadline)
@@ -523,9 +532,9 @@ export class HookBridge {
     if (seat.turn !== "idle") return { action: "wait" };
     const deliverable: QueuedRow[] = [];
     for (const row of this.current(nodeId)) {
-      // A row the rig's delivery drain holds waits for the drain's end; what the drain doesn't hold passes it, in order.
+      // What waits for a drain's end or the seat's restore is passed by what doesn't, in order.
       // One the bridge can't deliver goes to typed delivery, and what's behind it waits with it.
-      if (this.drainHolds(row)) continue;
+      if (this.waits(row)) continue;
       if (this.undeliverable(nodeId, row, seat.arm.generation)) break;
       deliverable.push(row);
     }
