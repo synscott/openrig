@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { check, expectCaught, failing, hasTmux, scaledClock } from "./helpers/runner-conformance.js";
+import { check, expectCaught, failing, hasTmux } from "./helpers/runner-conformance.js";
 
 // Case 4b, the ask a person answers: what is held while it waits, its withdrawal, and how the turn's end and idle reports
 // relate to it.
@@ -19,12 +19,10 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
 
   // A runner may report idle at startup, before any turn: that's neither an idle report while an ask waits (4b) nor one
   // for a turn the agent died in (7), even when its POST arrives after the agent's exit.
-  // This runner sends that report late and every post behind it waits, the turn's end included, so each post's real
-  // latency adds up, and the scaled clock counts it four times. Under load the turn's end could miss the default
-  // per-step bound, so the check gets twice that, as the check's README suggests for a slow runner.
+  // Both runs below must pass, so they use the real clock: on the scaled one, a quarter of each window is all the time a
+  // busy host has to start and stop processes in.
   it("passes 4b and 7 for a runner that reports idle at startup, even when that report arrives late", async () => {
-    const clock = scaledClock();
-    const { code, report } = await check(["--cases", "4b,7", "--wait-ms", "16000", ...clock.args], " --startup-idle 1500", [], 90_000, clock.env);
+    const { code, report } = await check(["--cases", "4b,7"], " --startup-idle 1500");
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"], ["7", "pass"]]);
     expect(code).toBe(0);
@@ -32,8 +30,7 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
 
   // The contract doesn't order a turn's Stop and its ask's withdraw. A runner that posts the Stop first keeps it.
   it("passes 4b for a runner that withdraws a cancelled or ended turn's ask after posting its Stop", async () => {
-    const clock = scaledClock();
-    const { code, report } = await check(["--cases", "4b", ...clock.args], " --withdraw-after-stop", [], 90_000, clock.env);
+    const { code, report } = await check(["--cases", "4b"], " --withdraw-after-stop");
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
     expect(code).toBe(0);

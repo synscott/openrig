@@ -2242,7 +2242,7 @@ describe("deliberate override preserves existing input", () => {
   it.each(["R1-existing-draft", ""])("broadcast wait plus override checks current input before typing: %j", async draft => {
     const f = fixture(); await f.guard.set("a", { mode: "hold" }, "human@test", "fixture quiet");
     f.bodies.a = draft;
-    const response = await f.post("/api/transport/broadcast", { sessions: ["worker@test"], text: "outgoing", ...override, verify: true, waitForIdleMs: 100 });
+    const response = await f.post("/api/transport/broadcast", { sessions: ["worker@test"], text: "outgoing", ...override, verify: true, waitForIdleMs: 10_000 });
     expect(response.status).toBe(200);
     const { results } = await response.json();
     expect(results[0]).toMatchObject(draft

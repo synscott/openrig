@@ -6,6 +6,7 @@ import path from "node:path";
 import tls from "node:tls";
 import { Worker } from "node:worker_threads";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError } from "../src/client.js";
+import { deadlineOnCue } from "../../daemon/test/helpers/deadline-on-cue.js";
 
 // Node 22.24.0 (nodejs/node#67606, reported as #68144) fails a request with "socket hang up" when the socket it is handed
 // already holds unread bytes. Through the sandbox's proxy, a busy CLI could be handed the daemon's TLS socket with the
@@ -135,7 +136,11 @@ describe("the daemon's TLS connection through the sandbox's proxy", () => {
 
   it("closes the proxy connection when the deadline passes during the TLS handshake", async () => {
     const f = await fixture("silent");
-    await expect(new DaemonClient(f.url, { timeoutMs: 300 }).get("/healthz")).rejects.toBeInstanceOf(DaemonTimeoutError);
+    const deadline = deadlineOnCue(300);
+    const result = new DaemonClient(f.url, { timeoutMs: 300 }).get("/healthz").catch((error: unknown) => error);
+    await expect.poll(async () => (await f.stats()).daemonBytes).toBeGreaterThan(0);
+    deadline.start();
+    expect(await result).toBeInstanceOf(DaemonTimeoutError);
     await expect.poll(async () => (await f.stats()).openTunnels).toBe(0);
     expect(await f.stats()).toMatchObject({ connects: 1, requests: 0 });
   });

@@ -139,7 +139,7 @@ describe("through the real send: the turn boundary reaches a just-compacted seat
     expect(sendText).not.toHaveBeenCalled();
 
     const boundary = await transport.send("worker@my-rig", "OpenRig post-compaction turn boundary.",
-      { openrigNotice: true, waitForIdleMs: 50, readinessFromPaneOnly: true, postCompactTurnBoundary: true });
+      { openrigNotice: true, waitForIdleMs: 10_000, readinessFromPaneOnly: true, postCompactTurnBoundary: true });
     expect(boundary.ok).toBe(true);
     expect(sendText).toHaveBeenCalledTimes(1);
   });

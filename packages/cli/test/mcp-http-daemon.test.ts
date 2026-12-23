@@ -35,6 +35,7 @@ import { mcpCommand } from "../src/commands/mcp.js";
 import { addGrant, McpHttpConfigError, revokeGrant, startMcpHttpServer, withGrantsLock, rotateGrant, type McpHttpOptions } from "../src/mcp-http.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 import { DaemonClient } from "../src/client.js";
+import { deadlineOnCue } from "../../daemon/test/helpers/deadline-on-cue.js";
 
 const INITIALIZE = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "probe", version: "1" } } };
 const FIXTURE_ACTIVITY_TOKEN = "mcp-proof-fixture";
@@ -1079,8 +1080,11 @@ describe("rig mcp serve --http on the daemon's routes", () => {
     it("bounds an uncooperative resolver and signals its deadline without exposing a credential", async () => {
       prepare();
       let signal: AbortSignal | undefined;
+      // The budget also covers reading the body and asking the daemon its id: it runs once the resolver has the request.
+      const deadline = deadlineOnCue(120);
       const served = await listen({ resolverTimeoutMs: 120, resolver: async request => {
         signal = request.signal;
+        deadline.start();
         return new Promise(() => {});
       } });
       const before = performance.now();

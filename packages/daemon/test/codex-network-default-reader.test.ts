@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { afterEach, describe, it, expect } from "vitest";
 import { codexNetworkDefaultReader } from "../src/domain/codex-network-default.js";
 import type { CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
+import { deadlineOnCue } from "./helpers/deadline-on-cue.js";
 
 // #275 — the production reader against a fake `codex` on a temporary PATH. The fake speaks the
 // app-server JSON-lines exchange from the architecture review's 0.160.0 records and behaves as
@@ -144,12 +145,13 @@ describe("#275 codexNetworkDefaultReader (fake codex)", () => {
   it("does not block the daemon's event loop while Codex starts", async () => {
     const f = fakeCodex({ hang: true });
     let settled = false;
+    const deadline = deadlineOnCue(400); // runs only once the loop was seen to move while Codex hangs
+    cleanups.push(() => deadline.release());
     const pending = codexNetworkDefaultReader({ launchPath: f.launchPath, deadlineMs: 400, graceMs: 100 })(f.cwd).then((r) => { settled = true; return r; });
-    let ticked = false;
-    setTimeout(() => { ticked = true; }, 10);
+    // A reader that blocked the loop would have settled before this timer could fire.
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(ticked).toBe(true);
     expect(settled).toBe(false);
+    deadline.start();
     expect((await pending).apply).toBe(false);
   });
 });

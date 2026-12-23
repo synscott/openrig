@@ -9,6 +9,7 @@
 # which does not bound the total. With --require-hard-cap before <max>, it refuses instead (exit 2).
 # While a gate runs it doesn't start the command (exit 3), or only warns when that names a few test files
 # (scripts/beside-gate.mjs). OPENRIG_BESIDE_GATE=1 starts it anyway.
+# OPENRIG_RUN_CAPPED_CPUS=<cores> also holds the command to that many CPU cores (scripts/slow-suites.sh).
 set -u
 require_hard_cap=
 if [ "${1:-}" = "--require-hard-cap" ]; then
@@ -25,7 +26,7 @@ shift
 if [ -n "${OPENRIG_RUN_CAPPED_SCOPE:-}" ]; then
   # Inside the scope. Not exec: the cgroup's OOM count is read once the command has finished. OOMPolicy=continue
   # (below) keeps this shell alive when the kernel kills the process that outgrew the cap; the default stops the scope.
-  unset OPENRIG_RUN_CAPPED_SCOPE
+  unset OPENRIG_RUN_CAPPED_SCOPE OPENRIG_RUN_CAPPED_CPUS
   "$@"
   code=$?
   events="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.events"
@@ -49,6 +50,7 @@ export OPENRIG_BESIDE_GATE=1
 if why=$(env -u DBUS_SESSION_BUS_ADDRESS systemd-run --user --scope -q -p MemoryMax=64M true 2>&1); then
   OPENRIG_RUN_CAPPED_SCOPE=1 exec env -u DBUS_SESSION_BUS_ADDRESS \
     systemd-run --user --scope -q -p MemoryMax="$max" -p MemorySwapMax=0 -p OOMPolicy=continue \
+    ${OPENRIG_RUN_CAPPED_CPUS:+-p CPUQuota=$((OPENRIG_RUN_CAPPED_CPUS * 100))%} \
     env ${DBUS_SESSION_BUS_ADDRESS+"DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"} "$0" "$max" "$@"
 fi
 

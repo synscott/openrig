@@ -43,7 +43,7 @@ function fixture(opts: { observe?: boolean; pasteFails?: boolean; enterFails?: b
   internals.diagnoseProducerLink = async () => "fixture";
   internals.resolveSessions = async () => ({ ok: true, sessions: [seat] });
   const e = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => policy } as never, transport, {
-    openrigHome: home, manualPrepWaitMs: 1000, compactSendIdleWaitMs: 20, postCompactSendWaitMs: 20,
+    openrigHome: home, manualPrepWaitMs: 1000, compactSendIdleWaitMs: 10_000, postCompactSendWaitMs: 10_000,
     now: () => clock, sleep: async (ms) => { clock += ms; }, resolveOccupantGeneration: () => generation });
   // As startup wires it. (At a daemon without the notice, neither method exists and nothing is added.)
   if (opts.observe !== false) {

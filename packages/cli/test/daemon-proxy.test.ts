@@ -14,6 +14,7 @@ import { followInstance } from "../src/commands/workflow-follow.js";
 import { daemonFetch } from "../src/daemon-transport.js";
 import { getDaemonStatus } from "../src/daemon-lifecycle.js";
 import { realDeps } from "../src/commands/daemon.js";
+import { deadlineOnCue } from "../../daemon/test/helpers/deadline-on-cue.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -367,7 +368,11 @@ describe("daemon requests through the sandbox's supplied HTTP proxy", () => {
   it("closes a proxy connection whose CONNECT response never arrives at the deadline", async () => {
     const f = await fixture("hang-connect");
     f.configure();
-    await expect(new DaemonClient(f.target, { timeoutMs: 120 }).get("/read")).rejects.toBeInstanceOf(DaemonTimeoutError);
+    const deadline = deadlineOnCue(120);
+    const result = new DaemonClient(f.target, { timeoutMs: 120 }).get("/read").catch((error: unknown) => error);
+    await expect.poll(() => f.connects).toHaveLength(1);
+    deadline.start();
+    expect(await result).toBeInstanceOf(DaemonTimeoutError);
     expect(f.connects).toHaveLength(1);
     await expect.poll(() => f.tunnels.size).toBe(0);
     expect(f.requests).toHaveLength(0);
@@ -405,7 +410,11 @@ describe("daemon requests through the sandbox's supplied HTTP proxy", () => {
   it("keeps the deadline active through the response body", async () => {
     const f = await fixture();
     f.configure();
-    await expect(new DaemonClient(f.target, { timeoutMs: 120 }).get("/stall")).rejects.toBeInstanceOf(DaemonTimeoutError);
+    const deadline = deadlineOnCue(120);
+    const result = new DaemonClient(f.target, { timeoutMs: 120 }).get("/stall").catch((error: unknown) => error);
+    await expect.poll(() => f.requests).toHaveLength(1);
+    deadline.start();
+    expect(await result).toBeInstanceOf(DaemonTimeoutError);
     expect(f.requests).toHaveLength(1);
     expect(f.connects).toHaveLength(1);
     await expect.poll(() => f.tunnels.size).toBe(0);

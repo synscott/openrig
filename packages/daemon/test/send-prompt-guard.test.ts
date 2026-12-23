@@ -108,14 +108,22 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     now?: () => Date;
     activityEndpointFile?: () => { baseUrl: string; token: string } | null;
     prepareInput?: (session: string, text: string) => PreparedInput;
+    waitClock?: { monotonicNow: () => number; sleep: (ms: number) => Promise<void> };
   }) {
     return new SessionTransport({
       db, rigRepo, sessionRegistry, tmuxAdapter: tmux, agentActivityStore,
       runtimeAdapters: { "omp-tui": { prepareInput: opts?.prepareInput ?? (() => async () => {}) } },
       ...(opts?.withBus === false ? {} : { eventBus }),
       ...(opts?.now ? { now: opts.now } : {}),
+      ...opts?.waitClock,
       ...(opts?.activityEndpointFile ? { activityEndpointFile: opts.activityEndpointFile } : {}),
     });
+  }
+
+  /** A wait whose time passes only while it sleeps: it always reads the pane before it ends. */
+  function waitClock() {
+    let ms = 0;
+    return { monotonicNow: () => ms, sleep: async (slept: number) => { ms += slept; } };
   }
 
   function spies() {
@@ -1112,8 +1120,8 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     const seat = seedCodexSeat();
     seedCodexHook(fixedNow, "UserPromptSubmit", 90_000, seat); // send-stale, display-fresh
     const { sendText } = spies();
-    const t = makeTransport(mockTmux({ capturePaneContent: async () => CODEX_PLACEHOLDER_PANE, sendText }), { now: () => fixedNow });
-    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    const t = makeTransport(mockTmux({ capturePaneContent: async () => CODEX_PLACEHOLDER_PANE, sendText }), { now: () => fixedNow, waitClock: waitClock() });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(false);
     expect(r.reason).toBe("wait_for_idle_timeout");
     expect(r.activity?.state).toBe("running");
@@ -1126,7 +1134,7 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     seedCodexHook(fixedNow, "UserPromptSubmit", 330_000, seat); // older than the 5-min store window
     const { sendText } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => CODEX_PLACEHOLDER_PANE, sendText }), { now: () => fixedNow });
-    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(true);
     expect(r.activity?.state).toBe("idle");
     expect(r.activity?.evidenceSource).toBe("pane_heuristic");
@@ -1139,7 +1147,7 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     seedCodexHook(fixedNow, "SessionStart", 90_000, seat);
     const { sendText } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => CODEX_PLACEHOLDER_PANE, sendText }), { now: () => fixedNow });
-    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(true);
     expect(sendText).toHaveBeenCalled();
   });
@@ -1155,8 +1163,8 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       CODEX_PLACEHOLDER_PANE,
     ].join("\n");
     const { sendText } = spies();
-    const t = makeTransport(mockTmux({ capturePaneContent: async () => busyPane, sendText }), { now: () => fixedNow });
-    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    const t = makeTransport(mockTmux({ capturePaneContent: async () => busyPane, sendText }), { now: () => fixedNow, waitClock: waitClock() });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(false);
     expect(r.reason).toBe("wait_for_idle_timeout");
     expect(r.activity?.state).toBe("running");
@@ -1175,7 +1183,7 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     ].join("\n");
     const { sendText } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => idlePane, sendText }), { now: () => fixedNow });
-    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(true);
     expect(sendText).toHaveBeenCalled();
   });
@@ -1191,7 +1199,7 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     ].join("\n");
     const { sendText } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => idlePane, sendText }), { now: () => fixedNow });
-    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(true);
     expect(r.activity?.state).toBe("idle");
     expect(sendText).toHaveBeenCalled();
@@ -1207,8 +1215,8 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       CODEX_PLACEHOLDER_PANE,
     ].join("\n");
     const { sendText } = spies();
-    const t = makeTransport(mockTmux({ capturePaneContent: async () => busyPane, sendText }), { now: () => fixedNow });
-    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    const t = makeTransport(mockTmux({ capturePaneContent: async () => busyPane, sendText }), { now: () => fixedNow, waitClock: waitClock() });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(false);
     expect(r.reason).toBe("wait_for_idle_timeout");
     expect(r.activity?.state).toBe("running");
@@ -1223,7 +1231,7 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     });
     const { sendText } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => "idle\n❯ ", sendText }), { now: () => fixedNow });
-    const r = await t.send("dev-impl@my-rig", "hi", { waitForIdleMs: 50 });
+    const r = await t.send("dev-impl@my-rig", "hi", { waitForIdleMs: 10_000 });
     expect(r.ok).toBe(true);
     expect(sendText).toHaveBeenCalled();
   });

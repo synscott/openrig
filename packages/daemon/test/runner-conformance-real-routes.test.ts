@@ -825,7 +825,8 @@ describe("run-bound native channel custody", () => {
   });
   async function nativeProcess(kind: "pi" | "dsh", program?: { bin: string; providerUrl: string }) {
     const dir = mkdtempSync(join(tmpdir(), `native-recovery-${kind}-`)), file = join(dir, "core.sqlite"), log = join(dir, "native.log");
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    // The backend outlives its killed runner for a moment and still writes here.
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
     const { mkdirSync } = await import("node:fs"); const bin = join(dir, "bin"); mkdirSync(bin);
     const backend = join(bin, kind);
     const common = `#!${process.execPath}\nconst fs=require('node:fs');const send=x=>{log({native:x});console.log(JSON.stringify(x));};const log=x=>fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(x)+'\\n');log({childToken:!!process.env.OPENRIG_ACTIVITY_HOOK_TOKEN,childPid:process.pid});process.stdin.on('end',()=>process.exit(0));`;
@@ -2033,9 +2034,9 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{send({type:'message_end',me
         OPENRIG_HOME: join(dir, "home"), OPENRIG_URL: url, OPENRIG_ACTIVITY_HOOK_TOKEN: f.grant.token, OPENRIG_RUN_ID: "run-one",
         OPENRIG_NODE_ID: f.node.id, OPENRIG_SESSION_NAME: "dev@channel", OPENRIG_OCCUPANT_GENERATION: f.grant.generation } });
     let output = ""; child.stdout.on("data", chunk => { output += String(chunk); }); child.stderr.on("data", chunk => { output += String(chunk); });
-    cleanups.push(() => { child.kill("SIGKILL"); server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true, force: true }); });
+    cleanups.push(() => { child.kill("SIGKILL"); server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
     const entries = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>) : [];
-    expect(await waitFor(() => f.channel.capable(f.node.id, "input"), 4000), output).toBe(true);
+    expect(await waitFor(() => f.channel.capable(f.node.id, "input"), 30_000), output).toBe(true);
     f.db.prepare("UPDATE nodes SET input_route='native' WHERE id=?").run(f.node.id);
     await f.transport.send("dev@channel", "BUSY", { deliveryId: "busy", actorSession: "sender" });
     expect(await waitFor(() => entries().some(e => e.message === "BUSY")), output).toBe(true);
@@ -2059,7 +2060,7 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{send({type:'message_end',me
     expect(f.outbox.runnerReceipt("handled")?.result).toMatchObject({ answer: null, completion: "unknown" });
     expect(entries().filter(e => e.type === "abort")).toEqual([]);
     expect(f.outbox.runnerReceipt("literal")?.result).toMatchObject({ answer: "answer /abort" });
-  }, 20000);
+  }, 60_000);
   it.each([["pi", 0, true], ["omp", 0, false], ["arbitrary-preset", 1, true], ["arbitrary-rpc", 2, false]] as const)("production channel intersects implemented families for %s/%i (invocation mapping=%s)", async (runtime, runner, enabled) => {
     const { RunnerChannel } = await import("../src/domain/runner-channel.js");
     const f = await fixture(true, runtime, runner);

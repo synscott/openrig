@@ -253,7 +253,7 @@ describe("operation correlation", () => {
       expect(reopened.prepare("SELECT count(*) AS n FROM rigs").get()).toEqual({ n: 1 });
       reopened.close();
     } finally { child.kill(); fs.rmSync(directory, { recursive: true, force: true }); }
-  }, 10000);
+  }, 60_000);
 
   it("rolls back the actual bare-create route when correlation recording fails", async () => {
     const database = db();

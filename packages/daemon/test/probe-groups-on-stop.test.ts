@@ -190,7 +190,7 @@ describe.skipIf(process.platform === "win32")("runtime probe groups end when the
     daemon.stdout!.on("data", (chunk: Buffer) => { output += String(chunk); if (output.includes("ready")) ready(); });
     const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => daemon.once("close", (code, signal) => resolve({ code, signal })));
     try {
-      await waitFor(isReady, "the listening daemon");
+      await waitFor(isReady, "the listening daemon", 90_000);
       expect(JSON.parse(output.split("\n").find((line) => line.startsWith("{"))!)).toEqual({ addedSIGINT: 1, addedSIGTERM: 1 });
       const child = await readPid(pidFile);
       expect(alive(child)).toBe(true);
@@ -209,7 +209,7 @@ describe.skipIf(process.platform === "win32")("runtime probe groups end when the
       const pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf-8").trim()) : 0;
       if (pid && alive(pid)) process.kill(pid, "SIGKILL");
     }
-  }, 60_000);
+  }, 120_000);
 });
 
 describe.skipIf(process.platform === "win32")("a daemon that stops during a runtime probe", () => {
