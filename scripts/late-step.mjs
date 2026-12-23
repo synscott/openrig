@@ -4,11 +4,11 @@
 //
 //   node scripts/late-step.mjs [cli|daemon|tui] [part of a file name]      (default: all three)
 //
-// For each test file that sets a timeout, deadline, budget, wait or grace of 20 to 499 ms, it runs that file alone with
+// For each test file that sets a timeout, deadline, budget, wait or grace of 20 to 2000 ms, it runs that file alone with
 // this file preloaded in the Vitest worker. Right after code under test or the test itself starts a timer of that
-// length, the process is held until the timer is due. A failure means: that limit has to cover setup. Start the limit
+// length, the process is held until the timer is due, or for 600 ms if that is sooner. A failure means: that limit has to cover setup. Start the limit
 // after the setup (packages/daemon/test/helpers/deadline-on-cue.ts), or make it generous if it isn't what is tested.
-// It can't see a limit in a child process, a mocked clock, or a number computed elsewhere: "0 held" says nothing.
+// It can't see a limit in a child process (scripts/stall-run.mjs does), a mocked clock, or a number computed elsewhere: "0 held" says nothing.
 // Prints one line per file; exits 1 when any file fails. Run it with nothing else going: it takes three files at a time
 // and doesn't start beside a gate (exit 3), unless it is for one to three files.
 import { execFile, spawnSync } from "node:child_process";
@@ -18,6 +18,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const LIMIT = /\b(\w*(?:timeout|deadline|budget|wait|grace)\w*)["']?\s*[:=]\s*(\d[\d_]*)\b(?!\s*[*\d.])|AbortSignal\.timeout\((\d[\d_]*)\)/gi;
+/** A host stall this long has turned gates red; a longer hold would only outlast limits that are generous enough. */
+const LONGEST_HOLD_MS = 600;
 const OTHER_UNIT = /seconds|minutes|poll|lines|tokens|^timeout$/i;
 
 /** The short limits, in ms, that a test file's text sets. */
@@ -25,7 +27,7 @@ export function shortLimits(source) {
   const found = new Set();
   for (const [, name, value, signal] of source.matchAll(LIMIT)) {
     const ms = Number((value ?? signal).replaceAll("_", ""));
-    if (ms >= 20 && ms < 500 && !(name && OTHER_UNIT.test(name))) found.add(ms);
+    if (ms >= 20 && ms <= 2_000 && !(name && OTHER_UNIT.test(name))) found.add(ms);
   }
   return [...found].sort((a, b) => a - b);
 }
@@ -39,7 +41,7 @@ function holdAfter(limits, log) {
     const caller = new Error().stack.split("\n")[3] ?? "";
     if (/node_modules|node:/.test(caller)) return;
     appendFileSync(log, `${ms} ${caller.trim()}\n`);
-    for (const until = now() + ms * 1.2 + 5; now() < until;) { /* held */ }
+    for (const until = now() + Math.min(ms * 1.2 + 5, LONGEST_HOLD_MS); now() < until;) { /* held */ }
   };
   const { setTimeout: set } = globalThis;
   const signal = AbortSignal.timeout.bind(AbortSignal);

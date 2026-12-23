@@ -12,7 +12,7 @@ const script = fileURLToPath(new URL("./late-step.mjs", import.meta.url));
 const { OPENRIG_BESIDE_GATE: _override, ...env } = process.env;
 
 test("finds the short limits a test sets, not long ones, other units or a test's own timeout", () => {
-  assert.deepEqual(shortLimits("{ resolverTimeoutMs: 120, waitForIdleMs: 10_000, waitSeconds: 50, timeout: 300, pollWaitMs: 40 }"), [120]);
+  assert.deepEqual(shortLimits("{ resolverTimeoutMs: 120, waitForIdleMs: 10_000, waitSeconds: 50, timeout: 300, pollWaitMs: 40, passTimeoutMs: 1000 }"), [120, 1000]);
   assert.deepEqual(shortLimits("const graceMs = 30; fetch(url, { signal: AbortSignal.timeout(25) })"), [25, 30]);
 });
 

@@ -54,8 +54,9 @@ you know needs it, and never beyond the gate's cap.
 
 A test whose short limit also has to cover its own setup passes here and turns a gate red on a busy machine. Start such a
 limit after the setup (`packages/daemon/test/helpers/deadline-on-cue.ts`), or make it generous if it isn't what is tested.
-To look for them, with no gate running: `scripts/slow-suites.sh` (whole suites on a few cores) and
-`node scripts/late-step.mjs` (a pause right after each short timer starts). Each file's header says how to use it.
+To look for them, with no gate running: `scripts/slow-suites.sh` (whole suites on a few cores),
+`node scripts/late-step.mjs` (a pause right after each short timer starts) and `node scripts/stall-run.mjs` (everything a
+test started, child processes too, stops for 0.9 s again and again). Each file's header says how to use it.
 
 Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`. It checks the new commits for
 Syn's Windows user name, then runs `npm run lint`. Post to GitHub through `node scripts/publish-check.mjs gh ...` (the
