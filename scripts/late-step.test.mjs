@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { shortLimits } from "./late-step.mjs";
 
 const script = fileURLToPath(new URL("./late-step.mjs", import.meta.url));
@@ -23,16 +23,18 @@ async function step(t, name) {
   const worker = join(dir, name);
   const log = join(dir, "log");
   writeFileSync(log, "");
-  writeFileSync(worker, "const from = performance.now(); setTimeout(() => {}, 100); process.send(performance.now() - from, () => process.disconnect());\n");
-  const child = fork(worker, { execArgv: ["--import", script], env: { ...env, OPENRIG_LATE_STEP: "100", OPENRIG_LATE_STEP_LOG: log } });
-  const late = await new Promise((resolve, reject) => { child.once("message", resolve); child.once("error", reject); });
-  return { late, held: readFileSync(log, "utf8") };
+  writeFileSync(worker, "const from = performance.now(); setTimeout(() => {}, 100); process.send({ late: performance.now() - from, options: process.env.NODE_OPTIONS }, () => process.disconnect());\n");
+  const child = fork(worker, { execArgv: [], env: { ...env, NODE_OPTIONS: `--import ${pathToFileURL(script)} --max-old-space-size=512`,
+    OPENRIG_LATE_STEP: "100", OPENRIG_LATE_STEP_LOG: log } });
+  const said = await new Promise((resolve, reject) => { child.once("message", resolve); child.once("error", reject); });
+  return { ...said, held: readFileSync(log, "utf8") };
 }
 
 test("in a Vitest worker, the step after a short timer comes only once the timer is due", async (t) => {
-  const { late, held } = await step(t, "vitest-worker.mjs");
+  const { late, held, options } = await step(t, "vitest-worker.mjs");
   assert.ok(late >= 100, `${late} ms`);
   assert.match(held, /^100 /);
+  assert.equal(options, "--max-old-space-size=512"); // what the worker starts keeps the heap cap, without the preload
 });
 
 test("a process the tests start isn't held", async (t) => {

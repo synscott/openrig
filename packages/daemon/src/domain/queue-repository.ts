@@ -854,6 +854,14 @@ function wakeRefusalOf(result: string | null | undefined): WakeRefusal | null {
   return isDraftWakeRefusal(result) ? "draft" : isPromptOwnedWakeRefusal(result) ? "prompt" : null;
 }
 
+/** An automatic retry of a refused wake. `admits`: whether these members may still go, read at the send itself
+ *  (SendOpts.retryAdmission); if not, they return to their state before this claim, with nothing recorded.
+ *  `leaveDraft`: SendOpts.leaveDraft. */
+type WakeRetry = { admits: (members: readonly OutboxEntry[]) => boolean; leaveDraft: boolean };
+
+/** The same, as one send takes it. */
+type WakeSendRetry = Pick<import("./session-transport.js").SendOpts, "retryAdmission" | "leaveDraft">;
+
 type PromptRefusedWake = { qitem_id: string; destination_session: string; source_session: string; last_nudge_attempt: string | null; draft: boolean };
 
 type WakeAttemptOutcome = {
@@ -2701,13 +2709,11 @@ export class QueueRepository {
     eligible: (entry: OutboxEntry) => boolean = () => true,
     mayWake: (entry: OutboxEntry) => boolean = eligible,
     windowPeers: readonly string[] = [], // #4490: the rest of a closed wake window, offered to this send
-    /** Whether these members may still go, read at the send itself (SendOpts.retryAdmission). If not, they return to their
-     *  state before this claim, with nothing recorded: "skipped". */
-    retryAdmission?: (members: readonly OutboxEntry[]) => boolean,
+    retry?: WakeRetry, // "skipped" when it no longer admits
   ): Promise<"delivered" | "indeterminate" | "failed" | "skipped" | "retained"> {
     const claimed: string[] = [];
     try {
-      return await this.deliverWakeIntentRun(claimed, outboxId, attempted, eligible, mayWake, windowPeers, retryAdmission);
+      return await this.deliverWakeIntentRun(claimed, outboxId, attempted, eligible, mayWake, windowPeers, retry);
     } finally {
       for (const id of claimed) this.wakeSendsInFlight.delete(id);
     }
@@ -2720,7 +2726,7 @@ export class QueueRepository {
     eligible: (entry: OutboxEntry) => boolean,
     mayWake: (entry: OutboxEntry) => boolean,
     windowPeers: readonly string[],
-    retryAdmission?: (members: readonly OutboxEntry[]) => boolean,
+    retry?: WakeRetry,
   ): Promise<"delivered" | "indeterminate" | "failed" | "skipped" | "retained"> {
     if (!this.outbox) return "skipped";
     if (!this.transport) return "skipped"; // no transport → stays pending for a later drain
@@ -2897,7 +2903,7 @@ export class QueueRepository {
     };
     const outcome = await this.performWakeSend(
       qitemId, intent.destinationSession, intent.senderSession, undefined, recoveryNotice(group) + joinWakeBodies(group), group.map(entry => entry.outboxId),
-      trigger, recheckMembers, false, retryAdmission && (() => retryAdmission(group.filter(entry => !released.includes(entry)))),
+      trigger, recheckMembers, false, retry && { retryAdmission: () => retry.admits(group.filter(entry => !released.includes(entry))), leaveDraft: retry.leaveDraft },
     );
     // A lone member whose row was fenced while it waited for the seat: the transport wrote nothing (its
     // notificationCurrent check refused), so the entry goes back exactly as it was for the transfer to settle.
@@ -3003,7 +3009,7 @@ export class QueueRepository {
     // send, so never attempted), so nothing already sent here is regrouped, and each released member gets one attempt.
     for (const entry of released) attempted.delete(entry.outboxId);
     for (const entry of released) {
-      await this.deliverWakeIntent(entry.outboxId, attempted, eligible).catch((err) => console.error(`Queue wake delivery failed for ${entry.outboxId}:`, err));
+      await this.deliverWakeIntent(entry.outboxId, attempted, eligible, undefined, undefined, retry).catch((err) => console.error(`Queue wake delivery failed for ${entry.outboxId}:`, err));
     }
     // Every member the transport ended as superseded: the drain counts the wake as failed, not as held.
     const left = group.filter((m) => !released.includes(m)).map((m) => this.outbox!.getById(m.outboxId)).filter((e): e is NonNullable<typeof e> => !!e);
@@ -3189,7 +3195,7 @@ export class QueueRepository {
     sourceSession?: string,
     bodyOverride?: string,
     trigger: WakeTrigger = "agent",
-    opts?: { explicit?: boolean; retryAdmission?: () => boolean },
+    opts?: { explicit?: boolean; retry?: WakeSendRetry },
   ): Promise<void> {
     if (nudgeOpt === false) return;
     // A relinquished row's ownership moved to the destination; its fence stops this legacy
@@ -3198,7 +3204,7 @@ export class QueueRepository {
     if (this.informationOnly(qitemId)) return;
     if (!opts?.explicit && this.deliveryDrains.holds(destinationSession)) return;
     if (!this.transport) return;
-    const outcome = await this.performWakeSend(qitemId, destinationSession, sourceSession, bodyOverride, undefined, undefined, trigger, undefined, opts?.explicit === true, opts?.retryAdmission);
+    const outcome = await this.performWakeSend(qitemId, destinationSession, sourceSession, bodyOverride, undefined, undefined, trigger, undefined, opts?.explicit === true, opts?.retry);
     if (outcome.notAdmitted || this.transferFence(qitemId)) return;
     // A nudge the guard ended as superseded was not held, so the row does not report a held wake (#4419).
     const ended = outcome.classified === "retained" && (outcome.heldOutboxIds ?? []).map((id) => this.outbox?.getById(id)).filter((e) => !!e);
@@ -3326,10 +3332,10 @@ export class QueueRepository {
 
   /** Sends these again, with only such wakes as `retries` accepts by their refusal. `seatAdmits` (no drain, no restore
    *  owed) and the row's own state are read at each send, under its delivery lease and again at the paste (`retryAdmission`),
-   *  so a change while one waited keeps it owed. The pass stops when the seat no longer admits, and with `untilRefused` at
-   *  the first one refused again. */
+   *  so a change while one waited keeps it owed. The pass stops when the seat no longer admits. The periodic `offer` also
+   *  stops at the first one refused again, and leaves a draft alone whatever transport.draft_delivery now says. */
   private async resendPromptRefusedWakes(addresses: readonly string[], rows: readonly PromptRefusedWake[],
-    retries: (refusal: WakeRefusal | null) => boolean, seatAdmits: () => boolean, untilRefused = false): Promise<"refused" | "paused" | "done"> {
+    retries: (refusal: WakeRefusal | null) => boolean, seatAdmits: () => boolean, offer = false): Promise<"refused" | "paused" | "done"> {
     let end: "refused" | "done" = "done";
     const owed = (entry: OutboxEntry): boolean => {
       if (!entry.auditPointer) return false;
@@ -3358,14 +3364,14 @@ export class QueueRepository {
           // Claims, known delivery, uncertainty and deliberate holds are not a prompt-refused wake.
           if (intent.delivery_state !== "failed") continue;
           const result = await this.deliverWakeIntent(intent.outbox_id, attempted, eligible, undefined, undefined,
-            members => seatAdmits() && members.every(owed));
+            { admits: members => seatAdmits() && members.every(owed), leaveDraft: offer });
           if (result === "skipped" && !seatAdmits()) return paused();
           const entry = this.outbox!.getById(intent.outbox_id);
           // A notice that no longer applies (its row was reopened, say) is never sent, so it stops being offered.
           if (result === "skipped" && entry && !this.currentWakeIntent(entry)) this.setWakeRefusal(intent.outbox_id, null);
           if (result !== "failed" || !entry || !this.refusalOf(entry)) continue;
           end = "refused";
-          if (untilRefused) break;
+          if (offer) break;
         }
       } else if (!this.resendingNudges.has(row.qitem_id)) {
         // Older/non-precommitted nudges retain the existing best-effort path. They have no entry to claim, so one sender
@@ -3378,12 +3384,12 @@ export class QueueRepository {
         // maybeNudge never sends these: without a try, their old refusal says nothing about the draft.
         if (this.transferFence(row.qitem_id) || this.informationOnly(row.qitem_id)) continue;
         this.resendingNudges.add(row.qitem_id);
-        try { await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session, undefined, undefined, { retryAdmission: () => seatAdmits() && stillOwed() }); }
+        try { await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session, undefined, undefined, { retry: { retryAdmission: () => seatAdmits() && stillOwed(), leaveDraft: offer } }); }
         finally { this.resendingNudges.delete(row.qitem_id); }
         if (!seatAdmits()) return paused();
         if (isPromptOwnedWakeRefusal(this.getById(row.qitem_id)?.lastNudgeResult)) end = "refused";
       }
-      if (end === "refused" && untilRefused) return end;
+      if (end === "refused" && offer) return end;
     }
     return end;
   }
@@ -3741,7 +3747,7 @@ export class QueueRepository {
     recheckMembers?: import("./session-transport.js").SendOpts["recheckMembers"],
     /** An explicit notification, which passes a rig's delivery drain (here, and if a hook bridge queues it). */
     explicit = false,
-    retryAdmission?: () => boolean,
+    retry?: WakeSendRetry,
   ): Promise<WakeAttemptOutcome> {
     const owed = () => {
       const row = this.getById(qitemId);
@@ -3845,7 +3851,7 @@ export class QueueRepository {
         // A nudge, like a stored wake, is checked by the one applicability rule, so a hold-mode seat does not keep an obsolete one and fold the
         // sender's other held messages into it (#4419).
         ...(recheckMembers ? { recheckMembers } : { notificationCurrent: () => this.wakeStillApplicable({ outboxId: intentId ?? deliveryId, auditPointer: qitemId, destinationSession }) }),
-        ...(explicit ? { drainExempt: true as const } : {}), ...(retryAdmission ? { retryAdmission } : {}) });
+        ...(explicit ? { drainExempt: true as const } : {}), ...retry });
       if (res.reason === HELD_RETRY_NOT_ADMITTED && res.sent !== true && res.inputPhase === "not_reached") {
         return { classified: "failed", nudgeResult: `failed:${res.reason}`, preInputFailure: true, notAdmitted: true };
       }
