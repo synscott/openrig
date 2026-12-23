@@ -60,8 +60,10 @@ async function seat({ withEvents = false }: { withEvents?: boolean } = {}) {
   let now = Date.parse("2026-11-14T18:00:00Z");
   // The rig's delivery drain, as startup reads it (the queue's deliveryDrains.holds); a test points it at its queue.
   let drained: (sessionName: string) => boolean = () => false;
+  // The seats that still owe a restore after a compaction, by tmux session, as startup reads it from the compaction enforcer.
+  const restoreOwed = new Set<string>();
   const bridgeEvents: Array<Record<string, unknown>> = [];
-  const bridge = new HookBridge(db, { now: () => now, lease: (id, fn) => guard.exclusive(id, fn), drained: (name) => drained(name), emit: (e) => { bridgeEvents.push(e as never); } });
+  const bridge = new HookBridge(db, { now: () => now, lease: (id, fn) => guard.exclusive(id, fn), drained: (name) => drained(name), restoreOwed: (session) => restoreOwed.has(session), emit: (e) => { bridgeEvents.push(e as never); } });
   const eventBus = withEvents ? new EventBus(db) : undefined;
   const evidence: Array<Record<string, unknown>> = [];
   if (eventBus) { const emit = eventBus.emit.bind(eventBus); vi.spyOn(eventBus, "emit").mockImplementation(((e: Record<string, unknown>) => { if (e.type === "transport.delivery_evidence") evidence.push(e); return emit(e as never); }) as never); }
@@ -74,7 +76,7 @@ async function seat({ withEvents = false }: { withEvents?: boolean } = {}) {
   /** A new occupant in the same seat and pane, as a handover leaves it. */
   const replaceOccupant = () => { const next = registry.registerSession(node.id, sessionName, "handover"); registry.updateStatus(next.id, "running");
     registry.updateBinding(node.id, { tmuxSession: sessionName, tmuxPane: "%1" }); return registry.currentOccupantTenure(node.id)?.generationUuid ?? null; };
-  return { db, rigId: rig.id, drainWith: (read: (sessionName: string) => boolean) => { drained = read; },
+  return { db, rigId: rig.id, drainWith: (read: (sessionName: string) => boolean) => { drained = read; }, restoreOwed,
     guard, bridge, bridgeEvents, transport, writes, hooks, screen, evidence, occupant, nodeId: node.id, sessionName, optInAndArm, replaceOccupant, advance: (ms: number) => { now += ms; } };
 }
 
@@ -542,6 +544,49 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     return () => repo.deliveryDrains.end(s.rigId, id, jobs);
   };
   const state = (s: Awaited<ReturnType<typeof seat>>, id: string) => new OutboxHandler(s.db).getById(id)?.deliveryState;
+
+  it("holds a bridged queue wake while the seat owes a restore: the poll waits and the sweep types nothing; after the restore the waiter gets it once", async () => {
+    const s = await seat();
+    const { armId } = s.optInAndArm();
+    const wake = await handoffTo(s, queueOn(s));
+    s.restoreOwed.add(s.sessionName);
+    expect(s.bridge.poll(s.nodeId, armId)).toEqual({ action: "wait" });
+    s.advance(HOOK_BRIDGE_TURN_BOUND_MS + 1);
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(await s.transport.sweepHookBridge({ nodeId: s.nodeId })).toEqual([]);
+    expect(s.writes).toEqual([]);
+    expect(s.bridge.queued(s.nodeId).map((r) => r.outboxId)).toEqual([wake.id]);
+    s.restoreOwed.clear();
+    const polled = s.bridge.poll(s.nodeId, armId) as { action: string; messages: Array<{ outboxId: string }> };
+    expect(polled.action).toBe("deliver");
+    expect(polled.messages.map((m) => m.outboxId)).toEqual([wake.id]);
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+    expect(s.writes).toEqual([]);
+  });
+
+  it("lets a direct send pass a wake that waits for the seat's restore", async () => {
+    const s = await seat();
+    const { armId } = s.optInAndArm();
+    const wake = await handoffTo(s, queueOn(s));
+    s.restoreOwed.add(s.sessionName);
+    expect(await s.transport.send(s.sessionName, "direct message", { actorSession: "peer@team", deliveryId: "direct-1" })).toMatchObject({ ok: true, outcome: "bridged" });
+    const polled = s.bridge.poll(s.nodeId, armId) as { action: string; messages: Array<{ outboxId: string }> };
+    expect(polled.action).toBe("deliver");
+    expect(polled.messages.map((m) => m.outboxId)).toEqual(["direct-1"]);
+    expect(s.bridge.queued(s.nodeId).map((r) => r.outboxId)).toEqual([wake.id]);
+  });
+
+  it("doesn't hand back a wake when a restore became owed after the sweep selected it", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const wake = await handoffTo(s, queueOn(s));
+    s.advance(HOOK_BRIDGE_TURN_BOUND_MS + 1);
+    const due = s.bridge.dueForFallback.bind(s.bridge);
+    vi.spyOn(s.bridge, "dueForFallback").mockImplementationOnce(() => { const selected = due(); expect(selected[0]?.outboxIds).toEqual([wake.id]); s.restoreOwed.add(s.sessionName); return selected; });
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes).toEqual([]);
+    expect(s.bridge.queued(s.nodeId).map((r) => r.outboxId)).toEqual([wake.id]);
+  });
 
   it("doesn't type a drain-held wake when a direct send to a seat with no live waiter sweeps its queue; the direct send arrives (R7-1)", async () => {
     const s = await seat();
