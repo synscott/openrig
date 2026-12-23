@@ -3960,6 +3960,21 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect([...t.f.submissions, ...other.f.submissions, ...owed.f.submissions]).toEqual([]);
   });
 
+  it("a notice an approval prompt refused doesn't go along with a correlated one a draft refused; the clear pass sends it", async () => {
+    const t = await refusedOnce();
+    const approval = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    const approvalWake = () => t.f.outbox.getById("wake-intent-" + approval.qitemId)!.deliveryState;
+    await vi.waitFor(() => expect(approvalWake()).toBe("failed"));
+    t.f.repo.recordNudgeAttempt(approval.qitemId, "failed:Refused: 'worker@test' is at an interactive prompt (permission_prompt). No text was sent.");
+    for (const id of [t.qitemId, approval.qitemId])
+      t.f.db.prepare("UPDATE outbox_entries SET tags = ? WHERE audit_pointer = ?").run(JSON.stringify(["queue:return:common"]), id);
+    t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect([t.wake(), approvalWake()]).toEqual(["delivered", "failed"]);
+    await t.f.repo.retryPromptWakesOnClear("worker@test", "idle");
+    expect(approvalWake()).toBe("delivered");
+  });
+
   it.each([true, false])("the clear pass and the offer at the same moment send it once (outbox entry: %s)", async entry => {
     const t = await refusedOnce();
     // An older notice has no outbox entry, so there's nothing to claim.

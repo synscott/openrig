@@ -3224,7 +3224,7 @@ export class QueueRepository {
     // Its refusal stays durable, but must not re-arm this same clear-triggered pass.
     for (const row of rows) this.promptClearRetries.set(row.qitem_id, (this.promptClearRetries.get(row.qitem_id) ?? 0) + 1);
     try {
-      await this.resendPromptRefusedWakes(addresses, rows);
+      await this.resendPromptRefusedWakes(addresses, rows, isPromptOwnedWakeRefusal);
     } finally {
       for (const row of rows) {
         const remaining = this.promptClearRetries.get(row.qitem_id)! - 1;
@@ -3251,7 +3251,7 @@ export class QueueRepository {
       if (paused()) return "paused";
       // One that couldn't be tried (its entry is uncertain, or bound to an earlier pane) says nothing about the draft, so
       // it doesn't hold back the next.
-      const tried = await this.resendPromptRefusedWakes(addresses, [row]);
+      const tried = await this.resendPromptRefusedWakes(addresses, [row], isDraftWakeRefusal);
       if (tried && refused(row.qitem_id)) return "draft";
     }
     return "done";
@@ -3286,17 +3286,18 @@ export class QueueRepository {
       .all(...(addresses ?? []), CLAIM_OVERRIDDEN_WAKE_PREFIX, CLAIM_OVERRIDDEN_WAKE_END, ...(addresses ?? [])) as PromptRefusedWake[];
   }
 
-  /** Whether any of them was tried. */
-  private async resendPromptRefusedWakes(addresses: readonly string[], rows: readonly PromptRefusedWake[]): Promise<boolean> {
+  /** Sends these again, with only such correlated wakes as `retries` accepts by their refusal. Whether any was tried. */
+  private async resendPromptRefusedWakes(addresses: readonly string[], rows: readonly PromptRefusedWake[],
+    retries: (result: string | null | undefined) => boolean): Promise<boolean> {
     let tried = false;
     // Correlation may expand the group or release members for separate sends. Each claim must
-    // independently qualify for this clear-triggered pass; general recovery keeps its broader policy.
+    // independently qualify for this pass; general recovery keeps its broader policy.
     const eligible = (entry: OutboxEntry): boolean => {
       if (entry.deliveryState !== "failed" || !entry.auditPointer) return false;
       const current = this.getById(entry.auditPointer), refusal = current?.lastNudgeWireResult;
       const notice = entry.outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX);
       return (current?.state === "pending" || notice) && addresses.includes(current?.destinationSession ?? "")
-        && isPromptOwnedWakeRefusal(refusal);
+        && retries(refusal);
     };
     const attempted = new Set<string>();
     for (const row of rows) {
@@ -3309,7 +3310,7 @@ export class QueueRepository {
         // Older/non-precommitted nudges retain the existing best-effort path. They have no entry to claim, so one sender
         // at a time, and only while the row still says the wake was refused: the clear pass and the offer can overlap.
         const current = this.getById(row.qitem_id);
-        if (current?.state !== "pending" || !isPromptOwnedWakeRefusal(current.lastNudgeResult)) continue;
+        if (current?.state !== "pending" || !retries(current.lastNudgeResult)) continue;
         tried = true;
         this.resendingNudges.add(row.qitem_id);
         try { await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session); }
