@@ -219,7 +219,8 @@ A stopped job stays stopped, so the successor registers again the wakes it still
   Register a job's prerequisite first, as below.
 
 **A job that requires another.** A `context-usage-threshold` job registered with `--requires-job <jobId>` fires only
-after that job has fired for the current occupant. A stopped job never fires, and registering it again makes a new job
+after that job has fired for the current occupant. A notice refused or held before it was typed isn't a fire: that job
+tries it again at its next interval. A stopped job never fires, and registering it again makes a new job
 with a new id, so a job that still names the stopped one's id never fires, and registration accepts that id without
 an error. So register the prerequisite first, then register each job that requires it with
 `--requires-job <the new id>`. A job the handover kept can name a prerequisite it stopped, and it can't be pointed

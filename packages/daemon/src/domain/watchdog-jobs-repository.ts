@@ -636,6 +636,18 @@ export class WatchdogJobsRepository {
       .run(occupantGeneration, firedAt, firedAt, jobId);
   }
 
+  /** Takes back the fire `recordThresholdFire` stamped before a send that typed nothing: `job`, read before the stamp, has
+   *  the fire to put back. The evaluation time stays, so the next try waits its interval. */
+  undoThresholdFire(job: Pick<WatchdogJob, "jobId" | "lastFiredGeneration" | "lastFireAt">, stampedGeneration: string, stampedAt: string): void {
+    this.db
+      .prepare(
+        `UPDATE watchdog_jobs
+         SET last_fired_generation_uuid = ?, last_fire_at = ?
+         WHERE job_id = ? AND last_fired_generation_uuid = ? AND last_fire_at = ?`,
+      )
+      .run(job.lastFiredGeneration, job.lastFireAt, job.jobId, stampedGeneration, stampedAt);
+  }
+
   /**
    * Ensure the daemon-owned, role-bound auto-registration tuple has exactly
    * one nonterminal row. Stopped is an operator opt-out and is therefore as
