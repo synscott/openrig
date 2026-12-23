@@ -4098,6 +4098,17 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
       }
     });
 
+    it.each(["offer", "clear pass"] as const)("it arrived another way while the seat stopped admitting: it isn't sent again (%s)", async by => {
+      const pass = by === "offer" ? offer : clear;
+      const t: Second = await secondSend(({ repo, second, pause }) => { repo.recordNudgeAttempt(second, "verified"); pause(true); });
+      t.f.bodies.a = "";
+      await pass(t);
+      expect(t.repo.getById(t.second)!.lastNudgeResult).toBe("verified");
+      t.setRestore(false);
+      await pass(t);
+      expect(t.ids.map(t.arrived)).toEqual([1, 0]);
+    });
+
     it.each(["closed", "no longer refused"] as const)("its row is %s: it isn't sent", async why => {
       for (const pass of [offer, clear]) {
         const t: Second = await secondSend(({ repo, second }) => {

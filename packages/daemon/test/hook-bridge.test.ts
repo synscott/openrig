@@ -508,12 +508,6 @@ describe("the hook bridge (slice 13)", () => {
     version = "2.1.322";
     expect(await probing.launchWanted(nodeId, "/opt/claude")).toBe(true);
   });
-  it("only a held message's retry is marked as one: a queue wake that was refused and tried again stays an ordinary wake", () => {
-    const bridge = new HookBridge(db, { now: () => now });
-    bridge.deposit(target(), session, "held message", { actorSession: "peer@team", retryAdmission: () => true }, ["m1"]);
-    bridge.deposit(target(), session, "queued wake", { actorSession: "peer@team", queueWake: true, retryAdmission: () => true }, ["w1"]);
-    expect(bridge.queued(target().nodeId).map(row => [row.outboxId, row.heldRetry, row.automatic])).toEqual([["m1", true, false], ["w1", false, true]]);
-  });
   // #3270 round 6, F1: the drain read fails open, as the drain's own admission does.
   it("delivers when the rig's drain can't be read, and says so (F1)", () => {
     optIn();

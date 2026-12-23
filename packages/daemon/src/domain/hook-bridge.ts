@@ -263,7 +263,7 @@ export class HookBridge {
     const outbox = new OutboxHandler(this.db);
     const queuedAt = new Date(this.now()).toISOString();
     const receipt: BridgeReceipt = { channel: HOOK_BRIDGE_CHANNEL, state: "queued", queuedAt, ...(opts.admission ? { admission: opts.admission } : {}),
-      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}), ...(opts.retryAdmission && !opts.queueWake ? { heldRetry: true } : {}) };
+      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}), ...(opts.retryAdmission ? { heldRetry: true } : {}) };
     // An id already settled (delivered, failed, held elsewhere) isn't queued again, and isn't reported queued: null, and
     // nothing changed, so the send takes the path a reused id takes without the bridge.
     const settled = this.db.prepare("SELECT 1 FROM outbox_entries WHERE outbox_id = ? AND delivery_state NOT IN ('pending', 'sending')");

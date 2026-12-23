@@ -631,6 +631,32 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(s.bridge.queued(s.nodeId).map((r) => r.outboxId)).toEqual([id]);
   });
 
+  it.each(["the prompt's clear", "the periodic offer"] as const)("types a refused queue wake's retry instead of bridging it, so a restore that comes due holds it back (%s)", async by => {
+    const s = await seat();
+    let restore = false;
+    const repo = new QueueRepository(s.db, new EventBus(s.db), { validateRig: () => true, hasPendingPostCompactStage: () => restore });
+    repo.attachTransport(s.transport as never);
+    repo.attachOutbox(new OutboxHandler(s.db));
+    s.optInAndArm();
+    const { qitemId, id } = await handoffTo(s, repo);
+    // The bridge handed it back and typing it was refused, as the fallback records it.
+    s.db.prepare("UPDATE outbox_entries SET delivery_state = 'failed', guard_delivery = NULL WHERE outbox_id = ?").run(id);
+    const refusal = "failed:Refused: the seat shows an interactive prompt (prompt_draft)";
+    repo.recordNudgeAttempt(qitemId, refusal);
+    const retry = () => by === "the periodic offer" ? repo.retryDraftRefusedWakesOnIdle(s.sessionName, "idle") : repo.retryPromptWakesOnClear(s.sessionName, "idle");
+    const send = s.transport.send.bind(s.transport);
+    const spy = vi.spyOn(s.transport, "send").mockImplementation((...args) => { restore = true; return send(...args); });
+    await retry();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+    expect(s.writes).toEqual([]);
+    expect(repo.getById(qitemId)?.lastNudgeResult).toBe(refusal);
+    spy.mockRestore(); restore = false;
+    await retry();
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+    expect(s.writes.filter(w => w === "paste")).toHaveLength(1);
+  });
+
   it("lets a direct send and the explicit resolve notice pass a drain-held wake; the held wake arrives after the drain ends (R7-2)", async () => {
     const s = await seat();
     const { armId } = s.optInAndArm();

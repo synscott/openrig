@@ -3324,14 +3324,15 @@ export class QueueRepository {
         const before = refusalOf(row.qitem_id);
         refusalAtTurn.set(row.qitem_id, before);
         // The refusal of a notice this turn leaves owed. A later one that arrives replaces it on the row, which is where
-        // the next pass finds it, so it goes back.
-        let left: string | null | undefined, stopped = false;
+        // the next pass finds it, so it goes back. Only over a result this turn wrote: another send's may say it arrived.
+        let left: string | null | undefined, stopped = false, wrote = false;
         for (const intent of intents) {
           // Claims, known delivery, uncertainty and deliberate holds are not a prompt-refused wake.
           if (intent.delivery_state !== "failed") continue;
           const result = await this.deliverWakeIntent(intent.outbox_id, attempted, eligible, undefined, undefined,
             members => seatAdmits() && members.every(owed));
           if (result === "skipped" && !seatAdmits()) { left ??= before; stopped = true; break; }
+          if (result !== "skipped") wrote = true;
           const refusal = refusalOf(row.qitem_id);
           if (result !== "failed" || !isPromptOwnedWakeRefusal(refusal)) continue;
           left = refusal;
@@ -3339,7 +3340,7 @@ export class QueueRepository {
           if (untilRefused) break;
         }
         refusalAtTurn.delete(row.qitem_id);
-        if (left && !isPromptOwnedWakeRefusal(refusalOf(row.qitem_id))) this.recordNudgeAttempt(row.qitem_id, left);
+        if (left && wrote && !isPromptOwnedWakeRefusal(refusalOf(row.qitem_id))) this.recordNudgeAttempt(row.qitem_id, left);
         if (stopped) return paused();
       } else if (!this.resendingNudges.has(row.qitem_id)) {
         // Older/non-precommitted nudges retain the existing best-effort path. They have no entry to claim, so one sender
