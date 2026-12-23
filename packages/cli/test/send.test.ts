@@ -629,6 +629,16 @@ describe("Send CLI", () => {
     expect(exitCode ?? 0).toBe(0);
   });
 
+  it("fan-out to a rig names the seats that weren't running", async () => {
+    const client = { post: async () => ({ status: 200, data: { total: 1, sent: 1, failed: 0,
+      results: [{ sessionName: "worker@test", ok: true }],
+      notRunning: [{ sessionName: "sibling@test", status: "exited" }] } }) } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client })
+      .parseAsync(["node", "rig", "send", "--rig", "test", "hello"]));
+    expect(logs).toContain("1/1 delivered; not running: sibling@test (exited)");
+    expect(exitCode ?? 0).toBe(0);
+  });
+
   it("fan-out text output keeps each recipient's own advisory, such as unreadable input", async () => {
     const unreadable = "Input could not be read and was not cleared; this send may join or submit existing text.";
     const client = {
