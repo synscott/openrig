@@ -108,7 +108,7 @@ const loaded = validateHostRegistry(REGISTRY_YAML_EQUIVALENT, "test");
 if (!loaded.ok) throw new Error(loaded.error);
 const registry: HostRegistry = loaded.registry;
 const homeDialsOut: string[] = [];
-const hub = new ReverseChannelHub({ pingMs: 100 });
+const hub = new ReverseChannelHub({ pingMs: 2_000 });
 let refuseDials = false;
 let homePort = 0;
 async function homeDaemon(): Promise<number> {
@@ -424,7 +424,7 @@ describe("reverse channel: dialing", () => {
   });
 
   it("a half-open channel (no pings arriving) is closed by the peer's idle bound and redialed", async () => {
-    startDialer({ idleTimeoutMs: 40 }); // the hub pings every 100 ms, so 40 ms of silence trips it
+    startDialer({ idleTimeoutMs: 40 }); // the hub pings every 2 s, so 40 ms of silence trips it
     await until(() => events.filter((e) => e.kind === "open").length >= 2, 5_000);
     expect(events.some((e) => e.kind === "closed")).toBe(true);
   });

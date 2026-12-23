@@ -1,11 +1,12 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
+import { readJsonLines } from "../../daemon/test/helpers/read-json-lines.js";
 
 const tsxLoader = new URL("../../../node_modules/tsx/dist/loader.mjs", import.meta.url).href;
 const source = (name: string) => fileURLToPath(new URL(`../src/${name}`, import.meta.url));
@@ -31,7 +32,7 @@ console.log(JSON.stringify({ source: call.cwd }));`);
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(OPENRIG_|RIGGED_|CMUX_)/.test(key)) delete env[key];
   Object.assign(env, { HOME: home, OPENRIG_HOME: home, OPENRIG_TUI_CLI_ENTRY: cli, OPENRIG_TUI_SOCKET: join(root, "t.sock") });
-  return { root, home, cwd, cli, env, calls: async () => (await readFile(calls, "utf8")).trim().split("\n").map(line => JSON.parse(line)) };
+  return { root, home, cwd, cli, env, calls: async () => readJsonLines<any>(calls) };
 }
 
 it.each([false, true])("helpers preserve a live cwd and recover a deleted cwd (deleted: %s)", async deleted => {

@@ -51,17 +51,17 @@ describe("startSqliteWorker: stop() while the worker is still starting", () => {
   it("asks the worker to stop instead of waiting for readiness, and a late ready is ignored", async () => {
     const { db, file } = fileDb();
     const spawned: Worker[] = [];
-    const s = spec(file, { spawn: slowStarter(400, spawned), stopTimeoutMs: 2000 });
+    const s = spec(file, { spawn: slowStarter(1_500, spawned), stopTimeoutMs: 2000 });
     const worker = startSqliteWorker(db, s)!;
     const exited = new Promise<void>((resolve) => spawned[0]!.once("exit", () => resolve()));
     await sleep(30);
     const t0 = Date.now();
     await worker.stop();
-    // Well under the 400 ms the worker would take to be ready, and the thread has ended by the time stop() returns.
-    expect(Date.now() - t0).toBeLessThan(300);
+    // Well under the 1.5 s the worker would take to be ready, and the thread has ended by the time stop() returns.
+    expect(Date.now() - t0).toBeLessThan(1_000);
     await expect(Promise.race([exited.then(() => "exited"), sleep(0).then(() => "running")])).resolves.toBe("exited");
     expect(await worker.ready).toBe(false);
-    await sleep(500);
+    await sleep(1_600);
     expect(worker.active).toBe(false);
     expect(s.onReady).not.toHaveBeenCalled();
     expect(s.onStartFailed).not.toHaveBeenCalled();

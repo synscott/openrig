@@ -184,7 +184,9 @@ describe.skipIf(!available)("web terminal window sizing with a native client (re
       const browser = viewer();
       await broker.attach(browser);
       const pinned = await t("display-message", "-p", "-t", "=reborn:", "#{window_id}");
+      const old = Number(await t("display-message", "-p", "#{pid}"));
       await t("kill-server");
+      await until(async () => { try { process.kill(old, 0); return false; } catch { return true; } }); // else the new session can reach the server that is ending
       await t("new-session", "-d", "-s", "reborn", "-x", "120", "-y", "40");
       await t("set-option", "-w", "-t", "=reborn:", "window-size", "smallest");
       expect(await t("display-message", "-p", "-t", "=reborn:", "#{window_id}")).toBe(pinned); // ids start again

@@ -15,6 +15,7 @@ import { EnvironmentPlatform } from "../../daemon/src/domain/environment-platfor
 import { createDb } from "../../daemon/src/db/connection.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
+import { confirmedDaemonClients } from "./helpers/confirmed-daemon.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 import { addGrant, revokeGrant, startMcpHttpServer } from "../src/mcp-http.js";
 
@@ -57,7 +58,7 @@ it("returns real artifact bytes under the authenticated work grant, refusing wro
   const tokenFile = join(root, "tokens.json");
   const token = await addGrant(tokenFile, { name: "worker-grant", seat: "worker@team", rigs: ["team"], roots: [join(root, "artifacts")], workspace: false, owner: false });
   const wrongToken = await addGrant(tokenFile, { name: "other-grant", seat: "other@team", rigs: ["team"], roots: [], workspace: false, owner: false });
-  const mcp = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile }); cleanup.push(() => mcp.close());
+  const mcp = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile, clientFactory: confirmedDaemonClients(fixture.app.fetch) }); cleanup.push(() => mcp.close());
   const connect = async (credential: string) => {
     const client = new Client({ name: "environment-proof", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(mcp.url), { requestInit: { headers: { Authorization: `Bearer ${credential}`, "X-OpenRig-Principal": JSON.stringify({ source: "file", id: "forged" }) } } }));

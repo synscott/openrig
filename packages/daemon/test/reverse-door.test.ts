@@ -57,7 +57,7 @@ process.env.DOOR_MACHINE_TOKEN = TOKEN;
 const loaded = validateHostRegistry({ hosts: [{ id: "m1", transport: "reverse", bearer_env: "DOOR_MACHINE_TOKEN", headers_file: headersFile }] }, "test");
 if (!loaded.ok) throw new Error(loaded.error);
 const registry: HostRegistry = loaded.registry;
-const hub = new ReverseChannelHub({ pingMs: 200 });
+const hub = new ReverseChannelHub({ pingMs: 2_000 });
 let homePort = 0, doorPort = 0, sinkPort = 0;
 async function home(): Promise<number> {
   const app = new Hono();

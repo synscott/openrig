@@ -12,8 +12,8 @@ most one pull request per run and never merges. That pull request goes through t
 | Friction and cleanup sweep | Weekly, Thursdays about 22:24Z | Lists the open `friction` and `cleanup` rows, closes the ones already fixed, notes a short summary on main-lead's backlog, and routes the highest row to an implementer if a seat is free. Opens no pull request | main-lead@openrig-maintenance |
 
 The backup is the exception to the rule above. It is a **Windows scheduled task** ("OpenRig backup"), not OpenRig
-scheduled work (Syn approved, 2026-12-10). It opens no pull requests and puts no queue row in front of a seat. A
-failed run is written to `backup.log` in the backup folder, and no one is woken. It runs the scripts from the checkout at `/home/syn/code/openrig-fork`, so that checkout stays
+scheduled work (Syn approved, 2026-12-10). It opens no pull requests. A failed run, or one that takes
+too long, is written to `backup.log` in the backup folder and puts a queue row in front of operator-agent. It runs the scripts from the checkout at `/home/syn/code/openrig-fork`, so that checkout stays
 on `main`. operator-agent looks after it. An OpenRig command can't stop it: disable
 the task in Windows Task Scheduler.
 

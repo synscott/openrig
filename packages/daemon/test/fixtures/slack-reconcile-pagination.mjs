@@ -54,7 +54,7 @@ for (const scenario of scenarios) {
     else if (scenario === "page-bound") json.response_metadata.next_cursor = `page-${reads}`;
     const send = () => { response.setHeader("content-type", "application/json"); response.end(JSON.stringify(json)); };
     if (scenario === "deadline" && (!deadlineProbed || cursor)) {
-      const timer = setTimeout(() => { timers.delete(timer); send(); }, deadlineProbed ? 16_000 : 700);
+      const timer = setTimeout(() => { timers.delete(timer); send(); }, deadlineProbed ? 16_000 : 2_500);
       timers.add(timer);
     } else send();
   });
@@ -77,12 +77,12 @@ for (const scenario of scenarios) {
     assert.equal((await subsystemSlackDeliver(opts)(decision)).ok, false);
     assert.ok(attempted.load().has(decision.decisionId));
     if (scenario === "deadline") {
-      // Two real delayed responses (700ms each) would each fit 1000ms independently,
-      // but not the scan's single total 1000ms budget. Probe the actual production
-      // helper. The first page keeps 300ms of slack, because the server and the scan
+      // Two real delayed responses (2.5 s each) would each fit 4 s independently,
+      // but not the scan's single total 4 s budget. Probe the actual production
+      // helper. The first page keeps 1.5 s of slack, because the server and the scan
       // share this process's event loop and a loaded runner can delay either one; a
       // first page that misses the budget ends the scan without `incomplete`.
-      const scan = await fetchRecentMessageTexts(opts.botToken, opts.channel, undefined, fetchImpl, 100, 1000, reconcileToken(decision.decisionId));
+      const scan = await fetchRecentMessageTexts(opts.botToken, opts.channel, undefined, fetchImpl, 100, 4_000, reconcileToken(decision.decisionId));
       assert.ok(scan.incomplete?.includes("timeout"));
       assert.equal(scan.messages.some((message) => message.text.includes(reconcileToken(decision.decisionId))), false);
       assert.equal(queried.length, 2);

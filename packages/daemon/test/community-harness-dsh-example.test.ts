@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
+import { readJsonLines } from "./helpers/read-json-lines.js";
 
 // The documented dsh example runner, run against a stand-in `dsh` (an ACP agent on stdio, no model) and a stand-in
 // OpenRig (the activity hooks and the answered-permission routes). Input arrives without a TTY, so one line is one block;
@@ -261,8 +262,7 @@ function start(openrig: { url: string }, env: Record<string, string> = {}, binVa
     dir, exited,
     out: () => out,
     type: (line: string) => child.stdin!.write(`${line}\n`),
-    log: (): Array<Record<string, unknown>> => existsSync(logFile)
-      ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>) : [],
+    log: () => readJsonLines(logFile),
     launch: (): Record<string, unknown> | undefined => existsSync(launchResult) ? JSON.parse(readFileSync(launchResult, "utf8")) as Record<string, unknown> : undefined,
   };
 }

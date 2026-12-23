@@ -389,7 +389,9 @@ describe("Chatroom CLI", () => {
   });
 
   it.each(["headers", "body"] as const)("chatroom wait cancels late %s instead of printing a message after its deadline", async (stage) => {
-    historyDelayMs = 600;
+    // Far enough past the wait's deadline that a pause of the machine doesn't matter, and before the client's own 5 s
+    // limit, which would cancel the request too.
+    historyDelayMs = 3_000;
     historyDelayStage = stage;
     const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
       "node", "rig", "chatroom", "wait", "my-rig", "--after", "000", "--timeout", "0.2",
@@ -397,7 +399,7 @@ describe("Chatroom CLI", () => {
     expect(exitCode).toBe(1);
     expect(logs.join("\n")).toContain("Timed out after 0.2 seconds");
     expect(logs.join("\n")).not.toContain("[alice] hello");
-    await expect.poll(() => canceledHistoryResponses).toBe(1);
+    await expect.poll(() => canceledHistoryResponses, { timeout: 5_000 }).toBe(1);
   });
 
   it.each(["30s", "30", "0.5", "0.5s", "1.5s", "1e2", "0x10"])("chatroom wait accepts timeout form %s", async (timeout) => {

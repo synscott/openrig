@@ -2,7 +2,7 @@
 // socket is there, one at a time; its exit never ends Studio; it starts again for a new Herdr server, not in a loop for the same
 // one; its own leftover socket is cleared and Herdr's never touched; and closing Studio stops it.
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { chmodSync, existsSync, lstatSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { connect, createServer, type Server } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { startStudioRuntime } from "../src/domain/studio-runtime.js";
+import { readJsonLines } from "./helpers/read-json-lines.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const c of cleanups.splice(0).reverse()) await c().catch(() => {}); });
@@ -70,7 +71,7 @@ async function studio(teamMode: "stay" | "exit" | "orphan", { teamSocketIs }: { 
     environment: { PATH: process.env.PATH, TEAM_LOG: log, TEAM_MODE: teamMode }, onError: error => errors.push(error), teamCheckMs: 100,
     team: { entry: team, socket: teamSocket, herdrSocket, environment: { STUDIO_TEAM_SOCKET: teamSocket } } });
   cleanups.push(() => runtime.close());
-  const starts = async () => existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n").filter(Boolean).map(l => JSON.parse(l)) : [];
+  const starts = async () => readJsonLines<any>(log);
   const healthy = async () => (await fetch(runtime.uiUrl + "/healthz")).status === 200;
   return { runtime, dir, herdrSocket, teamSocket, errors, starts, healthy };
 }

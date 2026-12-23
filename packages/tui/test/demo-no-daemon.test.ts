@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { readJsonLines } from "../../daemon/test/helpers/read-json-lines.js";
 
 const tsxLoader = new URL("../../../node_modules/tsx/dist/loader.mjs", import.meta.url).href;
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
@@ -27,7 +28,7 @@ else process.exitCode = 2;
   let output = "", errors = "";
   child.stdout.on("data", chunk => { output += String(chunk); });
   child.stderr.on("data", chunk => { errors += String(chunk); });
-  const recorded = async () => (await readFile(calls, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as string[]);
+  const recorded = async () => readJsonLines<string[]>(calls);
   try {
     const deadline = Date.now() + 15_000;
     while (!(output.includes("openrig-build") && (await recorded()).some(args => args[0] === "config"))) {

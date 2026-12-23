@@ -22,6 +22,14 @@ operator-agent@kernel looks after it (fork/runbooks/automations.md). Each run do
 4. Prunes old backups, but only after the copy has been verified and only folders named `openrig-*`. It keeps the
    newest 3 locally and the newest 30 on the NAS.
 
+The wrapper stops a backup after 10 minutes and a restore test after 5, because Windows ends the whole task after 30
+minutes without logging anything. A failure is logged and sent to operator-agent as a queue row. Each run starts with a
+`STARTED` line: if the line before it is also `STARTED`, the earlier run was cut off, and the new run reports that. A
+task that never starts reports nothing until its next run, and then only if it had logged `STARTED`.
+
+To finish a backup made by hand the way the task does (restore test, NAS copy, check, prune), run the wrapper with
+`-CopyOnly openrig-<UTC stamp>`. To test the report, run it with `-StagedFailure -ReportTo <your session>`.
+
 **That checkout must stay on `main`.** The task runs the scripts from whatever the checkout holds, and it never pulls
 or builds them. Do your own work in a separate worktree (`git worktree add`), and never switch branches in that
 checkout. After `main` moves, run `git pull --ff-only` there. If the change touches the daemon's migrations, also run
@@ -43,7 +51,8 @@ When a run fails, check these, in order:
 node scripts/backup-openrig.mjs --target <target>
 ```
 
-- Safe while the daemon runs: the database is copied with SQLite's online backup API, then integrity-checked.
+- Safe while the daemon runs: the database is copied with SQLite's online backup API in one step, then
+  integrity-checked. A copy in several steps starts over at every write in between, and on a busy daemon never finishes.
 - Writes `<target>/openrig-<UTC stamp>/`: `openrig.sqlite`, `files.tar.gz` and `manifest.json` (sizes and SHA-256s).
   It never overwrites an existing backup folder.
 - Leaves out old backups, logs and runtime sockets, and **credentials** at any depth (`secrets/`, `private/`,
@@ -54,6 +63,8 @@ node scripts/backup-openrig.mjs --target <target>
 - **Fails closed:** if the finished archive still lists an entry under a credential path or named like a credential
   file, it deletes the partial backup and exits 1. It knows credentials by name only: add a new credential file to
   `SECRET_PATHS` in `scripts/backup-openrig.mjs`.
+- Leaves out folders that build tools mark as caches with a `CACHEDIR.TAG` file, such as Cargo's `target/`. After a
+  restore, build those again.
 - Leaves out `transcripts/` (raw terminal logs: anything pasted into a seat's terminal is in them) unless
   `--include-transcripts`. **Still copied:** `shared-docs/`, `state/`, `refocus/` and `workspace/`, which hold seat
   session content, notes and reports, and whatever a seat wrote there. They are what a restore needs, and they leave

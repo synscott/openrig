@@ -66,7 +66,8 @@ Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). It runs 
 (`scripts/run-capped.sh`, `16G`): a run that ends in `run-capped: MEMORY CAP HIT` (exit 137) is a leak to find and
 report, never a flake to rerun. Narrow runs go under a cap too:
 `scripts/run-capped.sh 8G <command>` (exact commands in `AGENTS.md`, "Verify").
-Push only after the gate, and before you hand the gate lane to the next seat: the pre-push typecheck would load its gate.
+Start it once the commit has its reviews, is pushed and has its pull request, so CodeRabbit can read while the gate runs.
+Push nothing while any gate runs: the pre-push typecheck would load it.
 Keep the log at `.autopilot/gate.log`: the state script reads it. A failure gets fixed, also when it fails the same way on
 `main`; it is never called green or merged red (fork/decisions/0006).
 
@@ -120,21 +121,22 @@ Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
   preview for daemon or CLI code (step 2), and for medium/high
   the private-harness proof (the `control-openrig` skill; stub scenarios for arteries).
 - **Risk tier** and why.
-- **Review**: filled in by the reviewer seat.
+- **Review**: the outcome of the seat review (step 4) and what it found.
 - **System recap**: two or three sentences on how the system now behaves.
 - **Skills used**: the skills you loaded for this change, by name.
 
 ## 4. Review (every tier)
 
 Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
---tags review,ship-pr --summary "Review PR #<n> at <head sha>" --body-file <file>`). Keep that row's id: the check
+--tags review,ship-pr --summary "Review <branch> at <head sha>" --body-file <file>`). Keep that row's id: the check
 follows it through every hand-off to the row that holds the review.
 
 The reviewer compares **Skills used** with [Skills per stage](#skills-per-stage) for the stages this pull request went
 through. A missing skill is friction (area `practice`, the `friction-log` skill), not a finding that blocks the merge.
 
-The reviewer is not the author, writes findings into the pull request's Review section, and scrutinizes every changed
-test expectation. A review is bound to the commit it read:
+The reviewer is not the author, writes findings into the row, and scrutinizes every changed test expectation. The
+review comes before the first push, so the author puts its outcome in the pull request's Review section. A review is
+bound to the commit it read:
 
 - **Passes:** tag the row before you close it; the check ignores a tag added later.
   `rig queue tag <row> --add reviewed:<full head sha>`, then
@@ -146,6 +148,17 @@ test expectation. A review is bound to the commit it read:
 
 Any new commit, including the fixes for its own findings, needs a review of the new head: a `reviewed:<sha>` for an
 older commit reads as pending.
+
+### CodeRabbit
+
+CodeRabbit reads every pull request on the fork, about one an hour for all of them together, so spend its slots well:
+
+- Push only a commit that has passed its seat review, and agree with the other seats whose pull request goes next.
+- When its comment says "Review limit reached", it also says when the next review is available. After that, comment
+  `@coderabbitai review`.
+- It has finished once it has submitted a review of your exact head after you asked. Its replies on threads show up as
+  reviews in the API too; they don't count.
+- Collect all its points, settle each one (fixed, or answered on its thread), and push the fixes together.
 
 ## 5. Tick until it stops
 
@@ -171,6 +184,9 @@ GitHub, where there are none (Actions is off), and a low-risk pull request would
 request proved this with a dry run through every tier.
 
 ## 6. Hand it over
+
+Send this row only when the gate is green, and CodeRabbit has finished on the exact head with each of its points settled.
+Until then the pull request text says what is still missing, such as "gate running".
 
 `rig queue create --destination operator-agent@kernel --tags ship-pr,ready-to-merge --summary "Ready to merge: PR #<n>
 (<tier>)" --body-file <file>`. The body is the ship summary: link, tier, head SHA, gate verdict, anything unresolved, and:

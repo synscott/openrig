@@ -180,16 +180,21 @@ let account: FakeAccount;
 let app: Hono;
 let seq = 0;
 let hostId: string | null = "host-a";
+/** This daemon on the same home, with its deadline for one command's account calls. */
+const daemonApp = (accountTimeoutMs = 1000) => {
+  const daemon = new Hono();
+  daemon.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
+  daemon.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs, hostname: () => "lab-box-1",
+    osDisplayName: async () => null }));
+  return daemon;
+};
 beforeEach(() => {
   hostId = "host-a";
   db = cloneAllMigrationsTestDb();
   rigs = new RigRepository(db);
   home = mkdtempSync(join(tmpdir(), "openrig-network-account-"));
   account = new FakeAccount();
-  app = new Hono();
-  app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => "lab-box-1",
-    osDisplayName: async () => null }));
+  app = daemonApp();
 });
 afterEach(() => { failRemoval.suffix = null; failRename.suffixes = []; db.close(); rmSync(home, { recursive: true, force: true }); });
 
@@ -387,8 +392,9 @@ it("one deadline covers all of a command's account calls: a connect that needs t
   await enroll();
   account.loseNext = true;
   await connect("dev-a@lab");
-  // Each list now takes 600 ms against this daemon's 1 s deadline, and recovering the lost answer needs three.
-  account.delayMs = 600;
+  // Each list now takes 1.5 s against a 2.5 s deadline, and recovering the lost answer needs three: the third isn't begun.
+  app = daemonApp(2_500);
+  account.delayMs = 1_500;
   const late = await connect("dev-a@lab");
   expect(late).toMatchObject({ status: 503, data: { error: "account_unavailable" } });
   expect(late.data.message).toContain("this command's time with the account ran out");

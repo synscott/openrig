@@ -72,9 +72,16 @@ describe("bounded Mac reported/process effective-UID agreement", () => {
   });
   it("bounds a non-cooperative health fetch and does not start OS work after expiry", async () => {
     const d = deps(); d.fetchImpl = (() => new Promise(() => {})) as typeof fetch;
-    const start = performance.now();
-    expect(await assessLocalDaemonOwner("http://127.0.0.1:7433", { ...d, timeoutMs: 30 })).toMatchObject({ state: "unknown" });
-    expect(performance.now() - start).toBeLessThan(500); expect(d.run).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      void assessLocalDaemonOwner("http://127.0.0.1:7433", { ...d, timeoutMs: 30 }).then(settled);
+      await vi.advanceTimersByTimeAsync(29);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ state: "unknown" }));
+      expect(d.run).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
   it.skipIf(process.platform !== "darwin" || process.env.OPENRIG_TEST_MAC_OWNER_TOOLS !== "1")("qualifies unprivileged Mac ps and an owned reporting listener", async () => {
     const server = http.createServer((_req, res) => res.end(JSON.stringify({ pid: process.pid, euid: process.geteuid!() })));

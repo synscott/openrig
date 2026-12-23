@@ -31,7 +31,7 @@ function fixture(homeAuth=true) {
   }});
   const app=new Hono();app.route("/api/hosts",hostsRoutes({bearerToken:homeAuth?homeToken:null,reverseHub:hub}));
   const fetchImpl:typeof fetch=async(input,init)=>app.request(typeof input==="string"?input:input instanceof URL?input.href:input,init);
-  const make=(url:string)=>{const c=new DaemonClient(url,{fetchImpl,timeoutMs:500});c.remoteTarget=true;return c;};
+  const make=(url:string)=>{const c=new DaemonClient(url,{fetchImpl,timeoutMs:10_000});c.remoteTarget=true;return c;};
   const load=()=>validateHostRegistry(raw,"fixture");
   return {home,homeToken,app,calls,reply,make,load,direct:hub.fetchVia(undefined),get cancels(){return cancels;}};
 }

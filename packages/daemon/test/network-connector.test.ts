@@ -957,9 +957,9 @@ describe("network connector", () => {
       const counts = { looks: 0, passes: 0 };
       const s = started({ connect: lookConnect({ counts, stall: () => Promise.reject(new HubError("unavailable", "look failed")) }) }, { intervalMs: 1_000 });
       await firstPass(s);
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThan(0), { timeout: 5_000, interval: 20 });
       hub.add("hub-look-8");
-      await vi.waitFor(() => expect(runs("hub-look-8")).toHaveLength(1), { timeout: 3_000, interval: 20 });
-      expect(counts.looks).toBeGreaterThan(0);
+      await vi.waitFor(() => expect(runs("hub-look-8")).toHaveLength(1), { timeout: 5_000, interval: 20 });
     });
 
     it("a look's answer that comes back after its own deadline isn't used: the look reads unavailable", async () => {

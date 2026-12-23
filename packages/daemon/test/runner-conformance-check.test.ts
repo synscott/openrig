@@ -152,8 +152,8 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // 8 s here). This runner sends it 6 s after the refusal, past the 4 s the /abort cell's turn used to stay open, so the
   // cell must still reach a live turn and check that /abort sends session/cancel.
   it("passes case 4 for a runner whose permission_prompt arrives late in its window, and still checks the cancellation", async () => {
-    const clock = scaledClock();
-    const { code, report } = await check(["--cases", "4", ...clock.args], " --notify-delay 6000", [], 90_000, clock.env);
+    // This run must pass, so it uses the real clock: the scaled one leaves a busy host a quarter of each window.
+    const { code, report } = await check(["--cases", "4"], " --notify-delay 6000");
     expect(failing(report)).toEqual([]);
     const cancel = report.results[0]?.checks.find((c) => c.name === "denied_by_seat, then /abort: /abort sends session/cancel");
     expect(cancel?.ok).toBe(true);

@@ -125,6 +125,8 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
   };
 }
 
+// #2429: Claude may still be redrawing a fresh paste when the guard reads before Enter; this frame has no composer yet.
+const redrawing = (): ComposerSnapshot => ({ screen: "Ready\n❯ [Pasted text #1 +2 lines]\n", cursor: { x: 27, y: 1, width: 240, height: 60 }, inMode: false });
 
 // A wake whose Enter was refused on an unreadable input, leaving its paste behind.
 async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
@@ -135,7 +137,8 @@ async function leaveOwnPaste(f: ReturnType<typeof fixture>, text: string) {
     return body == null ? null : frame(body);
   });
   f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
-  expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+  expect(await f.send("unreadable-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown",
+    inputReadFailure: { reason: "unrecognized_composer" } }); // the redrawn frame was read, not a failed read
   unreadable = false;
 }
 
@@ -665,9 +668,6 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.submissions).toEqual([]);
     expect(f.bodies.a).toBe("incoming message");
   });
-
-  // #2429: Claude may still be redrawing a fresh paste when the guard reads before Enter; this frame has no composer yet.
-  const redrawing = (): ComposerSnapshot => ({ screen: "Ready\n❯ [Pasted text #1 +2 lines]\n", cursor: { x: 27, y: 1, width: 240, height: 60 }, inMode: false });
 
   it("re-reads its own paste once when it can't read the input before Enter, then submits it (#2429)", async () => {
     const f = fixture(); await f.enable();

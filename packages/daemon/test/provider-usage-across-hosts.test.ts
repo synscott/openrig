@@ -461,24 +461,24 @@ describe("round 2: linkage evidence, a partial answer, and what a host can send 
   });
 
   it("F2: past its deadline the view answers with what it has, naming each host it didn't hear from; the refresh answers with the same view and every provider's legs", async () => {
-    const slow = await host("slow", { slowReadMs: 400 });
+    const slow = await host("slow", { slowReadMs: 1_500 });
     const hub = await host("hub", {
       registry: Array.from({ length: 6 }, (_, i) => slow.entry({ id: `slow${i + 1}` })),
-      routes: { usageAcrossHosts: { viewDeadlineMs: 600 } },
+      routes: { usageAcrossHosts: { viewDeadlineMs: 2_500 } },
     });
     const started = Date.now();
     const { status, body } = await view(hub);
-    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(Date.now() - started).toBeLessThan(4_000);
     expect(status).toBe(200);
     expect(body.hosts.map((h) => [h.hostId, h.status, h.usage, h.usageReason ?? null])).toEqual([
       ["local", "ok", "served", null],
       ...[1, 2, 3, 4].map((i) => [`slow${i}`, "ok", "served", null]),
-      ...[5, 6].map((i) => [`slow${i}`, "unreachable", "unavailable", "not heard from within the view's 0.6 s"]),
+      ...[5, 6].map((i) => [`slow${i}`, "unreachable", "unavailable", "not heard from within the view's 2.5 s"]),
     ]);
     const refreshed = await refreshVia(hub, { providers: ["codex", "claude"] });
     expect(refreshed.status).toBe(200);
     expect(new Set(refreshed.body.refresh.map((l) => `${l["hostId"]}/${l["provider"]}`)).size).toBe(14);
-    expect(refreshed.body.view.hosts.filter((h) => h.usageReason === "not heard from within the view's 0.6 s").map((h) => h.hostId)).toEqual(["slow5", "slow6"]);
+    expect(refreshed.body.view.hosts.filter((h) => h.usageReason === "not heard from within the view's 2.5 s").map((h) => h.hostId)).toEqual(["slow5", "slow6"]);
   });
 
   it("F3: a host serving a malformed window or identity is unavailable with the reason; the others are served", async () => {

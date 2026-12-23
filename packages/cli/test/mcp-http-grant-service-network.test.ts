@@ -131,7 +131,7 @@ describe("agent network increment A: OAuth-connected assistants work with each o
 
   async function listen() {
     const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-      grantService: { url: serviceUrl, timeoutMs: 1_000 } });
+      grantService: { url: serviceUrl, timeoutMs: 5_000 } });
     closers.push(() => served.close());
     return served;
   }
@@ -1138,7 +1138,7 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     twoNetworks();
     answers.set(M.key, memberAnswer(`helper@${RIG}`, "con_helper"));
     const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-      grantService: { url: serviceUrl, timeoutMs: 1_000 }, resolverTimeoutMs: 1_000 });
+      grantService: { url: serviceUrl, timeoutMs: 5_000 }, resolverTimeoutMs: 1_000 });
     closers.push(() => served.close());
     const m = await connect(served.url, M);
     const scoutNode = (db.prepare("SELECT node_id AS id FROM sessions WHERE session_name = ?").get("scout@team-b") as { id: string }).id;

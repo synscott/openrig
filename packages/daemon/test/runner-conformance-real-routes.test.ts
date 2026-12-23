@@ -1092,7 +1092,7 @@ process.on('SIGTERM',()=>child.kill('SIGTERM'));child.on('error',()=>{process.ex
     expect(await waitFor(() => h.f.outbox.runnerReceipt("work-F")?.result?.completion === "completed"), h.output).toBe(true);
   });
   it.each(["pi", "dsh"] as const)("%s permanent cancel acknowledgement refusal never withdraws or aborts and does not strand person F", async kind => {
-    const h = await nativeProcess(kind), child = h.start(); await h.ready(); child.stdin!.write("SLOW PERSON E\n");
+    const h = await nativeProcess(kind), child = h.start(); await h.ready(); child.stdin!.write("HOLD PERSON E\n");
     const target = await waitFor(() => h.f.channel.currentTurn(h.f.node.id)); expect(target).toBeTruthy();
     h.fault = { type: "ack", requestId: "refused-cancel", status: 409, commit: false, hits: 0 };
     expect((await h.f.app.request("/api/seat/command/dev@channel", { method: "POST", headers: { "content-type": "application/json" },
@@ -1104,7 +1104,7 @@ process.on('SIGTERM',()=>child.kill('SIGTERM'));child.on('error',()=>{process.ex
     expect(h.f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='agent.runner_turn_fenced'").get()).toEqual({ n: 0 });
   });
   it.each(["pi", "dsh"] as const)("%s permanent authority loss during withdrawal releases only pre-effect preparation", async kind => {
-    const h = await nativeProcess(kind), child = h.start(); await h.ready(); child.stdin!.write("SLOW PERSON E\n");
+    const h = await nativeProcess(kind), child = h.start(); await h.ready(); child.stdin!.write("HOLD PERSON E\n");
     const target = await waitFor(() => h.f.channel.currentTurn(h.f.node.id)); expect(target).toBeTruthy();
     h.fault = { type: "cancel-prepare", requestId: "authority-lost", status: 503, commit: false, hits: 0 };
     expect((await h.f.app.request("/api/seat/command/dev@channel", { method: "POST", headers: { "content-type": "application/json" },
@@ -1117,7 +1117,7 @@ process.on('SIGTERM',()=>child.kill('SIGTERM'));child.on('error',()=>{process.ex
     expect(h.f.outbox.runnerReceipt("authority-lost")?.withdrawal).toBeUndefined();
     expect(h.f.outbox.runnerReceipt("authority-lost")?.result).toMatchObject({ applied: false });
     expect(h.f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='agent.runner_turn_fenced'").get()).toEqual({ n: 0 });
-    expect(h.prompts().filter(text => text === "SLOW PERSON E")).toHaveLength(1);
+    expect(h.prompts().filter(text => text === "HOLD PERSON E")).toHaveLength(1);
   });
   it.each(["pi", "dsh"] as const)("%s reconnect retains lower unacked N after control N+1 overtakes it", async kind => {
     const h = await nativeProcess(kind); h.start(); await h.ready();
