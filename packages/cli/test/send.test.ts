@@ -489,6 +489,30 @@ describe("Send CLI", () => {
   });
 
   it.each([
+    ["an empty box", "", 0, undefined],
+    ["the message still in the box", "ok", 1, 1],
+  ] as const)("--verify looks for a short message inside the input box only, not in the footer (%s)", async (_case, draft, submitCount, exit) => {
+    let submits = 0;
+    const rule = "─".repeat(40);
+    const pane = ["● Done", rule, `❯ ${draft}`, rule, "  12k tokens", "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { content: pane } };
+        if (body["submitOnly"]) { submits++; return { status: 409, data: { ok: false, reason: "staged_mismatch", inputPhase: "not_reached", sent: false, error: "changed" } }; }
+        return { status: 200, data: { ok: true, sessionName: "worker@rig", verified: true, outcome: "delivered" } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "worker@rig", "ok", "--verify",
+      ]);
+    });
+    expect(submits).toBe(submitCount);
+    expect(exitCode).toBe(exit);
+    if (!draft) expect(logs.join("\n")).not.toContain("unconfirmed");
+  });
+
+  it.each([
     { json: false, missingPrompt: false }, { json: true, missingPrompt: false },
     { json: false, missingPrompt: true }, { json: true, missingPrompt: true },
   ])("keeps the send unresolved when the post-submit capture is unusable ($json, $missingPrompt)", async ({ json, missingPrompt }) => {

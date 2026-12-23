@@ -855,7 +855,10 @@ async function detectStagedAtPrompt(
     return { state: "unchecked", why: (cap.data?.["error"] as string | undefined) ?? `capture HTTP ${cap.status}` };
   }
   // r2 F3: isolate the CURRENT input region FIRST — from the LAST prompt-marker
-  // line to the end of the pane. Everything above it is history; a stale
+  // line to the input box's closing line, or the end of the pane when it draws
+  // none, as the daemon's submit check does (hasExpectedStagedText): a short
+  // message can also be part of the footer below ("ok" in "12k tokens").
+  // Everything above the prompt is history; a stale
   // pasted-text placeholder in scrollback is never staged evidence, and the
   // guarded submit must never fire on history.
   const lines = pane.split("\n");
@@ -864,7 +867,8 @@ async function detectStagedAtPrompt(
     if (PROMPT_LINE_PATTERN.test(lines[i]!)) { lastPrompt = i; break; }
   }
   if (lastPrompt === -1) return { state: "unchecked", why: "no input prompt was visible in the capture" };
-  const inputRegionRaw = lines.slice(lastPrompt).join("\n").replace(PROMPT_LINE_PATTERN, "");
+  const closingLine = lines.findIndex((line, i) => i > lastPrompt && /^[─═-]{10,}$/.test(line.trim()));
+  const inputRegionRaw = lines.slice(lastPrompt, closingLine === -1 ? undefined : closingLine).join("\n").replace(PROMPT_LINE_PATTERN, "");
   // IDENTITY FIRST (round-2 F2, desk-binding): the literal-residual match uses
   // the daemon submit-precheck's own normalization (strip ALL whitespace,
   // contiguous containment) so a detector-positive is compatible with the
