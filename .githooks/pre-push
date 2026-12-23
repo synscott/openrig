@@ -8,7 +8,7 @@ printf '%s\n' "$refs" | node "$(dirname "$0")/../scripts/publish-check.mjs" pre-
 # A push whose commits change only Markdown has nothing to typecheck. What can't be compared with main is typechecked.
 changed=$(printf '%s\n' "$refs" | while read -r _ new _; do
   case "$new" in *[!0]*) ;; *) continue ;; esac
-  base=$(git merge-base origin/main "$new" 2>/dev/null) && git diff --name-only "$base" "$new" || echo unknown
+  base=$(git merge-base origin/main "$new" 2>/dev/null) && git diff --no-renames --name-only "$base" "$new" || echo unknown
 done)
 if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qv '\.md$'; then
   echo "pre-push: only Markdown changed, so no typecheck"

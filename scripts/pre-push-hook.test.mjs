@@ -62,6 +62,14 @@ test("a code change in an earlier commit of the same branch still runs the typec
   assert.equal(f.push({ "README.md": "two\n" }).typecheck, true);
 });
 
+test("a code file renamed to Markdown still runs the typecheck", (t) => {
+  const f = fixture(t);
+  f.push({ "src/a.ts": "export const kept = 'the same text, so git sees a rename';\n" });
+  f.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  f.git("mv", "src/a.ts", "a.md");
+  assert.equal(f.push({}).typecheck, true);
+});
+
 test("when the commits can't be compared with main, the typecheck runs", (t) => {
   const f = fixture(t);
   f.git("update-ref", "-d", "refs/remotes/origin/main");
