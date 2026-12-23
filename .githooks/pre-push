@@ -1,9 +1,19 @@
 #!/bin/sh
 # Fork only. Enable once per clone: git config core.hooksPath .githooks
-# Before a push: looks for the Windows user name in the new commits, then typechecks every package. The typecheck is heavy,
+# Before a push: looks for the Windows user name in the new commits, then typechecks every package, unless only Markdown changed. The typecheck is heavy,
 # so while a gate runs the push stops instead: push before you hand over the lane (OPENRIG_BESIDE_GATE=1 pushes anyway).
 # git push --no-verify skips both, and a name that gets out stays public: fix the commits instead.
-node "$(dirname "$0")/../scripts/publish-check.mjs" pre-push "$1" "$2" || exit 1
+refs=$(cat)
+printf '%s\n' "$refs" | node "$(dirname "$0")/../scripts/publish-check.mjs" pre-push "$1" "$2" || exit 1
+# A push whose commits change only Markdown has nothing to typecheck. What can't be compared with main is typechecked.
+changed=$(printf '%s\n' "$refs" | while read -r _ new _; do
+  case "$new" in *[!0]*) ;; *) continue ;; esac
+  base=$(git merge-base origin/main "$new" 2>/dev/null) && git diff --name-only "$base" "$new" || echo unknown
+done)
+if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qv '\.md$'; then
+  echo "pre-push: only Markdown changed, so no typecheck"
+  exit 0
+fi
 node "$(dirname "$0")/../scripts/beside-gate.mjs" pre-push
 [ $? = 3 ] && exit 3
 exec npm run lint
