@@ -48,10 +48,9 @@ describe("adapter gate: probeSession classifies instead of collapsing", () => {
     expect(probe.state).toBe("transport_unavailable");
   });
 
-  it("server exited during the probe → transport answer, not absence", async () => {
+  it("server exited during the probe → fail-closed throw: the answer was lost, not given", async () => {
     const adapter = new TmuxAdapter(failingExec(SERVER_EXITED));
-    const probe = await adapter.probeSession(SEAT);
-    expect(probe.state).toBe("transport_unavailable");
+    await expect(adapter.probeSession(SEAT)).rejects.toThrow();
   });
 
   it("can't find session → positive absence", async () => {
@@ -294,5 +293,19 @@ describe("cold-start preserved: boot reconciliation still detaches under a dead 
     const result = await reconciler.reconcile(rig.id);
     expect(result.detached).toBe(0);
     expect(result.errors).toHaveLength(1);
+  });
+
+  it("a server that exits during the probe is errored, and the running seat is left as it is", async () => {
+    const { rig, session } = seedRunningSession();
+    const reconciler = new Reconciler({
+      db,
+      sessionRegistry,
+      eventBus,
+      tmuxAdapter: new TmuxAdapter(failingExec(SERVER_EXITED)),
+    });
+    const result = await reconciler.reconcile(rig.id);
+    expect(result.detached).toBe(0);
+    expect(result.errors).toHaveLength(1);
+    expect(sessionRegistry.getSessionsForRig(rig.id).find((row) => row.id === session.id)?.status).toBe("running");
   });
 });
