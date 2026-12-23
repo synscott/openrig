@@ -298,6 +298,13 @@ async function keptDownTerminalAbsent(db: Database.Database, snapshot: Snapshot,
   catch { return false; }
 }
 
+/** Whether a seat the attempt launched still has its terminal. Without a terminal server to ask, that isn't checked. */
+async function launchedTerminalPresent(db: Database.Database, attempt: AutomaticRestore, sessionId: string): Promise<boolean> {
+  if (!attempt.hasSession) return true;
+  const row = db.prepare("SELECT session_name AS sessionName FROM sessions WHERE id = ?").get(sessionId) as { sessionName: string } | undefined;
+  return !!row && attempt.hasSession(row.sessionName);
+}
+
 /** Launched terminals remain present; a pool agent this attempt kept down remains absent. The terminal of a seat it left
  *  alone, if any, isn't this attempt's.
  *  The synchronous ownership checks on either side of this await validate the retained seats. */
@@ -309,11 +316,7 @@ async function attemptTerminalsAsLeft(db: Database.Database, rig: Rig, snapshot:
       if (!(await keptDownTerminalAbsent(db, snapshot, node.id, attempt.probeSession))) return false;
       continue;
     }
-    if (!attempt.hasSession) continue;
-    const row = sessionId
-      ? db.prepare("SELECT session_name AS sessionName FROM sessions WHERE id = ?").get(sessionId) as { sessionName: string } | undefined
-      : undefined;
-    if (!row || !(await attempt.hasSession(row.sessionName))) return false;
+    if (!(await launchedTerminalPresent(db, attempt, sessionId))) return false;
   }
   return true;
 }
@@ -347,7 +350,8 @@ function attemptStillOwnsResult(db: Database.Database, rig: Rig, snapshot: Snaps
  *  (no --fresh seats, no non-interruptive choice, not a plan), or null when the request must take
  *  the ordinary path:
  *  - while that restore runs, the request waits for it, then gets its outcome if every seat still
- *    holds what it left (`seatsHeldByAttempt`) and every agent it kept down still is;
+ *    holds what it left (`seatsHeldByAttempt`), every seat it brought up still has its terminal and every
+ *    agent it kept down still is down;
  *  - once it has returned, launched seats must still run their own sessions; agents the result
  *    explicitly kept down must still be drained with the same occupant and no terminal. A check that
  *    can't be answered never joins.
@@ -385,6 +389,11 @@ export async function joinAutomaticRestore(
     };
     if (!keptHeld()) return null;
     for (const k of kept) if (!attempt.leftAlone.has(k.nodeId) && !(await keptDownTerminalAbsent(db, snapshot, k.nodeId, attempt.probeSession))) return null;
+    // A seat whose launch failed has no terminal to keep: the outcome says so itself.
+    for (const node of outcome.ok && outcome.result.ok ? outcome.result.result.nodes : []) {
+      const sessionId = node.status === "failed" ? undefined : attempt.launched.get(node.nodeId);
+      if (sessionId && !(await launchedTerminalPresent(db, attempt, sessionId))) return null;
+    }
     // The terminal checks awaited: recheck.
     return held(false, kept) && keptHeld() ? outcome : null;
   }

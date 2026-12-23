@@ -130,6 +130,9 @@ export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRunt
   });
   expect(tracker.getStatus().kernelState).toBe("booting");
   await atGate;
+  // The held restore reads no snapshot, so the next read is a manual up's: from it to that up's wait nothing else can run.
+  const snapshotRead = vi.spyOn(snapshotRepo, "getSnapshot");
+  const upWaits = () => vi.waitFor(() => expect(snapshotRead).toHaveBeenCalled(), { timeout: 10_000, interval: 5 });
 
   const post = (path: string, body: Record<string, unknown>) =>
     app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -160,7 +163,7 @@ export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRunt
   };
   const reconcile = () => new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux }).reconcile(rig.id);
   const close = () => { release(); tracker.stop(); db.close(); };
-  return { db, tmux, rig, node, snapshot, adapter, eventBus, restoresCompleted: () => restoresCompleted, live, sessionRegistry, tracker, post, up, upWhileHeld, finish, close, bootAgain, reconcile,
+  return { db, tmux, rig, node, snapshot, adapter, eventBus, restoresCompleted: () => restoresCompleted, live, sessionRegistry, tracker, post, up, upWaits, upWhileHeld, finish, close, bootAgain, reconcile,
     automatic: () => automatic, snapshots: () =>
     (db.prepare("SELECT COUNT(*) AS n FROM snapshots").get() as { n: number }).n };
 }

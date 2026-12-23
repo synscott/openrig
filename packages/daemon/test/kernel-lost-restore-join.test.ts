@@ -50,7 +50,7 @@ describe("manual up while daemon start restores the kernel", () => {
     const h = await heldRestore({ at: "create", nonInterruptive: saved });
     try {
       const request = h.up({ nonInterruptive: saved });
-      await new Promise(r => setTimeout(r, 20));
+      await h.upWaits();
       h.db.prepare("UPDATE rigs SET non_interruptive = ? WHERE id = ?").run(saved ? 0 : 1, h.rig.id);
       await h.finish();
       const response = await request;
@@ -103,7 +103,7 @@ describe("manual up while daemon start restores the kernel", () => {
         };
         if (when === "after") await h.finish();
         const request = when === "during" ? h.up() : null;
-        if (request) await new Promise(r => setTimeout(r, 20));
+        if (request) await h.upWaits();
         await changes[change]();
         if (request) await h.finish();
         const response = await (request ?? h.up());
@@ -136,6 +136,21 @@ describe("manual up while daemon start restores the kernel", () => {
       expect(body.nodes ?? []).not.toContainEqual(expect.objectContaining({ logicalId: "operator.agent", status: "resumed" }));
     } finally { h.close(); }
   });
+
+  it.each([["during", "external"], ["during", "released"], ["during", "sibling"], ["after", "external"], ["after", "released"], ["after", "sibling"]] as const)(
+    "a manual up %s the restore doesn't join once a restored seat's terminal is gone (beside: %s)", async (when, beside) => {
+      const h = await heldRestore({ at: "create", [beside]: true });
+      try {
+        // The terminal goes as the restore completes, before the waiting up is answered.
+        h.eventBus.subscribe(event => { if (event.type === "restore.completed") h.live.delete(name); });
+        const request = when === "during" ? h.up() : null;
+        if (request) await h.upWaits();
+        await h.finish();
+        const body = await (await (request ?? h.up())).json();
+        expect(h.restoresCompleted()).toBeGreaterThan(0);
+        expect(JSON.stringify(body)).not.toContain("no second restore was started");
+      } finally { h.close(); }
+    });
 
   it("a plan stays read-only and is not merged", async () => {
     const h = await heldRestore({ at: "create" });
