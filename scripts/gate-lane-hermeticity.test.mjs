@@ -129,12 +129,13 @@ test("dependency root: exact lock-derived target passes and prints the actual/ex
 });
 
 /** Records a published @openrig package in the fixture's lock and installs it: a folder, or a link to `linkTo`. */
-function addPublished(t, root, name, { linkTo } = {}) {
+function addPublished(t, root, name, { linkTo, dropLocalRecord = false } = {}) {
   const lockPath = join(root, "package-lock.json");
   const lock = JSON.parse(readFileSync(lockPath, "utf8"));
   const file = name.split("/")[1];
   lock.packages[`node_modules/${name}`] = { version: "1.0.0", resolved: `https://registry.npmjs.org/${name}/-/${file}-1.0.0.tgz`, integrity: "sha512-fixture" };
   lock.packages[`node_modules/${name}/node_modules/semver`] = { version: "7.7.4", inBundle: true };
+  if (dropLocalRecord) delete lock.packages[`packages/${file}`];
   write(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
   const installed = join(root, "node_modules", name);
   rmSync(installed, { recursive: true, force: true });
@@ -154,6 +155,12 @@ test("dependency root: a published @openrig package installed in this tree passe
 test("dependency root: a workspace package replaced by its published copy refuses", async (t) => {
   const root = makeRepo(t);
   addPublished(t, root, "@openrig/cli");
+  assertHermeticRefusal(await runGate(root), /@openrig\/cli has no lock-derived workspace target/i);
+});
+
+test("dependency root: a workspace replaced by its published copy refuses even when the lock lost its local record", async (t) => {
+  const root = makeRepo(t);
+  addPublished(t, root, "@openrig/cli", { dropLocalRecord: true });
   assertHermeticRefusal(await runGate(root), /@openrig\/cli has no lock-derived workspace target/i);
 });
 

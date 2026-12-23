@@ -10,6 +10,10 @@ function inside(parent, child) {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/** The @openrig packages this repository takes from npm. Every other one is a workspace here. The list is fixed: a
+ *  lockfile that lost a workspace's record must not let that workspace's published copy through. */
+const PUBLISHED = new Set(["@openrig/studio", "@openrig/studio-apps"]);
+
 /**
  * Verify that this worktree owns the dependency root and every lock-derived
  * @openrig workspace link. The check reports only; it never repairs.
@@ -43,16 +47,11 @@ export function checkDependencyRoot(repoRoot, { log = console.log } = {}) {
   if (entries.length === 0) fail("zero scoped @openrig links were derived from package-lock.json");
 
   const packagesRoot = realpathSync(join(root, "packages"));
-  const workspaceNames = new Set(Object.entries(lock.packages)
-    .filter(([path]) => /^packages\/[^/]+$/.test(path))
-    .map(([path, metadata]) => metadata?.name ?? `@openrig/${path.slice("packages/".length)}`));
   const pairs = [];
   const failures = [];
   for (const [linkPath, metadata] of entries) {
     const name = linkPath.slice("node_modules/".length);
-    // Some @openrig packages (Studio) are published dependencies, not workspaces of this repository. They must be
-    // installed in this tree. A workspace that resolves to its published copy is refused below.
-    if (!workspaceNames.has(name) && metadata?.link !== true && metadata?.integrity) {
+    if (PUBLISHED.has(name) && metadata?.link !== true && metadata?.integrity) {
       const expected = join(root, linkPath);
       let actual = "<unresolved>";
       try { actual = realpathSync(expected); } catch { /* reported below */ }
