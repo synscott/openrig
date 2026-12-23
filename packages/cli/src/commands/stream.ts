@@ -8,6 +8,7 @@ import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { streamOutcome } from "./stream-outcome.js";
 import { reportProseInputError, resolveProseInput } from "../prose-input.js";
+import { endWhenStdoutCloses } from "../stdout-pipe.js";
 
 /**
  * `rig stream` — coordination primitive L1 commands (PL-004 Phase A).
@@ -269,6 +270,7 @@ To keep emits passive: rig config set stream.intake off`)
             process.exitCode = 2;
             return;
           }
+          endWhenStdoutCloses();
           await consumeWatch(res.body, opts.json ?? false);
         } catch (err) {
           console.error(`Watch error: ${err instanceof Error ? err.message : String(err)}`);
