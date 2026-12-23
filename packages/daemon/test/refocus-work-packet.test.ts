@@ -621,6 +621,37 @@ describe("trace-to-root --packet — the work packet as text", () => {
   });
 });
 
+describe("a parked row with a note and no continuation", () => {
+  it("is listed with the seat's latest note of this park, called a note", () => {
+    const w = world();
+    const db = createDb();
+    migrate(db, [queueTransitionsSchema, queueTransitionsQitemIdOrderSchema]);
+    const log = new QueueTransitionLog(db);
+    const add = (qitemId: string, state: string, transitionNote: string | null, actorSession = "seat@rig") =>
+      log.append({ qitemId, state, transitionNote, actorSession } as never);
+    add("q-note", "blocked", "an earlier park's note");
+    add("q-note", "in-progress", "unparked");
+    add("q-note", "blocked", "wait for the gates");
+    add("q-note", "blocked", "gates done, then run the tests");
+    add("q-note", "blocked", "parked-owner episode closed", "watchdog@system"); // OpenRig's own bookkeeping
+    add("q-note", "blocked", null);
+    add("q-both", "blocked", "continuation: resume the build");
+    add("q-both", "blocked", "still waiting");
+    add("q-none", "blocked", "an earlier park's note");
+    add("q-none", "in-progress", "unparked");
+    add("q-none", "blocked", "moved with the seat", "system:seat-move-work");
+    const parked = (qitemId: string) => ({ qitemId, state: "blocked", summary: "parked", tags: [], blockedOn: "q-gate" });
+    const evidence = deriveWorkCandidates(["q-note", "q-both", "q-none"].map(parked), w.missions,
+      { getRow: () => null, continuationOf: id => log.currentParkContinuation(id), parkNoteOf: id => log.currentParkNote(id) });
+    expect(evidence.held.map(row => [row.continuation, row.parkNote])).toEqual([
+      [null, "gates done, then run the tests"], ["resume the build", undefined], [null, undefined]]);
+    const out = w.trace(["--trees", "work", "--packet", "--work-candidates", "-"], evidence).stdout;
+    expect(out).toContain("- q-note — parked — blocked on q-gate — continuation: none recorded; latest note: gates done, then run the tests\n");
+    expect(out).toContain("- q-both — parked — blocked on q-gate — continuation: resume the build\n");
+    expect(out).toMatch(/- q-none — parked — blocked on q-gate — continuation: none recorded$/m);
+  });
+});
+
 describe("trace-to-root with nothing in progress — held and pending work as context, never current work", () => {
   const NO_BATON = deriveCurrentWork([], "/missions").currentWorkBasis;
   type Row = Parameters<typeof deriveWorkCandidates>[0][number];
