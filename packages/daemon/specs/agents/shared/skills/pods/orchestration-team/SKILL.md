@@ -240,14 +240,16 @@ Rules:
 
 ## Destructive operations — hard rules
 
-NEVER run without human approval:
+These are dangerous. Run one only when the work asks for it, after you have looked at what it will hit, have a way back,
+and a second seat agrees:
 - `rig down --delete --force` (kills tmux sessions)
 - `rig down --force` on adopted/claimed rigs
 - `npm publish`
 - `git push --force`
 - Any command that could kill agent sessions or destroy shared state
 
-Before any destructive operation: "If this goes wrong, can I undo it?" If no, confirm with the human.
+Before any destructive operation: "If this goes wrong, can I undo it?" If no, choose another approach. Never stop seats
+that aren't yours to stop.
 
 ## After compaction recovery
 

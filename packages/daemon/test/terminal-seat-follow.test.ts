@@ -18,9 +18,11 @@ const until = async (predicate: () => Promise<boolean>, message = "Timed out wai
   }
   throw new Error(message);
 };
-const stopSeatsServer = async (seats: (args: string[]) => Promise<string>) => {
+/** Ends the seats' tmux server and waits for its process to exit: a session started on the same socket before that can
+ *  reach the old server and fail with "server exited unexpectedly". */
+const stopSeatsServer = async (seats: (args: string[]) => Promise<string>, stop: () => Promise<unknown> = () => seats(["kill-server"])) => {
   const pid = Number(await seats(["display-message", "-p", "#{pid}"]));
-  await seats(["kill-server"]);
+  await stop();
   await until(async () => {
     try { process.kill(pid, 0); return false; }
     catch (error) {
@@ -118,7 +120,7 @@ it.skipIf(process.platform === "win32")("keeps all four terminal tiles on their 
     // A fresh launch of the last session restarts the server and can reuse $0.
     for (const i of [0, 2, 3]) expect((await adapter.killSession(names[i]!)).ok).toBe(true);
     await seats(["kill-session", "-t", "=anchor"]);
-    expect((await adapter.killSession(names[1]!)).ok).toBe(true);
+    await stopSeatsServer(seats, async () => expect((await adapter.killSession(names[1]!)).ok).toBe(true));
     await create(1, "NEW_SERVER_SEAT1");
     await until(() => shows(1, "NEW_SERVER_SEAT1"));
     expect(await viewer(["display-message", "-p", "-t", panes[1]!, "#{pane_dead}"])).toBe("0");

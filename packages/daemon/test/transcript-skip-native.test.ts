@@ -132,7 +132,13 @@ async function idleSeat(name: string, opts = { lines: 1000, pollIntervalMs: 1000
   const { run, adapter, captures } = server(name);
   const root = mkdtempSync(join(tmpdir(), `skip-${name}-`));
   const file = join(root, "seat.log");
-  const done = async () => { stopTranscriptRotation("seat"); await run("kill-server").catch(() => {}); rmSync(root, { recursive: true, force: true }); };
+  const done = async () => {
+    stopTranscriptRotation("seat");
+    // tmux 3.4 aborts when it ends a split window that is still zoomed (tmux issue 3857), so unzoom first.
+    await run("if-shell", "-F", "-t", "=seat:", "#{window_zoomed_flag}", "resize-pane -Z -t =seat:").catch(() => {});
+    await run("kill-server").catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  };
   const pane = () => run("capture-pane", "-p", "-t", "=seat:", "-S", "-1000");
   try {
     await run("new-session", "-d", "-s", "seat", "-x", "100", "-y", "20", "sh", "-c", "seq 1 30; exec cat");

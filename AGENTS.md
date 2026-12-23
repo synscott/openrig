@@ -7,8 +7,9 @@ and catches up with upstream by merge. Read this file first, then the pages it l
 
 - Nothing outside this fork: no pull requests, issues or comments on `mvschwarz/openrig` or any other repository.
 - GitHub Actions stays off, and nothing is published to npm.
-- Never force-push or rewrite `main`. Work on a branch and open a pull request into `main`. **No agent merges**:
-  windows-t3@kernel merges as synscott when the ship loop reports ready.
+- Never force-push or rewrite `main`. Work on a branch and open a pull request into `main`. **You never merge**:
+  operator-agent@kernel does, as synscott, once the ship loop reports ready. High risk needs two
+  reviews and a written way back first (fork/decisions/0006).
 - Prefer a new file over editing an upstream-owned one. Edit an upstream file only when no new file can do the job,
   and say why in the pull request.
 - Don't touch tokens, permissions, repository settings or daemon auth.
@@ -30,8 +31,8 @@ you run it:
   Where the cap can't be set it refuses to start (exit 2); `OPENRIG_GATE_ALLOW_SOFT_CAP=1` overrides that.
   Its temporary files live in memory under `/dev/shm` and count against the cap (`OPENRIG_GATE_TMP_ROOT` moves them).
 - **It runs 10 Vitest workers**, not one per core, so timing tests get a CPU (`VITEST_MAX_WORKERS` changes it).
-- **A red gate is a real failure**: find its cause, don't rerun for luck. Only tests listed in
-  `fork/gate-known-failures.json` are excused (temporary rule in fork/decisions/0002); the list is empty now.
+- **A red gate is a real failure**: find its cause and fix it, don't rerun for luck. It isn't merged, and
+  `fork/gate-known-failures.json` stays empty (fork/decisions/0006).
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
   Meanwhile `run-capped.sh` and the pre-push hook don't start (exit 3), because extra load has turned gates red. One to
   three named test files only get a warning. `OPENRIG_BESIDE_GATE=1` overrides both.
@@ -64,7 +65,7 @@ Syn's Windows user name, then runs `npm run lint`. Post to GitHub through `node 
 ## Shipping a change
 
 Use the `ship-pr` skill (`.agents/skills/ship-pr/SKILL.md`): risk tier, pull request body, review, the ship-pr tick,
-and the hand-off to windows-t3@kernel. Merge rules are in `.github/ship-pr.json`; changing that file is high risk.
+and the hand-off to operator-agent@kernel. Merge rules are in `.github/ship-pr.json`; changing that file is high risk.
 Always tick ship-pr with `--input` from `scripts/ship-pr-state.mjs`: its built-in GitHub adapter can't see the gate.
 At the start of each stage (feature, bug fix, unknown cause, tests, commits, pull request body, docs, review, editing
 AGENTS.md or a skill), load the skill its "Skills per stage" table names.

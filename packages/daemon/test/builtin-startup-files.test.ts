@@ -286,7 +286,8 @@ describe("withContextEntryFloor", () => {
 
   it("ships a thin pointer that names the skills router, help and declared context, not a method", () => {
     const text = readFileSync(path.join(runningBuiltinAssetsRoot(), "guidance", "openrig-context-entry.md"), "utf8");
-    for (const pointer of ["openrig-skills", "rig context get help", "rig context list", "rig context work-install", "LEARNED.md"]) expect(text).toContain(pointer);
+    for (const pointer of ["openrig-skills", "rig context get help", "rig context list", "rig context work-install",
+      "`LEARNED.md` in `$(rig config get topology.root)/` (first)", "`rigs/<rig>/seats/<seat>/`"]) expect(text).toContain(pointer);
     expect(text).not.toContain("mission-slice-sop");
     expect(text.length).toBeLessThan(1000);
   });
