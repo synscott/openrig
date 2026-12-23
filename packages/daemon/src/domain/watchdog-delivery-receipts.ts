@@ -13,7 +13,11 @@ const PREFIX = "watchdog-occurrence-";
 export function queueOnlyRowId(occurrenceId: string): string {
   return `qitem-watchdog-${occurrenceId.replace(/[^A-Za-z0-9-]/g, "-")}`;
 }
-type Receipt = { attempts: number; retryAt?: string; message: string; nextAction?: string; terminalReason?: string; ended?: boolean; error?: string; heldIds?: string[];
+type Receipt = { attempts: number;
+  /** On a claim that hasn't reached anything that can go out: a daemon that stops there sent nothing, so the next one puts
+   *  the occurrence back. A claim without it is uncertain. */
+  unsent?: true;
+  retryAt?: string; message: string; nextAction?: string; terminalReason?: string; ended?: boolean; error?: string; heldIds?: string[];
   usageLimit?: { identity: string; asOf: string; resetsAt: string; ordinaryRetryAt: string };
   /** A changed account/occupant or positive activity invalidated this old limit for this occurrence. */
   ignoreLimitThrough?: string;
@@ -35,6 +39,30 @@ const receiptOf = (db: Database.Database, occurrenceId: string): Receipt | undef
   const row = db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(PREFIX + occurrenceId) as { guard_delivery: string | null } | undefined;
   return row?.guard_delivery ? JSON.parse(row.guard_delivery).watchdog : undefined;
 };
+const saveReceipt = (db: Database.Database, id: string, receipt: Receipt) => db.prepare(
+  "UPDATE outbox_entries SET guard_delivery=json_set(COALESCE(guard_delivery,'{}'),'$.watchdog',json(?),'$.ids',json(?)) WHERE outbox_id=?",
+).run(JSON.stringify(receipt), JSON.stringify([id]), id);
+/** Gives a claim back with no input written: the same occurrence stays owed, without spending its attempt. */
+const releaseClaimed = (db: Database.Database, occurrenceId: string): void => {
+  const id = PREFIX + occurrenceId, receipt = receiptOf(db, occurrenceId);
+  const attempts = Math.max(0, (receipt?.attempts ?? 1) - 1);
+  // An unattempted intent is pending; after earlier no-input attempts it is failed and still retryable.
+  db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
+    .run(attempts === 0 ? "pending" : "failed", id);
+  if (receipt) saveReceipt(db, id, { ...receipt, attempts, unsent: undefined });
+};
+/** Once at startup, settle the claims a stopped daemon left: one that had sent nothing is owed again as it was, and any
+ *  other is uncertain and never replayed. Never run while a delivery is in flight. */
+export function reconcileAbandonedWatchdogClaims(outbox: OutboxHandler): void {
+  const { db } = outbox;
+  db.transaction(() => {
+    const unsent = db.prepare(`SELECT outbox_id AS id FROM outbox_entries WHERE delivery_state='sending' AND outbox_id >= ? AND outbox_id < ?
+      AND CASE WHEN json_valid(guard_delivery) THEN json_extract(guard_delivery,'$.watchdog.unsent') END = 1`)
+      .all(PREFIX, PREFIX.slice(0, -1) + ".") as Array<{ id: string }>;
+    for (const { id } of unsent) releaseClaimed(db, id.slice(PREFIX.length));
+  })();
+  outbox.reconcileAbandonedSending(PREFIX);
+}
 /** Whether a notice has already recorded this report of a duty occurrence. */
 export function missedDutyReportTold(db: Database.Database, occurrenceId: string, phase: MissedDutyPhase["phase"]): boolean {
   return receiptOf(db, occurrenceId)?.told?.includes(phase) === true;
@@ -108,9 +136,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     const row = outbox.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string | null };
     return row.guard_delivery ? JSON.parse(row.guard_delivery).watchdog : undefined;
   };
-  const save = (id: string, receipt: Receipt) => outbox.db.prepare(
-    "UPDATE outbox_entries SET guard_delivery=json_set(COALESCE(guard_delivery,'{}'),'$.watchdog',json(?),'$.ids',json(?)) WHERE outbox_id=?",
-  ).run(JSON.stringify(receipt), JSON.stringify([id]), id);
+  const save = (id: string, receipt: Receipt) => saveReceipt(outbox.db, id, receipt);
   /** A scheduled duty's occurrence: due one interval after the job's last evaluation (which a retried occurrence doesn't
    *  move), and owed until the next regular due time after its first try: one interval later when it's tried on time, and
    *  the next point on its schedule when it's tried late (a daemon that was down), so a late first try isn't born expired.
@@ -272,17 +298,17 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       if (target && !deliveryClaimed) activeRequest = { ...activeRequest, targetSession: target };
       return target ?? activeRequest.targetSession;
     };
-    /** Gives the claim back with no input written: the same occurrence stays owed, without spending its attempt. */
     const releaseClaim = () => outbox.db.transaction(() => {
-      for (const member of selected) {
-        const receipt = read(member.id);
-        const attempts = Math.max(0, (receipt?.attempts ?? 1) - 1);
-        // An unattempted intent is pending; after earlier no-input attempts it is failed and still retryable.
-        outbox.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
-          .run(attempts === 0 ? "pending" : "failed", member.id);
-        if (receipt) save(member.id, { ...receipt, attempts });
-      }
+      for (const member of selected) releaseClaimed(outbox.db, member.occurrenceId);
     })();
+    let unsent = true;
+    const beforeOutput = () => {
+      if (!unsent) return;
+      outbox.db.transaction(() => {
+        for (const member of selected) save(member.id, { ...read(member.id)!, unsent: undefined });
+      })();
+      unsent = false;
+    };
     /** A queue-only artifact delivery becomes a delivered receipt, at the seat it was written for. A receipt an attempt
      *  already holds (in flight or uncertain) is left as it is. */
     const recordQueued = (members: typeof selected, code: QueueOnlyDeliveryCode, delivery: DeliveryOutcome) => outbox.db.transaction(() => {
@@ -348,7 +374,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       for (const member of selected) {
         outbox.claimForDelivery(member.id);
         const receipt: Receipt = read(member.id) ?? { attempts: 0, message: request.message };
-        save(member.id, { attempts: receipt.attempts + 1, message: request.message,
+        save(member.id, { attempts: receipt.attempts + 1, message: request.message, unsent: true,
           ...(receipt.ignoreLimitThrough ? { ignoreLimitThrough: receipt.ignoreLimitThrough } : {}), ...(queueOnlyTarget ? { queueOnlyTarget } : {}),
           ...(receipt.dueAt && receipt.owedUntil ? { dueAt: receipt.dueAt, owedUntil: receipt.owedUntil, ...(receipt.everySeconds ? { everySeconds: receipt.everySeconds } : {}) } : {}),
           ...(receipt.missed ? { missed: true } : {}), ...(receipt.notice ? { notice: receipt.notice } : {}), ...(receipt.told ? { told: receipt.told } : {}) });
@@ -364,7 +390,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     }
     const beforeLimit = selected.some(m => wakes.hasOwedOneShotParkWake(m.jobId)) ? readLimit(activeRequest.targetSession) : null;
     let result: DeliveryOutcome;
-    try { result = await send(source.resolveTarget ? { ...activeRequest, refreshTarget: resolveTarget } : activeRequest, source); }
+    try { result = await send({ ...activeRequest, beforeOutput, ...(source.resolveTarget ? { refreshTarget: resolveTarget } : {}) }, source); }
     catch (error) { result = { status: "failed", error: (error as Error).message }; }
     const noInput = result.sent === false || result.inputPhase === "not_reached";
     if ((result.recipientChanged || result.recipientUnresolved) && noInput) {
@@ -456,7 +482,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         // isn't finished: it retries at the limit's reset, as `status` says.
         const scheduleAnchor = ended || status !== "failed" ? dutyAnchor(receipt, status !== "failed" || unconfirmed) : undefined;
         outbox.finalizeDelivery(member.id, state);
-        save(member.id, { ...receipt, ...(usageLimit ? { usageLimit, error } : {}), ...(ended ? { ended: true, error, ...(unconfirmed ? { unconfirmed: true } : {}) } : {}),
+        save(member.id, { ...receipt, unsent: undefined, ...(usageLimit ? { usageLimit, error } : {}), ...(ended ? { ended: true, error, ...(unconfirmed ? { unconfirmed: true } : {}) } : {}),
           ...(result.status === "retained" ? { heldIds: result.outboxIds ?? [] } : {}),
           // Kept owed until a notice records it; a report already told (a later owed try) isn't owed again.
           ...(missedDuty && !receipt.told?.includes(missedDuty.phase) ? { notice: missedDuty } : {}),

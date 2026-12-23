@@ -9,6 +9,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, type SendOpts, type SendResult } from "../src/domain/session-transport.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { reconcileAbandonedWatchdogClaims } from "../src/domain/watchdog-delivery-receipts.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
@@ -322,8 +323,6 @@ it.each([false, true])("repairs a post-fire accounting crash without duplicate i
   }
 });
 
-/** What startup does with the watchdog claims a stopped daemon left. */
-const startUp = (outbox: OutboxHandler) => outbox.reconcileAbandonedSending("watchdog-occurrence-");
 const attemptsOf = (db: Database.Database) => (db.prepare("SELECT json_extract(guard_delivery,'$.watchdog.attempts') AS n FROM outbox_entries WHERE sender_session='watchdog@system'")
   .all() as Array<{ n: number }>).map(row => row.n);
 
@@ -349,7 +348,7 @@ async function stoppedDuringSend(digest: boolean, refusedBefore: boolean, stop: 
 it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
   "a wake the stopped daemon had claimed but not typed stays owed, spends no attempt and arrives once (digest=%s, refused before=%s)", async (digest, refusedBefore) => {
   const { next, send, rows, states } = await stoppedDuringSend(digest, refusedBefore, () => {});
-  startUp(next.outbox);
+  reconcileAbandonedWatchdogClaims(next.outbox);
   expect(states()).toEqual(rows.map(() => refusedBefore ? "failed" : "pending"));
   expect(attemptsOf(next.db)).toEqual(rows.map(() => refusedBefore ? 1 : 0));
   await next.scheduler.runTickNow();
@@ -365,7 +364,7 @@ it.each([[false, "may have typed"], [true, "may have typed"], [false, "was an ol
   const { next, send, rows, states } = await stoppedDuringSend(digest, false, opts => { if (why === "may have typed") opts!.beforeWrite!(); });
   // An older version's claim carries no mark either way.
   if (why === "was an older version") next.db.prepare("UPDATE outbox_entries SET guard_delivery=json_remove(guard_delivery,'$.watchdog.unsent')").run();
-  startUp(next.outbox);
+  reconcileAbandonedWatchdogClaims(next.outbox);
   expect(states()).toEqual(rows.map(() => "indeterminate"));
   await next.scheduler.runTickNow();
   expect(send).not.toHaveBeenCalled();
@@ -380,7 +379,7 @@ it("a claimed reminder that may have become a queue row stays uncertain: its nex
   expect(await deliver({ targetSession: seat, message: "Check work" }, { jobId: "job", policy: "periodic-reminder", occurrenceId: "one" })).toMatchObject({ status: "ok", code: "queued_as_row" });
   const next = fixture(async () => delivered, image!);
   expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe("sending");
-  startUp(next.outbox);
+  reconcileAbandonedWatchdogClaims(next.outbox);
   expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe("indeterminate");
 });
 

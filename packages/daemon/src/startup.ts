@@ -22,6 +22,7 @@ import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
 import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
+import { reconcileAbandonedWatchdogClaims } from "./domain/watchdog-delivery-receipts.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
@@ -657,7 +658,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const outboxHandlerInstance = new OutboxHandler(db);
   const runnerChannel = new RunnerChannel(new ActivityGrantStore(db), outboxHandlerInstance, undefined, eventBus);
   queueRepoInstance.attachOutbox(outboxHandlerInstance);
-  outboxHandlerInstance.reconcileAbandonedSending("watchdog-occurrence-");
+  reconcileAbandonedWatchdogClaims(outboxHandlerInstance);
   // A held row's sender notice the prior process was sending may have landed: it reads unknown, and isn't sent again (#48).
   outboxHandlerInstance.reconcileAbandonedSending(HELD_SENDER_NOTICE_PREFIX);
   // Reconcile only the prior process's claims, before transport/producers/timers can start new sends.

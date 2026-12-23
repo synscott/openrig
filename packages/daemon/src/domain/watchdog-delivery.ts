@@ -177,6 +177,7 @@ export function makeWatchdogDeliver(deps: {
         const current = recipientCurrent();
         if (current === null) return unresolved();
         if (!current) return recipientMoved();
+        request.beforeOutput?.();
         return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       if (source.policy === "periodic-reminder") {
@@ -198,6 +199,7 @@ export function makeWatchdogDeliver(deps: {
       if (current === null) return unresolved();
       if (!current) return recipientMoved();
       if (deps.isQueueOnlySeat?.(targetSession) && deps.createQueueRow) {
+        request.beforeOutput?.();
         return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       // A receipt-tracked send never replays uncertain input, so only an untracked one can repeat.
@@ -211,15 +213,17 @@ export function makeWatchdogDeliver(deps: {
       // the paste, so text already in a seat's composer is submitted there and accounted to it.
       let inputPasted = false;
       const parkedOwnerGuard = source.policy === PARKED_OWNER_POLICY_NAME && (deps.hasPendingPostCompactStage || deps.isTerminalSeat);
-      const beforeWrite = refreshTarget || parkedOwnerGuard ? () => {
+      const beforeWrite = refreshTarget || parkedOwnerGuard || request.beforeOutput ? () => {
         // Its own code: the `draft_` prefix makes the transport report no input, and, unlike `draft_input_changed`, the
         // seat's draft-aware delivery doesn't keep the refused send as a message held for the old seat.
         if (!inputPasted && recipientCurrent() !== true) {
           throw new DeliveryGuardError("draft_recipient_changed", "The reminder recipient changed or could not be resolved before input; no text was written.");
         }
-        if (!parkedOwnerGuard) return;
-        checkTerminal();
-        if (deps.hasPendingPostCompactStage?.(targetSession)) throw new DeliveryGuardError("managed_compaction_pending", PARKED_OWNER_COMPACTION_PENDING);
+        if (parkedOwnerGuard) {
+          checkTerminal();
+          if (deps.hasPendingPostCompactStage?.(targetSession)) throw new DeliveryGuardError("managed_compaction_pending", PARKED_OWNER_COMPACTION_PENDING);
+        }
+        request.beforeOutput?.();
       } : undefined;
       const result = await deps.sessionTransport.send(targetSession, payload,
         // Typed, never queued for a seat's hook bridge: the watchdog's receipts and accounting read only a typed outcome,

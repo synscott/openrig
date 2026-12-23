@@ -61,6 +61,9 @@ export interface DeliveryRequest {
   };
   /** Re-read the recipient after any delivery-side wait, immediately before queue-only or terminal input begins. */
   refreshTarget?: () => string | null;
+  /** Internal: called just before anything of this delivery can go out, by whatever route. A delivery that ends without
+   *  calling it sent nothing. */
+  beforeOutput?: () => void;
   /** Internal synchronous receipt writer, invoked inside the queue effect's transaction. */
   recordQueueDelivery?: (delivery: { code: QueueOnlyDeliveryCode; targetSession: string; queuedQitemId?: string }) => void;
 }
