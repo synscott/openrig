@@ -3427,7 +3427,7 @@ export class SessionTransport {
     bridge.reconcileUnacked();
     const due = bridge.dueForFallback();
     if (opts.nodeId && !due.some((d) => d.nodeId === opts.nodeId) && !bridge.live(opts.nodeId)) {
-      // By the same rule as the poll and the fallback: what a delivery drain holds stays queued (superseded wakes end).
+      // By the same rule as the poll and the fallback: what waits for a drain or a restore stays queued (superseded wakes end).
       const ids = bridge.queuedForTyping(opts.nodeId);
       if (ids.length) due.push({ nodeId: opts.nodeId, outboxIds: ids, reason: bridge.unavailable(opts.nodeId) });
     }
@@ -3457,7 +3457,7 @@ export class SessionTransport {
           if (!bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)) outbox.retainUnwritten(outboxId);
           continue;
         }
-        // A drain that began since the selection holds it: untouched, and what's behind it may still go.
+        // A drain or an owed restore that began since the selection holds it: untouched, and what's behind it may still go.
         if (result.reason === "delivery_drain_held") continue;
         // Its wake no longer applies: ended not delivered at the handback.
         if (result.reason === "draft_wake_superseded" && result.sent === false) { typed.push({ outboxId, result }); continue; }
@@ -3491,8 +3491,8 @@ export class SessionTransport {
       return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "guard_target_changed", error: "This message was queued for another occupant of the seat; no input written." };
     }
     const refused = this.hookBridge?.handbackRefusal(fallback.nodeId, outboxId);
-    if (refused === "drained") {
-      return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "delivery_drain_held", error: "The seat's rig is in a delivery drain; this message stays queued until it ends." };
+    if (refused === "waits") {
+      return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "delivery_drain_held", error: "The seat's rig is in a delivery drain, or the seat is still restoring its context; this message stays queued until that ends." };
     }
     if (refused === "superseded") {
       return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "draft_wake_superseded", error: "The queue wake is no longer applicable; it ended not delivered, and nothing was typed." };

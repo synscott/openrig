@@ -465,7 +465,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // startup, by which time the queue below exists.
     // Only the drain: the bridge's poll reaches a live agent without tmux, so a tmux server that stopped answering
     // (#3315, a removed socket with the server alive) doesn't hold it.
-    drained: (sessionName) => queueRepoInstance.deliveryDrains.drainHolds(sessionName) });
+    drained: (sessionName) => queueRepoInstance.deliveryDrains.drainHolds(sessionName),
+    restoreOwed: (session) => deps.compactionEnforcer?.hasPendingPostCompactStage(session) ?? false });
   const streamStore = new StreamStore(db, eventBus);
   // Explicit source opt-in only. No sink I/O until a separate drain request.
   const shadow = configureShadowCapture(process.env.OPENRIG_SHADOW_CAPTURE);

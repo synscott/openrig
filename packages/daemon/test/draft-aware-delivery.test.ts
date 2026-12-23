@@ -3874,6 +3874,36 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(t.arrived()).toHaveLength(1);
   });
 
+  // The seat's tmux session is worker@test; its place in the rig also gives it the address dev-impl@test. Its activity and
+  // its pane are known by the tmux name alone.
+  it.each(["refused notice", "held wake", "held message"] as const)("a %s addressed to the seat's second name is offered again too, and arrives once", async kind => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true, ...(kind === "refused notice" ? { draftDelivery: "refuse" as const } : {}) });
+    f.db.prepare("UPDATE nodes SET logical_id = 'dev.impl' WHERE id = 'a'").run();
+    if (kind !== "refused notice") await f.enable();
+    const registry = new SessionRegistry(f.db);
+    const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, resolveSessionAddresses: name => registry.sessionAddresses(name),
+      loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(f.outbox);
+    f.bodies.a = "a person's draft";
+    let id = "plain-message";
+    if (kind === "held message") {
+      expect(await f.transport.send("dev-impl@test", "the work", { deliveryId: id, actorSession: "pm@test", verify: true })).toMatchObject({ outcome: "retained" });
+    } else {
+      id = "wake-intent-" + (await repo.create({ sourceSession: "pm@test", destinationSession: "dev-impl@test", body: "the work" })).qitemId;
+      await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe(kind === "held wake" ? "retained" : "failed"));
+    }
+    let sweepCompleted = () => {}, now = Date.now() + 60_000;
+    attachDraftHeldReoffer({ attachSweepCompleted: listener => { sweepCompleted = listener; }, paneActivity: name => name === "worker@test" ? 1 : undefined },
+      repo, name => name === "worker@test" ? "idle" : undefined, { now: () => now });
+    f.bodies.a = ""; f.advance(60_000);
+    for (let i = 0; i < 3; i++) {
+      sweepCompleted();
+      await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe("delivered"));
+      now += 60_000;
+    }
+    expect(f.submissions).toHaveLength(1);
+  });
+
   it("a draft that stays is read twice, then only when the pane changes, and is never written to", async () => {
     const t = await refusedOnce();
     const { sweep, passes } = t.sweeper();
@@ -3910,6 +3940,47 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     await t.sweeper(restarted).sweep();
     expect(t.wake()).toBe("delivered");
     expect(t.arrived()).toHaveLength(1);
+  });
+
+  // The daemon stops while a retry holds its claim: the image of the database is what the next daemon starts from.
+  const stoppedDuring = async (t: Awaited<ReturnType<typeof refusedOnce>>, at: "waiting to be typed" | "being typed", by: "offer" | "clear pass") => {
+    let image: Buffer | undefined;
+    const send = t.f.transport.send.bind(t.f.transport);
+    vi.spyOn(t.f.transport, "send").mockImplementationOnce(async (session, text, opts) => {
+      if (at === "being typed") opts?.beforeWrite?.();
+      image = t.f.db.serialize();
+      return send(session, text, opts);
+    });
+    await (by === "offer" ? t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : t.f.repo.retryPromptWakesOnClear("worker@test", "idle"));
+    const next = fixture(image!, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+    const wake = () => next.outbox.getById("wake-intent-" + t.qitemId)!;
+    expect(wake().deliveryState).toBe("sending");
+    next.repo.reconcileAbandonedWakeIntents();
+    return { next, wake };
+  };
+
+  it.each(["offer", "clear pass"] as const)("a daemon stopped before a retry typed anything leaves the notice owed as it was, and it arrives once when the draft goes (%s)", async by => {
+    const t = await refusedOnce();
+    const before = t.f.outbox.getById("wake-intent-" + t.qitemId)!;
+    const { next, wake } = await stoppedDuring(t, "waiting to be typed", by);
+    expect(wake()).toMatchObject({ deliveryState: "failed", tags: before.tags });
+    next.bodies.a = "a person's draft";
+    await next.repo.drainPendingWakeIntents(); // startup's own try meets the same draft
+    expect(wake().deliveryState).toBe("failed");
+    expect(next.submissions).toEqual([]);
+    next.bodies.a = "";
+    for (let i = 0; i < 2; i++) await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(wake().deliveryState).toBe("delivered");
+    expect(next.submissions).toHaveLength(1);
+  });
+
+  it.each(["offer", "clear pass"] as const)("a daemon stopped once a retry may have typed leaves the notice uncertain, and no retry sends it again (%s)", async by => {
+    const { next, wake } = await stoppedDuring(await refusedOnce(), "being typed", by);
+    expect(wake().deliveryState).toBe("indeterminate");
+    next.bodies.a = "";
+    await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    await next.repo.retryPromptWakesOnClear("worker@test", "idle");
+    expect(next.submissions).toEqual([]);
   });
 
   it("two refused notices: the first refusal ends the pass, and both arrive in order when the draft goes", async () => {
