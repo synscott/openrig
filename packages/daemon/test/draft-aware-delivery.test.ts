@@ -3941,6 +3941,31 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect([...t.f.submissions, ...other.f.submissions, ...owed.f.submissions]).toEqual([]);
   });
 
+  it.each([true, false])("the clear pass and the offer at the same moment send it once (outbox entry: %s)", async entry => {
+    const t = await refusedOnce();
+    // An older notice has no outbox entry, so there's nothing to claim.
+    if (!entry) t.f.db.prepare("DELETE FROM outbox_entries WHERE audit_pointer = ?").run(t.qitemId);
+    t.f.bodies.a = "";
+    await Promise.all([t.f.repo.retryPromptWakesOnClear("worker@test", "idle"), t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle"),
+      t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")]);
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
+  it("under a screen that never rests, tries at a sitting draft slow down to one a minute, and a cleared one still arrives", async () => {
+    let at = Date.now() + 60_000, box: "draft" | "done" = "draft";
+    const deliverRefusedWakes = vi.fn(async () => box);
+    const offer = createDraftHeldReoffer({ heldSeats: () => [], deliver: async () => "done", paneActivity: () => Math.floor(at / 1000), now: () => at,
+      refusedWakeSeats: () => box === "draft" ? [{ session: "worker@test", newest: new Date(at - 3_600_000).toISOString() }] : [], deliverRefusedWakes });
+    const run = async (ms: number) => { for (const end = at + ms; at < end; at += 1_000) { offer(); await new Promise(resolve => setImmediate(resolve)); } };
+    await run(3_600_000);
+    expect(deliverRefusedWakes.mock.calls.length).toBeGreaterThan(50);
+    expect(deliverRefusedWakes.mock.calls.length).toBeLessThan(70);
+    deliverRefusedWakes.mockClear();
+    await run(61_000);
+    expect(deliverRefusedWakes).toHaveBeenCalled();
+  });
+
   it("with deliver, a notice still joins the draft at once and nothing is offered again", async () => {
     const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "deliver", appendPaste: true });
     f.bodies.a = "a person's draft";

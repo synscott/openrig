@@ -1756,6 +1756,8 @@ export class QueueRepository {
   // a new positive refusal/attention episode, so a returning prompt cannot spin retries.
   private readonly promptRecoveryState = new Map<string, boolean>();
   private readonly promptClearRetries = new Map<string, number>();
+  /** Refused wakes with no outbox entry that are being sent again now. */
+  private readonly resendingNudges = new Set<string>();
   private resolveOccupantGeneration?: (sessionName: string) => string | null;
   private isSenderSendable?: (sender: string) => boolean;
   private readonly resolveSessionAddresses: (name: string) => string[];
@@ -3299,9 +3301,14 @@ export class QueueRepository {
       if (intents.length) {
         // Claims, known delivery, uncertainty and deliberate holds are not a prompt-refused wake.
         for (const intent of intents) if (intent.delivery_state === "failed") await this.deliverWakeIntent(intent.outbox_id, attempted, eligible);
-      } else if (this.getById(row.qitem_id)?.state === "pending") {
-        // Older/non-precommitted nudges retain the existing best-effort path.
-        await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session);
+      } else if (!this.resendingNudges.has(row.qitem_id)) {
+        // Older/non-precommitted nudges retain the existing best-effort path. They have no entry to claim, so one sender
+        // at a time, and only while the row still says the wake was refused: the clear pass and the offer can overlap.
+        const current = this.getById(row.qitem_id);
+        if (current?.state !== "pending" || !isPromptOwnedWakeRefusal(current.lastNudgeResult)) continue;
+        this.resendingNudges.add(row.qitem_id);
+        try { await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session); }
+        finally { this.resendingNudges.delete(row.qitem_id); }
       }
     }
   }

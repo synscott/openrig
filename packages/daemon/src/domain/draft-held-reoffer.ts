@@ -29,6 +29,10 @@ export function attachDraftHeldReoffer(
  *  recent client activity (3 s), tmux's whole-second activity time (up to 999 ms) and its paste settle (300 ms). */
 export const DRAFT_HELD_REOFFER_MS = 4_500;
 
+/** The longest wait between tries of a wake that keeps meeting a draft: about 60 an hour at most, and at most this long
+ *  after a draft is deleted under a screen that never rests. */
+export const REFUSED_REOFFER_MAX_MS = 60_000;
+
 export interface DraftHeldReofferDeps {
   /** Seats with draft-held messages, with each one's newest dispatch time (OutboxHandler.draftHeldSeats). */
   heldSeats: () => Array<{ session: string; newest: string }>;
@@ -125,8 +129,11 @@ export function createDraftHeldReoffer(deps: DraftHeldReofferDeps): () => void {
   };
   // Wakes the draft refused outright (transport.draft_delivery = refuse) follow the messages' rule, with no cap: a draft
   // can sit for hours, and the wake is still owed when it's gone. Each try is one read of the input box. After two that met
-  // the draft, the seat waits for its pane to change, which clearing or submitting a draft always does.
-  const refusedOffers = new Map<string, Omit<Offer, "newest">>();
+  // the draft, the seat waits for its pane to change, which clearing or submitting a draft always does. A status line that
+  // keeps repainting changes it too, so each further try that meets the draft doubles the wait, up to a minute; a seat seen
+  // at work since then starts afresh.
+  const refusedOffers = new Map<string, Omit<Offer, "newest"> & { tries: number }>();
+  const refusedWait = (tries: number) => Math.min(interval * 2 ** Math.max(0, tries - 2), Math.max(interval, REFUSED_REOFFER_MAX_MS));
   const refusedRunning = new Set<string>();
   const offerRefusedWakes = () => {
     const { refusedWakeSeats, deliverRefusedWakes } = deps;
@@ -137,7 +144,7 @@ export function createDraftHeldReoffer(deps: DraftHeldReofferDeps): () => void {
     for (const session of Array.from(refusedOffers.keys())) if (!refused.has(session)) refusedOffers.delete(session);
     for (const { session, newest } of seats) {
       const last = refusedOffers.get(session);
-      if (refusedRunning.has(session) || now() - Math.max(last?.at ?? 0, Date.parse(newest) || 0) < interval) continue;
+      if (refusedRunning.has(session) || now() - Math.max(last?.at ?? 0, Date.parse(newest) || 0) < refusedWait(last?.tries ?? 0)) continue;
       const pane = deps.paneActivity(session);
       // tmux gives whole seconds, so a pane last written in the second of that try may have changed after it.
       const samePane = pane !== undefined && pane === last?.pane && (pane + 1) * 1_000 <= last.at;
@@ -150,9 +157,10 @@ export function createDraftHeldReoffer(deps: DraftHeldReofferDeps): () => void {
         const at = now();
         const end = await deliverRefusedWakes(session);
         if (end === "done") { refusedOffers.delete(session); return; }
-        refusedOffers.set(session, { at, end, pane, drafts: end !== "draft" ? 0 : last?.end === "draft" && samePane ? last.drafts + 1 : 1 });
+        refusedOffers.set(session, { at, end, pane, drafts: end !== "draft" ? 0 : last?.end === "draft" && samePane ? last.drafts + 1 : 1,
+          tries: end === "draft" ? (last?.tries ?? 0) + 1 : 0 });
       };
-      void offer().catch(error => { refusedOffers.set(session, { at: now(), end: "paused", pane, drafts: 0 }); deps.onError?.(error); })
+      void offer().catch(error => { refusedOffers.set(session, { at: now(), end: "paused", pane, drafts: 0, tries: 0 }); deps.onError?.(error); })
         .finally(() => refusedRunning.delete(session));
     }
   };
