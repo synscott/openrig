@@ -1,7 +1,6 @@
 # 0004. Triage on OpenRig queue rows
 
-Status: accepted, 2026-12-09 (Syn, autopilot interview). Since [0006](0006-operator-agent-merges.md), `needs-decision` rows
-are for main-lead, not Syn.
+Status: accepted, 2026-12-09 (Syn, autopilot interview).
 
 ## Context
 
@@ -13,7 +12,7 @@ GitHub issues are off on the fork. Work, friction and cleanup already travel as 
   (`Friction P2: ...`, `Cleanup P3: ...`), and their tags carry the kind (`friction`, `cleanup`), the priority
   (`P0` to `P3`) and the area.
 - `P0` breaks work now; `P1` costs real time every week; `P2` is a recurring annoyance; `P3` is minor.
-- `needs-decision` is added when Syn must choose before anyone can act; such a row is left for Syn.
+- `needs-decision` is added when main-lead must choose before anyone can act; such a row is left for main-lead.
 - Agents take the highest priority first. main-lead routes; an implementer seat fixes.
 - How to file one: the `friction-log` skill.
 

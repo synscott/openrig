@@ -1,7 +1,7 @@
 # 0002. The local gate replaces CI
 
-Status: accepted, 2026-12-09 (Syn). Since [0006](0006-operator-agent-merges.md), a red gate is never
-merged and the known-failures list, now empty, doesn't grow, so the temporary rule below no longer applies.
+Status: accepted, 2026-12-09 (Syn). The rule for a red gate changed on 2026-12-23
+([0006](0006-operator-agent-merges.md)).
 
 ## Context
 
@@ -18,29 +18,16 @@ is really off is that a push starts no new run.
 `npm run gate` on the pull request's head, run through `scripts/gate-clean-env.sh` so the live daemon's variables
 don't reach the tests, is the required check. The ship loop reads its verdict through
 `scripts/ship-pr-state.mjs` as the check named `gate`: green only for a passing, non-smoke verdict whose
-`candidateSha` is the head. A failure is fixed, or shown to fail the same way on `main` and reported; it is never called
-green.
+`candidateSha` is the head. A failure is fixed, also when it fails the same way on `main`; it is
+never called green.
 
-## Temporary rule: known failures (2026-12-09, main.lead under Syn's ruling 6)
+## A red gate gets fixed
 
-The gate is red on this host, identically on fork `main` `84bc8403d`: four test files fail even when run alone (six
-tests; they also fail on plain upstream), and three more fail only under the full gate's load. They are listed, test
-by test, in `fork/gate-known-failures.json`, each with evidence and the Cleanup row that removes it.
+A red gate isn't merged: find the cause and fix it. `fork/gate-known-failures.json`, the list of failures that were once
+excused, is empty and stays empty. The scripts still read the file, so leave it in place.
 
-- A red gate whose every failing test is on that list reads as **pending, "known failures only: a human judges"**
-  (`scripts/ship-pr-state.mjs`, from the gate log of that same run: its first line names the verdict's commit). It is
-  never green, and an agent never calls it green. Any failure not on the list, a suite that didn't finish, a red
-  typecheck, an error outside a test (`Errors N error`, an unhandled error or rejection), or a suite whose `Tests N
-  failed` count differs from its FAIL lines is a real failure.
-- The list matches by package, file and test title only. A new way of failing inside a listed test, or a new test
-  with a listed title in the same file, still reads as known. So the person judging reads the failure output in the
-  log, not just the list.
-- So a pull request can reach the hand-off to windows-t3@kernel with the gate red only through a person: the ship
-  summary says "gate red, known failures only" and lists them.
-- Removing an entry is ordinary work: its Cleanup row is ready when the test passes in the gate on this host three
-  runs in a row. Adding an entry is high risk (Syn decides): it widens what can merge red.
-- `scripts/gate-lane-exclusions.json` (upstream's exclusion ledger) is not used: it admits nothing past its cut
-  ceiling, and changing it is an upstream edit.
+`scripts/gate-lane-exclusions.json` (upstream's exclusion ledger) isn't used either: it admits nothing past its cut
+ceiling, and changing it is an upstream edit.
 
 ## Consequences
 
@@ -53,5 +40,4 @@ by test, in `fork/gate-known-failures.json`, each with evidence and the Cleanup 
 
 ## Revisit if
 
-Actions is turned on for the fork, or the gate's run time makes the ship loop the bottleneck. The temporary rule
-ends when `fork/gate-known-failures.json` has no entries: then delete the rule and the file.
+Actions is turned on for the fork, or the gate's run time makes the ship loop the bottleneck.

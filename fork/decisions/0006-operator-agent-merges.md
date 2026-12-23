@@ -31,8 +31,7 @@ other agent merges, and nobody asks Syn first.
   repository settings, tokens or permissions. The only exceptions are ones Syn has asked for. Nobody asks again in case
   the answer has changed.
 
-Where 0001 to 0005 say that windows-t3@kernel merges, that Syn decides, or that a person can let a red gate through, this
-replaces it.
+0001 to 0004 are edited to match. 0005 keeps only its Codex review.
 
 ## Consequences
 
@@ -44,8 +43,6 @@ replaces it.
 - `needs-decision` rows (0004) are for main-lead.
 - `humanApprovalFor` in `.github/ship-pr.json` is empty. A high-risk pull request still stops at "park" like every other
   tier, because no tier has merge authority.
-- The backup and automations runbooks still name Syn and windows-t3@kernel as owners of the Windows backup task. That
-  is who runs it, not who may merge.
 
 ## Revisit if
 
