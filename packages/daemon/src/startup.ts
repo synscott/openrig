@@ -1392,6 +1392,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter, monotonicNow: monotonicMs,
     readFile: (p: string) => fs.readFileSync(p, "utf-8"), resolveClaudeFragments });
+  // After the reconcile above, so a seat whose terminal is gone is already detached, and before the kernel boot below, the
+  // first thing in this process that can start a seat.
+  try {
+    const interrupted = startupOrchestrator.markInterruptedStartups();
+    if (interrupted.length) console.warn(`startup recovery: the daemon stopped while these seats were starting, so they need attention: ${interrupted.join(", ")}`);
+  } catch (err) {
+    console.warn(`startup recovery: failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  }
   const runtimeSettings = new ContextPackSettingsStore().resolveConfig();
   // #2456: the adapters' guidance writes check and keep OpenRig's record of each managed block.
   const guidanceBlockRecords = managedBlockRecords(db);
