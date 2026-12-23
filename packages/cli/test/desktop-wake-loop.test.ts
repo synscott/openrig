@@ -227,9 +227,9 @@ describe.skipIf(process.platform === "win32")("the skill's opt-in wake loop", ()
   }, 40_000);
 
   it("reports when checking stopped working, and exits non-zero, after an early success and failures to the deadline", async ({ expect, onTestFinished }) => {
-    const { runLoop, state } = await fixture(onTestFinished);
+    const { runLoop, state } = await fixture(onTestFinished, true);
     state.failListsAfter = 1; // one empty successful poll, then the daemon stops answering
-    const result = await runLoop(4);
+    const result = await runLoop(4); // exactly four polls, however slowly the CLI starts
     expect(result.code).not.toBe(0);
     expect(result.stdout).not.toContain("No new work");
     expect(result.stdout).toMatch(/Checking stopped working at \d{2}:\d{2}:\d{2}Z: every poll since then failed\./);

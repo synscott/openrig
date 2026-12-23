@@ -860,7 +860,7 @@ describe("SessionTransport", () => {
       seedCanonicalRig();
       const { tmux, callOrder } = draftPane();
       const transport = createTransport(tmux, { deliverOverDraft: () => true, sleep: async () => undefined, waitForIdlePollMs: 1 });
-      const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
+      const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 10_000 });
       expect(result).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
       expect(callOrder).toEqual([]);
     });
@@ -1605,7 +1605,7 @@ describe("SessionTransport", () => {
       waitForIdlePollMs: 1,
     });
 
-    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
+    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 10_000 });
 
     expect(result.ok).toBe(true);
     expect(result.sent).toBe(true);
@@ -1659,7 +1659,7 @@ describe("SessionTransport", () => {
       waitForIdlePollMs: 1,
     });
 
-    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
+    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 10_000 });
 
     expect(result.ok).toBe(true);
     expect(result.sent).toBe(true);
@@ -1765,7 +1765,7 @@ describe("SessionTransport", () => {
       waitForIdlePollMs: 1,
     });
 
-    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
+    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 10_000 });
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("target_needs_input");
@@ -2140,7 +2140,7 @@ describe("SessionTransport", () => {
     }
     const sendText = vi.fn(async () => ({ ok: true as const }));
     const transport = createTransport(mockTmux({ sendText }), { agentActivityStore, now: () => now, sleep: async () => undefined });
-    const result = await transport.send("dev-impl@my-rig", "follow-on work", { waitForIdleMs: 50 });
+    const result = await transport.send("dev-impl@my-rig", "follow-on work", { waitForIdleMs: 10_000 });
     expect(result).toMatchObject({ ok, activity: { state, rawEvent: newer } });
     expect(sendText).toHaveBeenCalledTimes(ok ? 1 : 0);
   });
@@ -2271,7 +2271,7 @@ describe("SessionTransport", () => {
       waitForIdlePollMs: 1,
     });
 
-    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
+    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 10_000 });
 
     expect(result.ok).toBe(true);
     expect(result.sent).toBe(true);
@@ -2346,7 +2346,7 @@ describe("SessionTransport", () => {
       waitForIdlePollMs: 1,
     });
 
-    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
+    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 10_000 });
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("target_needs_input");
@@ -2371,13 +2371,16 @@ describe("SessionTransport", () => {
       capturePaneContent: async () => "› idle\n\n  gpt-5.5 high · Context [████ ] · ~/code/projects/openrig",
       sendText: sendTextSpy,
     });
+    let waited = 0;
     const transport = createTransport(tmux, {
       agentActivityStore,
-      sleep: async () => undefined,
-      waitForIdlePollMs: 1,
+      // Time passes only while the wait sleeps, so it always reads the seat before it ends.
+      sleep: async (ms) => { waited += ms; },
+      monotonicNow: () => waited,
+      waitForIdlePollMs: 500,
     });
 
-    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
+    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 10_000 });
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("target_activity_unknown");

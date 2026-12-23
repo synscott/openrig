@@ -12,6 +12,7 @@ import { DaemonClient } from "../../cli/src/client.js";
 import { queueCommand } from "../../cli/src/commands/queue.js";
 import { runProgram } from "../../cli/src/cli-error.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { deadlineOnCue } from "./helpers/deadline-on-cue.js";
 
 vi.mock("../../cli/src/daemon-lifecycle.js", () => ({
   getDaemonStatus: async () => ({ state: "running", healthy: true, port: 12345 }),
@@ -52,6 +53,7 @@ function harness() {
   vi.spyOn(console, "log").mockImplementation((...args) => stdout.push(args.join(" ")));
   vi.spyOn(console, "error").mockImplementation((...args) => stderr.push(args.join(" ")));
   let beforeNextRequest: Promise<void> | undefined;
+  let heldDeadline: ReturnType<typeof deadlineOnCue> | undefined;
   let corruptNextResponse = false;
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = String(input);
@@ -70,6 +72,7 @@ function harness() {
       return corrupt ? new Response("{", { status: response.status }) : response;
     })();
     pending.push(server);
+    if (gate) heldDeadline?.start(); // the request is accepted: now its deadline may pass
     return new Promise<Response>((resolve, reject) => {
       const aborted = () => reject(init?.signal?.reason);
       if (init?.signal?.aborted) { aborted(); return; }
@@ -81,15 +84,18 @@ function harness() {
     stdout.length = 0;
     stderr.length = 0;
     process.exitCode = undefined;
+    // Only a held request is meant to pass its deadline; the others get one they never reach.
+    const timeoutMs = beforeNextRequest ? 40 : 10_000;
+    heldDeadline = beforeNextRequest ? deadlineOnCue(timeoutMs) : undefined;
     const program = new Command();
     program.addCommand(queueCommand({
       lifecycleDeps: {} as never,
       deliveryVerify: { timeoutMs: 0 },
-      clientFactory: () => new DaemonClient(endpoint ?? "http://queue.invalid", endpoint ? { fetchImpl: networkFetch, timeoutMs: 1500 } : { fetchImpl, timeoutMs: 40 }),
+      clientFactory: () => new DaemonClient(endpoint ?? "http://queue.invalid", endpoint ? { fetchImpl: networkFetch, timeoutMs: 1500 } : { fetchImpl, timeoutMs }),
     }));
     const code = await runProgram(program, ["node", "rig", "queue", ...args, ...(json ? ["--json"] : [])], {
       out: (line) => stdout.push(line), err: (line) => stderr.push(line), exit: () => {},
-    });
+    }).finally(() => heldDeadline?.release());
     if (json) expect(stdout).toHaveLength(1); // no pre-request receipt on machine stdout
     return { code: process.exitCode ?? code, data: json ? JSON.parse(stdout[0]!) : undefined, stdout: [...stdout], stderr: [...stderr] };
   }

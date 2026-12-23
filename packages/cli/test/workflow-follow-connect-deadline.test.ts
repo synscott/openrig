@@ -1,18 +1,24 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { followInstance } from "../src/commands/workflow-follow.js";
 import { DaemonClient } from "../src/client.js";
+import { deadlineOnCue } from "../../daemon/test/helpers/deadline-on-cue.js";
+
+afterEach(() => { vi.restoreAllMocks(); });
 
 it.each(["initial-stall", "retry-stall", "healthy-idle"] as const)(
   "bounds SSE header waits while preserving %s",
   async (mode) => {
     let streams = 0;
     let traces = 0;
+    let complete: (() => void) | undefined;
     const timers: ReturnType<typeof setTimeout>[] = [];
     const server = createServer((req, res) => {
       if (req.url === "/api/workflow/sse") {
         streams++;
+        // The deadline runs once this server has the request, and only where it stalls.
+        if (mode === "initial-stall" || (mode === "retry-stall" && streams > 1)) { started = performance.now(); deadline.start(); }
         if (mode === "initial-stall" || (mode === "retry-stall" && streams > 1)) {
           timers.push(setTimeout(() => {
             res.writeHead(200, { "content-type": "text/event-stream" });
@@ -23,7 +29,7 @@ it.each(["initial-stall", "retry-stall", "healthy-idle"] as const)(
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.flushHeaders();
         if (mode === "retry-stall") res.end();
-        else timers.push(setTimeout(() => res.end(`data: ${JSON.stringify({
+        else complete = () => timers.push(setTimeout(() => res.end(`data: ${JSON.stringify({
           type: "workflow.completed", instanceId: "instance",
         })}\n\n`), 300));
         return;
@@ -42,11 +48,18 @@ it.each(["initial-stall", "retry-stall", "healthy-idle"] as const)(
     const address = server.address() as AddressInfo;
     const out: string[] = [];
     const err: string[] = [];
-    const started = performance.now();
+    const deadline = deadlineOnCue(100);
+    // The healthy stream's headers are here: a deadline still armed would now cut it off before its event, 300 ms later.
+    const fetchImpl: typeof fetch = async (...args) => {
+      const response = await fetch(...args);
+      if (complete) { started = performance.now(); deadline.start(); complete(); }
+      return response;
+    };
+    let started = performance.now();
     try {
       const exit = await followInstance(new DaemonClient(`http://127.0.0.1:${address.port}`), "instance", {
         json: true, maxReconnects: 1, pollIntervalMs: 1, streamConnectTimeoutMs: 100,
-        io: { out: (line) => out.push(line), err: (line) => err.push(line), sleep: async () => {}, fetchImpl: fetch },
+        io: { out: (line) => out.push(line), err: (line) => err.push(line), sleep: async () => {}, fetchImpl },
       });
       expect(exit).toBe(0);
       const elapsed = performance.now() - started;

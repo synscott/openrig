@@ -5,6 +5,7 @@ import { doctorCommand, runDoctorChecks, readLiveSpecNodes, type DoctorDeps } fr
 import { DaemonClient } from "../src/client.js";
 import { resolveCmuxSettingsPath } from "../src/cmux-config.js";
 import type { NetworkInterfaceInfo } from "node:os";
+import { deadlineOnCue } from "../../daemon/test/helpers/deadline-on-cue.js";
 
 const CMUX_SETTINGS_PATH = resolveCmuxSettingsPath();
 
@@ -1005,6 +1006,7 @@ describe("doctor JSON HTTP deadlines", () => {
     const port = (server.address() as { port: number }).port;
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const priorExitCode = process.exitCode;
+    const deadline = deadlineOnCue(100);
     const program = new Command();
     program.addCommand(doctorCommand(makeDeps({ checkPort: async () => false, callerUid: 1002,
       ownerReportTimeoutMs: 100, fetch: (url, init) => globalThis.fetch(url, init),
@@ -1013,6 +1015,9 @@ describe("doctor JSON HTTP deadlines", () => {
     const task = program.parseAsync(["node", "rig", "doctor", "--json"]);
     let observationTimer: ReturnType<typeof setTimeout> | undefined;
     try {
+      // The deadline runs once the listener holds the request; it never runs for the one that answers.
+      await expect.poll(() => requests).toContain("/api/adapters/cmux/status");
+      if (held !== "healthy") deadline.start();
       const outcome = await Promise.race([task.then(() => "settled"), new Promise<string>(resolve => {
         observationTimer = setTimeout(() => resolve("still-waiting"), 1500);
       })]);
@@ -1028,6 +1033,7 @@ describe("doctor JSON HTTP deadlines", () => {
       expect(cmux.status).toBe(held === "healthy" ? "pass" : "warn");
     } finally {
       clearTimeout(observationTimer);
+      deadline.release();
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await Promise.allSettled([task]);

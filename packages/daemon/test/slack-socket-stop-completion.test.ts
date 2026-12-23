@@ -8,6 +8,7 @@ import { expect, it } from "vitest";
 import { InboundRouter, type SlackEvent } from "../src/domain/gateway/slack/inbound.js";
 import { SeenStore, DeadLetterStore } from "../src/domain/gateway/slack/state-store.js";
 import { startSocketInbound, type SocketInboundHandle } from "../src/domain/gateway/slack/socket-inbound.js";
+import { deadlineOnCue } from "./helpers/deadline-on-cue.js";
 
 async function completion(handle: SocketInboundHandle): Promise<string> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -129,6 +130,8 @@ it("abandons a native WebSocket whose upgrade never answers and opens a new one"
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   let handle: SocketInboundHandle | undefined;
+  // Each socket's open timeout runs once the server holds its upgrade.
+  const deadline = deadlineOnCue(200);
   try {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("missing fixture address");
@@ -147,10 +150,13 @@ it("abandons a native WebSocket whose upgrade never answers and opens a new one"
     await expect.poll(() => upgrades).toBe(1);
     expect(handle.status().state).toBe("connecting"); // the server holds the upgrade unanswered
     // The timeout abandons it and, after the first backoff, a second socket really dials.
+    deadline.start();
     await expect.poll(() => upgrades, { timeout: 3000 }).toBe(2);
+    deadline.start();
     await handle.done; // the second attempt times out too, ending the allowed attempts
     expect(handle.status()).toMatchObject({ generation: 2, state: "disconnected" });
   } finally {
+    deadline.release();
     handle?.stop();
     for (const socket of held) socket.destroy();
     server.closeAllConnections();
