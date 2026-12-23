@@ -25,7 +25,7 @@ windows-t3@kernel and Syn own it (fork/runbooks/automations.md). Each run does f
 **That checkout must stay on `main`.** The task runs the scripts from whatever the checkout holds, and it never pulls
 or builds them. Do your own work in a separate worktree (`git worktree add`), and never switch branches in that
 checkout. After `main` moves, run `git pull --ff-only` there. If the change touches the daemon's migrations, also run
-`npm run build -w packages/daemon`: without that build, the restore test fails at `migrations-known` (see below).
+`npm run build -w packages/work-rules && npm run build -w packages/daemon`: without that build, the restore test fails at `migrations-known` (see below).
 
 When a run fails, check these, in order:
 
@@ -72,7 +72,7 @@ integrity, that every migration in the backup is known to this checkout, and tha
 the restored copy. Exit 0 only if every step passed; the temporary home is removed unless `--keep`.
 
 A failure at `migrations-known` means the backup comes from newer code than this checkout: update the checkout first.
-It also fails there when this checkout's daemon isn't built (`npm run build -w packages/daemon`): without its
+It also fails there when this checkout's daemon isn't built (`npm run build -w packages/work-rules && npm run build -w packages/daemon`): without its
 migrations the restore is unproven, so it is never reported as a pass.
 
 ## A real restore
