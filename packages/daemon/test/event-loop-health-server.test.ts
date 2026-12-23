@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
@@ -183,12 +184,21 @@ describe("#4342 — /healthz eventLoop.recent", () => {
   });
 });
 
+/** Milliseconds on a clock that stops while this thread is runnable but the host gives it no CPU. A busy host then does not
+ *  read as a route starving the loop, while a route's own work, and anything it blocks on, still counts in full.
+ *  Where the kernel has no per-thread wait figure (not Linux) this is the plain monotonic clock. */
+function ownTimeMs(): number {
+  let waitedNs = 0;
+  try { waitedNs = Number(readFileSync("/proc/thread-self/schedstat", "utf8").split(" ")[1]); } catch { /* no figure */ }
+  return performance.now() - waitedNs / 1e6;
+}
+
 describe("OPR.0.4.3.21 — backend stress proof (the gate)", () => {
   it(
     "keeps /healthz within the proven responsiveness budget under topology route load, and captures route + event-loop evidence",
     async () => {
       const db = createFullTestDb();
-      const monitor = new EventLoopMonitor();
+      const monitor = new EventLoopMonitor({ now: ownTimeMs, monotonicNow: ownTimeMs });
       const routeTimingRecorder = new RouteTimingRecorder();
       const { app } = createTestApp(db, { eventLoopMonitor: monitor, routeTimingRecorder });
 
@@ -208,9 +218,9 @@ describe("OPR.0.4.3.21 — backend stress proof (the gate)", () => {
           load.push(app.request(`/api/rigs/${rigId}/nodes`));
           load.push(app.request("/api/ps"));
         }
-        const t0 = performance.now();
+        const t0 = ownTimeMs();
         const healthRes = await app.request("/healthz");
-        healthLatenciesMs.push(performance.now() - t0);
+        healthLatenciesMs.push(ownTimeMs() - t0);
         expect(healthRes.status).toBe(200);
         await Promise.all(load);
       }

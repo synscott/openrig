@@ -1139,12 +1139,12 @@ describe("the real hook process against the real routes", () => {
     const run = runHook(f, port, {}, started => { child = started; });
     cleanups.push(() => { release(); if (child.exitCode === null) child.kill("SIGKILL"); });
     await submitting;
-    const stoppedAt = Date.now();
+    const stoppedAt = performance.now();
     child.kill("SIGTERM");
     await stoppedOrRecorded(child);
     if (failure === "refused") release();
     expect(await run).toEqual({ stdout: "", code: 0 });
-    expect(Date.now() - stoppedAt).toBeLessThan(7500); // Existing 5s submit bound, no extra answer window.
+    expect(performance.now() - stoppedAt).toBeLessThan(7500); // Existing 5s submit bound, no extra answer window.
     expect(f.asks()).toHaveLength(0);
     expect(hookLog(child.pid!)).toContain(failure === "refused" ? "the submit was refused (503)" : "the daemon didn't answer the submit");
   });
@@ -1257,9 +1257,9 @@ describe("the real hook process against the real routes", () => {
 
   it("lost-response: an unreceived submit with no stored ask exits without creating or deciding anything", async () => {
     const f = fixture(), wire = await lostSubmit(f, "absent");
-    const started = Date.now();
+    const started = performance.now();
     expect(await runHook(f, wire.port, {})).toEqual({ stdout: "", code: 0 });
-    expect(Date.now() - started).toBeLessThan(7500);
+    expect(performance.now() - started).toBeLessThan(7500);
     expect(f.asks()).toHaveLength(0);
     expect(wire.submits()).toBe(1);
     expect(wire.withdrawals()).toBe(0);
@@ -1290,10 +1290,10 @@ describe("the real hook process against the real routes", () => {
 
   it("exits with no decision when its daemon can't be reached", async () => {
     const f = fixture();
-    const started = Date.now();
+    const started = performance.now();
     const { stdout, code } = await runHook(f, 9, {});
     expect({ stdout, code }).toEqual({ stdout: "", code: 0 });
-    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(performance.now() - started).toBeLessThan(10_000);
   });
 });
 
@@ -1302,12 +1302,12 @@ describe("the daemon stopping while the hook waits", () => {
     let stop!: () => void;
     const f = fixture({ decider: DECIDER, stopping: new Promise<void>((resolve) => { stop = resolve; }) });
     const askId = askIdOf(await f.submit());
-    const started = Date.now();
+    const started = performance.now();
     const waiting = f.readWaiting(askId, 20);
     await new Promise((resolve) => setTimeout(resolve, 100));
     stop();
     expect((await waiting).body).toMatchObject({ state: "pending" });
-    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(performance.now() - started).toBeLessThan(5_000);
   });
 });
 

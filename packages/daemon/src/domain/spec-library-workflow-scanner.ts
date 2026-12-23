@@ -385,6 +385,11 @@ function isUnderDir(childPath: string, parentDir: string): boolean {
 // re-parsed via the cache (which itself hashes the content and returns the prior
 // row when the hash matches).
 
+// Kernels stamp file times from a clock that advances once per timer tick, so a file written after `cached_at` can carry
+// a slightly earlier time: up to 10 ms at 100 Hz, and 7 ms measured on a 250 Hz WSL2 guest. 100 ms leaves room for late
+// ticks on a busy host. It costs only a content hash, for files last changed in the second before a scan.
+const FILE_TIME_LAG_MS = 100;
+
 export interface ScanWorkflowSpecFolderOpts {
   /** SQLite handle (used for direct lookups). */
   db: Database.Database;
@@ -461,7 +466,8 @@ export function scanWorkflowSpecFolder(
 
     // Timestamp check (OQ-3): ctime protects the stat-only skip when a
     // restored or copied file has an older mtime even though its content
-    // changed. Only the same timestamp second needs a content-hash check.
+    // changed. Only the same timestamp second, or the one before it within
+    // FILE_TIME_LAG_MS, needs a content-hash check.
     //
     // Compare at second-resolution because some filesystems (HFS+, FAT)
     // round mtime/ctime down to whole seconds while cached_at carries ms
@@ -478,12 +484,12 @@ export function scanWorkflowSpecFolder(
       const cachedAtSec = Math.floor(cachedAtMs / 1000);
       const changeSec = Math.floor(changeMs / 1000);
       if (Number.isFinite(cachedAtMs) && Number.isFinite(changeMs)) {
-        if (cachedAtSec > changeSec) {
+        if (Math.floor((cachedAtMs - FILE_TIME_LAG_MS) / 1000) > changeSec) {
           if (cachedAt.status === "valid") opts.onVerifiedSource?.(filePath, cachedAt.source_hash);
           result.skipped += 1;
           continue;
         }
-        if (cachedAtSec === changeSec) {
+        if (cachedAtSec >= changeSec) {
           // Consult the cache's existing content hash before treating the file
           // as unchanged. Hash the UTF-8 text exactly the way the cache
           // hashes it on write (not the raw bytes): for files that are not

@@ -136,9 +136,9 @@ describe("a seat's terminal on a registered machine", () => {
 
   it("settles at its bound when that machine answers the check but never the upgrade", async () => {
     useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
-    const started = Date.now();
+    const started = performance.now();
     const got = await openTerminal("/api/terminal/hang?host=open", [JSON.stringify({ type: "text", text: "queued" })]);
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     expect({ code: got.code, reason: got.reason, frames: got.frames }).toEqual({ code: 4503, reason: "unavailable", frames: [] });
     expect(elapsed).toBeGreaterThanOrEqual(900); // this primary bounds the upgrade at 1 s
     expect(elapsed).toBeLessThan(5_000);
@@ -178,10 +178,10 @@ describe("a seat's terminal on a registered machine", () => {
 
   it("settles the client promptly when the check passes but that machine's upgrade fails, keeping no upstream", async () => {
     useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
-    const started = Date.now();
+    const started = performance.now();
     const got = await openTerminal("/api/terminal/noupgrade?host=open", [JSON.stringify({ type: "text", text: "queued" })]);
     expect({ code: got.code, reason: got.reason, frames: got.frames }).toEqual({ code: 4503, reason: "unavailable", frames: [] });
-    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(performance.now() - started).toBeLessThan(5_000);
     expect(seen.filter((s) => s.path.startsWith("/api/terminal/noupgrade")).length).toBe(2); // the check, then the one upgrade
   });
 
