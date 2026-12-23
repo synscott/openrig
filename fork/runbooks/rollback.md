@@ -63,7 +63,8 @@ Pick the database:
 - **The restore test showed 0 pending, or the new build never started:** keep the live database.
 - **The new build applied migrations:** start the previous build against the live database first. Check
   `rig daemon status`, `rig ps --nodes -A --json` and a queue read. Restore the pre-switch backup only if the previous
-  build fails against the live database. A restore loses everything recorded since the backup, so it is Syn's decision.
+  build fails against the live database. A restore loses everything recorded since the backup, so back up the live
+  database first, and have a second seat agree.
   The drill didn't exercise this case: no migrations separate the two builds it used. The
   [0.8.4 rehearsal](upgrade-0.8.4.md#go-back) did, on a copy.
 
@@ -80,7 +81,7 @@ fork build. The fleet's tarballs were built this way, but nobody has tested a re
 - `rig daemon status` reports the daemon running on 7433.
 - The seat checks from the `openrig-upgrade` skill, step 9, pass across every rig (`-A`).
 
-Report the result, the build you are back on and the backup folder to windows-t3@kernel as a queue row.
+Report the result, the build you are back on and the backup folder to operator-agent@kernel as a queue row.
 
 ## Back to the npm release
 

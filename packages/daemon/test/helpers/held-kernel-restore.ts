@@ -13,6 +13,8 @@ import { migrate } from "../../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../src/db/all-migrations.js";
 
 export const name = "operator-agent@kernel";
+export const external = "remote-agent@kernel";
+export const released = "released-agent@kernel";
 export const token = "00000000-0000-4000-8000-000000001078";
 export const corrected = "00000000-0000-4000-8000-000000001079";
 
@@ -64,7 +66,7 @@ export function kernelRuntimeFixture(opts?: { at: "create" | "launch"; heldSeat?
 }
 
 /** A lost kernel whose automatic restore is held before tmux creates a session, or during runtime launch. */
-export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRuntimeFixture>[0]> & { sibling?: boolean; nonInterruptive?: boolean; automaticReject?: boolean }) {
+export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRuntimeFixture>[0]> & { sibling?: boolean; external?: boolean; released?: boolean; nonInterruptive?: boolean; automaticReject?: boolean }) {
   const db = createFullTestDb();
   // Including the seat delivery guard's tables, which the full test database leaves out.
   migrate(db, ALL_MIGRATIONS);
@@ -95,6 +97,22 @@ export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRunt
     db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
       .run(sibling.id, "[]", "[]", "[]", "claude-code");
   }
+  if (opts.external) {
+    // Joined with `rig attach`: its session keeps reading running, whatever happens to the terminal server.
+    const remote = rigRepo.addNode(rig.id, "remote.agent", { runtime: "claude-code", cwd: "/tmp", podId: "pod1078" });
+    sessionRegistry.updateBinding(remote.id, { attachmentType: "external_cli", externalSessionName: external });
+    sessionRegistry.registerClaimedSession(remote.id, external);
+  }
+  if (opts.released) {
+    const seat = rigRepo.addNode(rig.id, "released.agent", { runtime: "claude-code", cwd: "/tmp", podId: "pod1078" });
+    const session = sessionRegistry.registerClaimedSession(seat.id, released);
+    sessionRegistry.updateResumeToken(session.id, "claude_id", token, "scrape");
+    sessionRegistry.updateBinding(seat.id, { tmuxSession: released, tmuxPane: "%1080" });
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(seat.id, "[]", "[]", "[]", "claude-code");
+    live.add(released);
+    expect((await setup.rigLifecycleService.unclaimSession(released)).ok).toBe(true);
+  }
   const snapshot = snapshotCapture.captureSnapshot(rig.id, "manual");
   live.clear();
   const detachedAtStart = new Set((await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux }).reconcile(rig.id)).detachedSessionIds);
@@ -112,6 +130,9 @@ export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRunt
   });
   expect(tracker.getStatus().kernelState).toBe("booting");
   await atGate;
+  // The held restore reads no snapshot, so the next read is a manual up's: from it to that up's wait nothing else can run.
+  const snapshotRead = vi.spyOn(snapshotRepo, "getSnapshot");
+  const upWaits = () => vi.waitFor(() => expect(snapshotRead).toHaveBeenCalled(), { timeout: 10_000, interval: 5 });
 
   const post = (path: string, body: Record<string, unknown>) =>
     app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -142,7 +163,7 @@ export async function heldRestore(opts: NonNullable<Parameters<typeof kernelRunt
   };
   const reconcile = () => new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux }).reconcile(rig.id);
   const close = () => { release(); tracker.stop(); db.close(); };
-  return { db, tmux, rig, node, snapshot, adapter, eventBus, restoresCompleted: () => restoresCompleted, live, sessionRegistry, tracker, post, up, upWhileHeld, finish, close, bootAgain, reconcile,
+  return { db, tmux, rig, node, snapshot, adapter, eventBus, restoresCompleted: () => restoresCompleted, live, sessionRegistry, tracker, post, up, upWaits, upWhileHeld, finish, close, bootAgain, reconcile,
     automatic: () => automatic, snapshots: () =>
     (db.prepare("SELECT COUNT(*) AS n FROM snapshots").get() as { n: number }).n };
 }

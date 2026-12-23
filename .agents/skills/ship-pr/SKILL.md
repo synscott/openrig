@@ -1,12 +1,12 @@
 ---
 name: ship-pr
-description: "Use when taking a change to the synscott/openrig fork from a finished branch to ready-to-merge: choosing its risk tier, writing the pull request body, getting the local gate and a reviewer seat's review, running the ship-pr tick, and handing it to windows-t3@kernel to merge. Also at the start of each stage of work, for the skill to load, and after a merge, for friction and the running-version check. Not for upstream (mvschwarz/openrig): nothing goes there."
+description: "Use when taking a change to the synscott/openrig fork from a finished branch to ready-to-merge: choosing its risk tier, writing the pull request body, getting the local gate and a reviewer seat's review, running the ship-pr tick, and handing it to operator-agent@kernel to merge. Also at the start of each stage of work, for the skill to load, and after a merge, for friction and the running-version check. Not for upstream (mvschwarz/openrig): nothing goes there."
 ---
 
 # Ship a fork pull request
 
-Read `AGENTS.md` first. You never merge: the loop ends at ready-to-merge and a queue row to windows-t3@kernel, who
-merges as synscott. Merge rules: `.github/ship-pr.json` (changing it is high risk).
+Read `AGENTS.md` first. You never merge: the loop ends at ready-to-merge and a queue row to operator-agent@kernel,
+which merges as synscott (fork/decisions/0006). Merge rules: `.github/ship-pr.json` (changing it is high risk).
 
 ## Skills per stage
 
@@ -44,10 +44,15 @@ fleet's token research (2026-12-10), coordination was 27–62% of the busy seats
 ## 1. Risk tier
 
 - **high**: anything that leaves the fork; the upstream catch-up merge; merge rules (`.github/ship-pr.json`,
-  `fork/decisions/`); permissions, tokens, daemon auth; data migrations, destructive or hard-to-undo changes. Syn decides.
+  `fork/decisions/`); permissions, tokens, daemon auth; data migrations, destructive or hard-to-undo changes. Needs the
+  gate, a reviewer seat's review, an independent Codex review of the head, and a written way back under **Door**: how to
+  undo it, with a backup or a test on a copy where data is at risk (fork/decisions/0006).
 - **medium**: changes to OpenRig behaviour (daemon, CLI, TUI, migrations excepted above) or to an artery
   (`docs/as-built/arteries.md`). Needs the gate, a reviewer seat's review, and proof on the private harness.
-- **low**: docs, skills, tests and tooling that change no runtime behaviour. Needs the gate.
+  Daemon and CLI code, at any tier, also needs an independent Codex review of the head (fork/decisions/0005). The tick
+  doesn't check that one, so name its row in the hand-off.
+- **low**: docs, skills, tests and tooling that change no runtime behaviour. Needs the gate and a reviewer seat's review.
+  The tick doesn't check that review, so name the review row in the hand-off (fork/decisions/0006).
 
 Not high only for being AGENTS.md, the catalog, a skill, docs, tests or tooling. When unsure, take the higher tier.
 
@@ -60,10 +65,10 @@ scripts/gate-clean-env.sh 2>&1 | tee .autopilot/gate.log
 Run it on the exact commit you will ship (clean tree; see `AGENTS.md`). It runs under a hard memory cap
 (`scripts/run-capped.sh`, `16G`): a run that ends in `run-capped: MEMORY CAP HIT` (exit 137) is a leak to find and
 report, never a flake to rerun. Narrow runs go under a cap too:
-`scripts/run-capped.sh 8G <command>` (exact commands in `AGENTS.md`, "Verify"). Push only after the gate. Keep the log at
-`.autopilot/gate.log`: the state script reads it. A failure is fixed, or shown to fail the same way on `main` and
-reported; never called green. While `fork/gate-known-failures.json` has entries the gate is red on this host; see the
-temporary rule in fork/decisions/0002.
+`scripts/run-capped.sh 8G <command>` (exact commands in `AGENTS.md`, "Verify").
+Push only after the gate, and before you hand the gate lane to the next seat: the pre-push typecheck would load its gate.
+Keep the log at `.autopilot/gate.log`: the state script reads it. A failure gets fixed, also when it fails the same way on
+`main`; it is never called green or merged red (fork/decisions/0006).
 
 ### Scenario preview (daemon or CLI code)
 
@@ -115,11 +120,11 @@ Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
   preview for daemon or CLI code (step 2), and for medium/high
   the private-harness proof (the `control-openrig` skill; stub scenarios for arteries).
 - **Risk tier** and why.
-- **Review**: filled in by the reviewer seat (medium/high).
+- **Review**: filled in by the reviewer seat.
 - **System recap**: two or three sentences on how the system now behaves.
 - **Skills used**: the skills you loaded for this change, by name.
 
-## 4. Review (medium and high)
+## 4. Review (every tier)
 
 Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
 --tags review,ship-pr --summary "Review PR #<n> at <head sha>" --body-file <file>`). Keep that row's id: the check
@@ -131,7 +136,8 @@ through. A missing skill is friction (area `practice`, the `friction-log` skill)
 The reviewer is not the author, writes findings into the pull request's Review section, and scrutinizes every changed
 test expectation. A review is bound to the commit it read:
 
-- **Passes:** `rig queue tag <row> --add reviewed:<full head sha>`, then
+- **Passes:** tag the row before you close it; the check ignores a tag added later.
+  `rig queue tag <row> --add reviewed:<full head sha>`, then
   `rig queue update <row> --state done --closure-reason no-follow-on`. Only that counts as a passed review, and only
   when the row's transition log shows the reviewer (the row's destination, who closed it) added the tag before
   closing. A tag the author adds never counts.
@@ -155,12 +161,10 @@ GitHub, where there are none (Actions is off), and a low-risk pull request would
 | Step | Do |
 |---|---|
 | `wait` | a check is pending: the gate verdict is missing or for another commit (run the gate on the head); the review is open or of an older head (wait, or ask for a re-review); or GitHub hasn't computed mergeability (tick again) |
-| `wait`, gate check says "known failures only" | the gate is red only in `fork/gate-known-failures.json` tests: if nothing else is pending, go to 6 and say "gate red, known failures only" with the list. Never call it green |
 | `fix-ci` | the gate failed, or the review was denied, canceled or superseded: fix it or ask for a new review |
 | `wait-for-review` | ask for the review (step 4) |
 | `address-review`, `fix-conflicts`, `update-branch` | do it with git and `gh`, push, gate again |
 | `park`, reason starts "Ready; agent has no merge authority" | **ready-to-merge**: go to 6 |
-| `park`, "Risk tier high needs human approval" | ready for Syn: go to 6 and say it needs Syn |
 | `stop` | closed without merging: report and stop |
 
 `.github/ship-pr.json` gives no tier merge authority, so a fully green pull request ends at that `park`. The setup pull
@@ -168,9 +172,15 @@ request proved this with a dry run through every tier.
 
 ## 6. Hand it over
 
-`rig queue create --destination windows-t3@kernel --tags ship-pr,ready-to-merge --summary "Ready to merge: PR #<n>
-(<tier>)" --body-file <file>`. The body is the ship summary: link, tier, head SHA, gate verdict, review row and
-outcome, anything unresolved, and for high "needs Syn". Then close or hand back your own row.
+`rig queue create --destination operator-agent@kernel --tags ship-pr,ready-to-merge --summary "Ready to merge: PR #<n>
+(<tier>)" --body-file <file>`. The body is the ship summary: link, tier, head SHA, gate verdict, anything unresolved, and:
+
+- **every tier:** the seat review's row and outcome;
+- **daemon or CLI code at any tier, and everything at high:** the Codex review's row and outcome;
+- **high:** the way back.
+
+operator-agent checks these before it merges, because the tick doesn't check them all (fork/decisions/0006). A red gate
+isn't handed over: find the cause and fix it. Then close or hand back your own row.
 
 ## 7. After the merge
 
