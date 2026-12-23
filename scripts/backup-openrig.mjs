@@ -5,7 +5,7 @@
 //
 // Writes <dir>/openrig-<UTC stamp>/ holding:
 //   openrig.sqlite   the daemon database, copied with SQLite's online backup API (safe while the daemon writes)
-//   files.tar.gz     the rest of the home, minus what EXCLUDED lists
+//   files.tar.gz     the rest of the home, minus what EXCLUDED lists and folders marked as caches (CACHEDIR.TAG)
 //   manifest.json    what was copied, sizes and SHA-256s; scripts/restore-test.mjs checks a backup against it
 // Never overwrites: a backup folder that already exists is refused. Fails closed: if the finished archive still lists
 // an entry under a credential path or named like a credential file (an exclusion that didn't match), it deletes the
@@ -79,7 +79,9 @@ export async function backupOpenRig({ home, target, includeSecrets = false, incl
   // Top-level paths are anchored (./backups); credential names are not, so they match at any depth.
   const excluded = [...EXCLUDED, ...(includeTranscripts ? [] : TRANSCRIPT_PATHS)];
   const patterns = includeSecrets ? [] : [...SECRET_PATHS, ...SECRET_PATTERNS];
-  const tar = spawnSync("tar", ["-czf", join(partial, "files.tar.gz"), "-C", home,
+  // --exclude-caches-all skips folders that build tools mark with a CACHEDIR.TAG (Cargo's target/, for one): they can
+  // be built again, and one seat's checkout inside the home can hold many gigabytes of them.
+  const tar = spawnSync("tar", ["-czf", join(partial, "files.tar.gz"), "--exclude-caches-all", "-C", home,
     ...excluded.map((entry) => `--exclude=./${entry}`), ...patterns.map((pattern) => `--exclude=${pattern}`), "."], { encoding: "utf8" });
   // GNU tar exits 1 when a file changed while it was read: expected on a live home, and recorded.
   if (tar.status !== 0 && tar.status !== 1) throw new Error(`tar failed (${tar.status}): ${tar.stderr.trim()}`);
@@ -96,7 +98,7 @@ export async function backupOpenRig({ home, target, includeSecrets = false, incl
     file, bytes: statSync(join(partial, file)).size, sha256: sha256(join(partial, file)),
   }));
   const manifest = {
-    kind: "openrig-home-backup", version: 1, createdAt: now.toISOString(), home, excluded, excludedAnyDepth: patterns,
+    kind: "openrig-home-backup", version: 1, createdAt: now.toISOString(), home, excluded, excludedAnyDepth: patterns, taggedCachesExcluded: true,
     secretsIncluded: includeSecrets, transcriptsIncluded: includeTranscripts, filesChangedWhileReading: tar.status === 1, files,
   };
   writeFileSync(join(partial, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);

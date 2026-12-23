@@ -43,7 +43,8 @@ When a run fails, check these, in order:
 node scripts/backup-openrig.mjs --target <target>
 ```
 
-- Safe while the daemon runs: the database is copied with SQLite's online backup API, then integrity-checked.
+- Safe while the daemon runs: the database is copied with SQLite's online backup API in one step, then
+  integrity-checked. A copy in several steps starts over at every write in between, and on a busy daemon never finishes.
 - Writes `<target>/openrig-<UTC stamp>/`: `openrig.sqlite`, `files.tar.gz` and `manifest.json` (sizes and SHA-256s).
   It never overwrites an existing backup folder.
 - Leaves out old backups, logs and runtime sockets, and **credentials** at any depth (`secrets/`, `private/`,
@@ -54,6 +55,8 @@ node scripts/backup-openrig.mjs --target <target>
 - **Fails closed:** if the finished archive still lists an entry under a credential path or named like a credential
   file, it deletes the partial backup and exits 1. It knows credentials by name only: add a new credential file to
   `SECRET_PATHS` in `scripts/backup-openrig.mjs`.
+- Leaves out folders that build tools mark as caches with a `CACHEDIR.TAG` file, such as Cargo's `target/`. After a
+  restore, build those again.
 - Leaves out `transcripts/` (raw terminal logs: anything pasted into a seat's terminal is in them) unless
   `--include-transcripts`. **Still copied:** `shared-docs/`, `state/`, `refocus/` and `workspace/`, which hold seat
   session content, notes and reports, and whatever a seat wrote there. They are what a restore needs, and they leave

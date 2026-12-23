@@ -155,6 +155,22 @@ test("an unfinished backup at the same name is refused and left as it was", asyn
   assert.ok(!existsSync(join(target, "openrig-20261209T060000Z")));
 });
 
+test("a folder marked as a build cache is left out, and its neighbours are kept", async (t) => {
+  const { home, target } = fixture(t);
+  const repo = join(home, "seat", "repo");
+  mkdirSync(join(repo, "target", "debug"), { recursive: true });
+  writeFileSync(join(repo, "target", "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n");
+  writeFileSync(join(repo, "target", "debug", "binary"), "built\n");
+  writeFileSync(join(repo, "main.rs"), "kept\n");
+  mkdirSync(join(home, "plain", "target"), { recursive: true });
+  writeFileSync(join(home, "plain", "target", "notes.md"), "kept\n");
+  const { folder } = await backupOpenRig({ home, target });
+  const entries = spawnSync("tar", ["-tzf", join(folder, "files.tar.gz")], { encoding: "utf8" }).stdout.split("\n");
+  assert.ok(entries.includes("./seat/repo/main.rs"));
+  assert.ok(entries.includes("./plain/target/notes.md"), "a folder called target without the mark is kept");
+  assert.ok(!entries.some((entry) => entry.startsWith("./seat/repo/target")), "the marked folder is left out");
+});
+
 test("a backup finishes while the database is written without a break", async (t) => {
   const { home, target } = fixture(t);
   const db = new DatabaseSync(join(home, "openrig.sqlite"));
