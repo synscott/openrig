@@ -46,7 +46,7 @@ const BRIDGE_SCRIPT = resolve(
 const APPEND_MARKER = "Operator-configured post-compaction restore instruction";
 
 function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0,
-  eventIdentity: { session_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
+  eventIdentity: { session_id?: string; agent_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
   const fixtureRoot = dirname(openrigHome);
   const transcript = join(fixtureRoot, "transcript.jsonl");
   if (withTranscript) writeFileSync(transcript, `${JSON.stringify({
@@ -514,6 +514,23 @@ whenReleased(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir
     writeFileSync(releaseFile(), "go");
     await vi.waitFor(() => expect(existsSync(resultPath)).toBe(true), { timeout: 15_000, interval: 100 });
     expect(bridgeContext({ hook_event_name: "UserPromptSubmit" })).toContain(join(tmpDir, "packets", "late-packet"));
+  });
+
+  // A subagent shares the seat's session and environment; only agent_id tells its events apart.
+  it("a subagent's compaction builds no packet for the seat and doesn't use up the seat's offer", () => {
+    const own = runHook(openrigHome, true, {}, undefined, 0, { agent_id: "agent-1" });
+    expect([own.status, own.stdout, own.stderr]).toEqual([0, "", ""]);
+    expect(existsSync(pendingDir())).toBe(false);
+
+    runHook(openrigHome, true);
+    const before = readFileSync(markerFile(), "utf8");
+    for (const hook_event_name of ["PostCompact", "SessionStart", "UserPromptSubmit"]) {
+      const run = runBridge(openrigHome, { hook_event_name, agent_id: "agent-1" });
+      expect([run.status, run.stdout, run.stderr]).toEqual([0, "", ""]);
+    }
+    expect(readFileSync(markerFile(), "utf8")).toBe(before);
+    expect(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout).toBe("");
+    expect(bridgeContext({ hook_event_name: "SessionStart" })).toContain("OpenRig compaction restore packet is available");
   });
 
   it("one compaction doesn't count for the next one's packet", () => {

@@ -72,6 +72,20 @@ const stateFileFor = (stateDir: string, key: string) => join(stateDir, `${SEAT_K
 const SENTINEL = (stateDir: string) => join(stateDir, `${SEAT_KEY}#no-identity-sentinel.json`);
 
 describe("refocus occupant-generation baseline", () => {
+  it("a subagent's compaction or prompt leaves the seat's refocus state alone", () => {
+    const { home, stateDir } = makeHome();
+    const transcript = writeTranscript(100);
+    runHook(home, { session_id: "seat-session", transcript_path: transcript });
+    const state = readFileSync(stateFileFor(stateDir, "seat-session"), "utf8");
+    writeTranscript(5 * THRESHOLD);
+    for (const event of ["PostCompact", "UserPromptSubmit"]) {
+      const run = runHook(home, { session_id: "seat-session", transcript_path: transcript, agent_id: "agent-1" }, event);
+      expect([run.status, run.stdout]).toEqual([0, ""]);
+    }
+    expect(readFileSync(stateFileFor(stateDir, "seat-session"), "utf8")).toBe(state);
+    expect(fired(runHook(home, { session_id: "seat-session", transcript_path: transcript }))).toBe(true);
+  });
+
   it("a fresh occupant measures from its own baseline and never inherits the prior occupant's lastBytes (legacy bytes preserved)", () => {
     const { home, stateDir } = makeHome();
     const legacy = join(stateDir, `${SEAT_KEY}.json`);
