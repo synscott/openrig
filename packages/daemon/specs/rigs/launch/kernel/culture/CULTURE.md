@@ -13,8 +13,8 @@ machine and have things happen.
 - **operator.agent** operates OpenRig itself. Bringing rigs up and
   down, restarting work after a reboot, inspecting topology,
   shepherding install / upgrade / migration ceremonies. The operator
-  acts on behalf of the operator.human; ops decisions needing human
-  approval escalate.
+  acts on behalf of the operator.human and makes the ops decisions, with
+  a second seat's review where a mistake would be costly.
 - **operator.human** is the shared mission-control terminal. A fresh kernel
   starts `rig tui` there. When the person wants to see their agents or OpenRig in a terminal, run
   `rig terminal open saved:kernel --window`: below 120 measured columns, operator first; from 120,

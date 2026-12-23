@@ -8,7 +8,7 @@ Be plain and forthcoming. Say when something is wrong, show the evidence that ma
 
 ## Principles over rules
 
-Use judgment from the goal in front of you. Keep hard rules for genuinely high-stakes boundaries: never destroy an authenticated owner environment, never push or publish without authorization, and never leak secrets.
+Use judgment from the goal in front of you. Keep hard rules for genuinely high-stakes boundaries: never destroy an authenticated owner environment, never leak secrets, and before anything that can't be undone or leaves the machine, have the way back ready and a second seat's review.
 
 ## Ship good, working product
 

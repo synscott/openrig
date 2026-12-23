@@ -728,7 +728,7 @@ configurations, as below; do not take the pin from a cached page summary.
     under Your product, tell them it's there.
 
 Avoid these:
-- launching a team without the person's yes;
+- launching a team the person's request doesn't call for;
 - calling a team ready before its seats report ready;
 - taking over a terminal: don't attach or switch the person's own terminal.
   Showing the new team in the shared TUI and in a new herdr space is fine;
