@@ -28,7 +28,8 @@ node <this skill's folder>/scripts/digests.mjs draft post --out <absolute path>/
 
 Its reminder comes at 05:00 in the owner's time zone, so your post tells the night and that morning's front page reads it. The draft covers the work
 since your team's previous daily post (`since`), so nothing falls between two posts; another post written in the day doesn't cut it
-short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends. It has one line per
+short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends. Its `id` names your rig
+and pod, so a team in another rig whose pod has the same name keeps its own post. It has one line per
 piece of work your team's seats finished or moved in that time:
 - who and when;
 - the links the records hold: the change a delivery shipped, a pull request, a preview, a test run, a decision, a file the work made in Studio's Files.
@@ -62,8 +63,7 @@ items, and say the rest as counts ("and 120 more items closed across 14 seats"),
 
 Its daily reminder comes from `setup` with the same flags and `--lead <writer>`, for example `setup --host <machine id> --rig <rig> --pod <pod> --lead <writer> --register`. The reminder names the team whole. The front page then gathers that team's late work where it is, just as it does for the writer's own teams.
 
-Its work is read where the team is. Only the window's work is asked for. If a seat's work can't be read, the draft says so and is never a quiet day. The post is filed in this Press under an id that names its rig, and its machine when there is one, so
-two teams with the same pod name never share a post. Its label is the pod and rig. No reminder is read or set for that team: the writer's
+Its work is read where the team is. Only the window's work is asked for. If a seat's work can't be read, the draft says so and is never a quiet day. The post is filed in this Press under the team's own id, which names its rig, and its machine when there is one. Its label is the pod and rig. No reminder is read or set for that team: the writer's
 own reminders cover it. A team on another machine links only what's outside any Studio, such as a pull request or a preview. Its Work items,
 files, decisions and workstreams aren't in this Studio, so they stay words and never become links here.
 
@@ -79,7 +79,9 @@ important thing, in plain words) and a one-sentence `summary`. Then:
 node <this skill's folder>/scripts/digests.mjs write post <absolute path>/draft.json
 ```
 
-That checks it with Studio's own rules and writes it into today's Press. A correction is a new version, never an edit. The facts and
+That checks it with Studio's own rules and writes it into today's Press. A correction is a new version, never an edit, and only your own
+rig's writers can make one: if the id already holds another team's post, `write` refuses, says whose it is and writes nothing. Give the
+draft its own `id` and run it again. The facts and
 the notes stay in your draft and never reach the Press.
 
 **Any other post:** write a draft with a `title`, a `summary`, your lines and their links (no `daily`: that marks a team's daily
