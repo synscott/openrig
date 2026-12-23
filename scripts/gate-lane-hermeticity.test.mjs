@@ -30,7 +30,8 @@ function git(root, ...args) {
 function makeRepo(t, { lockEntries = true, dependencyRoot = "exact" } = {}) {
   const root = tempDir(t, "gate-hermeticity-");
   write(join(root, ".gitignore"), "node_modules/\npackages/cli/daemon/\n");
-  write(join(root, "package.json"), '{"private":true}\n');
+  write(join(root, "package.json"), '{"private":true,"workspaces":["packages/cli"]}\n');
+  write(join(root, "packages/cli/package.json"), '{"name":"@openrig/cli"}\n');
   write(join(root, "packages/cli/index.js"), "export {};\n");
   write(join(root, "packages/other/index.js"), "export {};\n");
   const packages = lockEntries
@@ -162,6 +163,35 @@ test("dependency root: a workspace replaced by its published copy refuses even w
   const root = makeRepo(t);
   addPublished(t, root, "@openrig/cli", { dropLocalRecord: true });
   assertHermeticRefusal(await runGate(root), /@openrig\/cli has no lock-derived workspace target/i);
+});
+
+/** Rewrites the fixture's lock entries, commits it, and puts a copy of the CLI where its workspace link was. */
+function copyWorkspace(root, editLock) {
+  const lockPath = join(root, "package-lock.json");
+  const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+  editLock(lock.packages);
+  write(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  const installed = join(root, "node_modules/@openrig/cli");
+  rmSync(installed, { recursive: true, force: true });
+  write(join(installed, "package.json"), '{"name":"@openrig/cli"}');
+  git(root, "commit", "-qam", "copied workspace");
+}
+
+test("dependency root: a workspace copy with no link in the lock refuses", async (t) => {
+  const root = makeRepo(t);
+  addPublished(t, root, "@openrig/studio"); // another entry, so the lock isn't empty
+  copyWorkspace(root, (packages) => { delete packages["node_modules/@openrig/cli"]; });
+  assertHermeticRefusal(await runGate(root), /@openrig\/cli[^\n]*packages\/cli/);
+});
+
+test("dependency root: a workspace the lock links to another folder refuses", async (t) => {
+  const root = makeRepo(t, { dependencyRoot: "swapped" });
+  const lockPath = join(root, "package-lock.json");
+  const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+  lock.packages["node_modules/@openrig/cli"].resolved = "packages/other";
+  write(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  git(root, "commit", "-qam", "lock follows the swap");
+  assertHermeticRefusal(await runGate(root), /@openrig\/cli[^\n]*packages\/cli/);
 });
 
 test("dependency root: a published @openrig package linked to another tree refuses", async (t) => {

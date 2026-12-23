@@ -10,13 +10,21 @@ function inside(parent, child) {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+function readManifest(dir) {
+  try {
+    return JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+  } catch (error) {
+    fail(`cannot read ${join(dir, "package.json")}: ${error?.message ?? error}`);
+  }
+}
+
 /** The @openrig packages this repository takes from npm. Every other one is a workspace here. The list is fixed: a
  *  lockfile that lost a workspace's record must not let that workspace's published copy through. */
 const PUBLISHED = new Set(["@openrig/studio", "@openrig/studio-apps"]);
 
 /**
- * Verify that this worktree owns the dependency root and every lock-derived
- * @openrig workspace link. The check reports only; it never repairs.
+ * Verify that this worktree owns the dependency root, every workspace link it
+ * declares, and every lock-derived @openrig link. The check reports only; it never repairs.
  */
 export function checkDependencyRoot(repoRoot, { log = console.log } = {}) {
   const root = realpathSync(repoRoot);
@@ -49,6 +57,13 @@ export function checkDependencyRoot(repoRoot, { log = console.log } = {}) {
   const packagesRoot = realpathSync(join(root, "packages"));
   const pairs = [];
   const failures = [];
+  // The workspaces the repository declares, not the ones the lockfile happens to record: each must be linked to its own
+  // folder. The loop below then checks that the installed link really goes there.
+  for (const dir of readManifest(root).workspaces ?? []) {
+    const { name } = readManifest(join(root, dir));
+    const recorded = lock.packages[`node_modules/${name}`];
+    if (recorded?.link !== true || recorded.resolved !== dir) failures.push(`${name} isn't linked to its workspace ${dir} in package-lock.json`);
+  }
   for (const [linkPath, metadata] of entries) {
     const name = linkPath.slice("node_modules/".length);
     if (PUBLISHED.has(name) && metadata?.link !== true && metadata?.integrity) {
