@@ -52,6 +52,13 @@ describe.skipIf(!nativeAvailable)("a tmux server taken away and brought back", {
   const native = (socket: string, args: string[]) =>
     execFileSync("tmux", ["-S", socket, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, TMUX: "", TMUX_PANE: "" } }).trim();
+  // kill-server returns while the server is still shutting down, and a client that connects then fails with "server exited
+  // unexpectedly", which says nothing about the server. The loss is probed only once the server's process has ended.
+  const killServer = async (socket: string) => {
+    const pid = Number(native(socket, ["display-message", "-p", "#{pid}"]));
+    native(socket, ["kill-server"]);
+    await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, `tmux server ${pid} is still running`);
+  };
   const startServer = (socket: string, session: string) =>
     native(socket, ["-f", "/dev/null", "new-session", "-d", "-s", session, "sleep 600"]);
 
@@ -111,7 +118,7 @@ describe.skipIf(!nativeAvailable)("a tmux server taken away and brought back", {
     expect(await keptAdapter.probeSession("other@fixture")).toEqual({ state: "present" });
     expect(reach.snapshot().state).toBe("ok");
 
-    native(lost, ["kill-server"]); // the loss: the test's own act on its own server
+    await killServer(lost); // the loss: the test's own act on its own server
     const probe = await lostAdapter.probeSession("worker@fixture");
     expect(probe.state).toBe("transport_unavailable"); // existence not determined, never "absent"
     expect(changes.map(c => c.type)).toEqual(["tmux.server_gone"]);

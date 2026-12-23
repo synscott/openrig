@@ -2,6 +2,7 @@ import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { startupRevision } from "../src/routes/startup.js";
 import { defaultProbeRuntimes } from "../src/domain/kernel-boot.js";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -82,6 +83,17 @@ describe("startup consent and effect boundary", () => {
     const response = await post(rig.id, startupRevision(db, node));
     expect(await response.json()).toMatchObject({ ok: false, code: "unverified" });
     expect(launch).not.toHaveBeenCalled();
+  });
+  it.each(["resume", "start", "fresh"])("starts nothing on %s when the tmux server exits during the probe", async (action) => {
+    const { rig, node } = seat();
+    const adapter = new TmuxAdapter(async () => { throw new Error("server exited unexpectedly"); });
+    setup.tmuxAdapter.probeSession = (name) => adapter.probeSession(name);
+    const launch = vi.spyOn(SeatLifecycleService.prototype, "launchFresh");
+    const response = await post(rig.id, startupRevision(db, node), action);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, code: "unverified" });
+    expect(launch).not.toHaveBeenCalled();
+    expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
   });
   it("checks provider prerequisite before fresh and keeps stored model/history", async () => {
     const { rig, node, session } = seat();
