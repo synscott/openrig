@@ -22,6 +22,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
@@ -146,10 +147,16 @@ interface WorldOptions {
     | { startedAt: "changesAfterPathRead" | "sameAfterPathRead"; osPath: string };
   /** Building the restart command throws (before anything is stopped). */
   buildThrows?: boolean;
+  /** The conversation the running Claude's own session file names, read through the real resume-metadata refresher. */
+  liveConversation?: string;
 }
 
 const dbs: Database.Database[] = [];
-afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const db of dbs.splice(0)) db.close();
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 function shellRow(pid: number, tpgid: number): NativeProcessRow {
   return { pid, ppid: 1, pgid: pid, tpgid, executableName: "bash", command: "-bash", startedAt: LSTART };
@@ -246,8 +253,9 @@ function world(options: WorldOptions = {}) {
     // The first replacement is pid 300 at LATER; each later one is a new process.
     const pid = 300 + 10 * relaunches, startedAt = relaunches === 0 ? LATER : LATER_STARTS[relaunches - 1]!;
     relaunches++;
-    const replacement = { ...asRunningFile(shape === "shell_backed" ? claudeRow(pid, 100, ["--resume", TOKEN, ...runningOptions], startedAt)
-      : claudeRow(pid, 1, ["--resume", TOKEN, ...runningOptions], startedAt)), ...(options.replacementExecutable ? { executablePath: options.replacementExecutable } : {}) };
+    const resumed = builds.at(-1)?.resumeToken ?? TOKEN;
+    const replacement = { ...asRunningFile(shape === "shell_backed" ? claudeRow(pid, 100, ["--resume", resumed, ...runningOptions], startedAt)
+      : claudeRow(pid, 1, ["--resume", resumed, ...runningOptions], startedAt)), ...(options.replacementExecutable ? { executablePath: options.replacementExecutable } : {}) };
     rows = [...(shape === "shell_backed" ? [shellRow(100, pid)] : []), replacement, ...siblingRows];
     relaunched = true;
     paneCommand = "claude";
@@ -420,7 +428,19 @@ function world(options: WorldOptions = {}) {
     authReference: () => ({ label: authLabel, kind: "subscription_token", tokenFile: authFile }),
   };
 
+  let resumeMetadataRefresher: ResumeMetadataRefresher | undefined;
+  if (options.liveConversation) {
+    const configDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "restart-live-conversation-"));
+    tempDirs.push(configDir);
+    const file = nodePath.join(configDir, "sessions", `${top}.json`);
+    fs.mkdirSync(nodePath.dirname(file));
+    fs.writeFileSync(file, JSON.stringify({ sessionId: options.liveConversation }));
+    fs.utimesSync(file, new Date("2026-10-14T00:00:00Z"), new Date("2026-10-14T00:00:00Z"));
+    resumeMetadataRefresher = new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter: tmux, claudeConfigDir: configDir, listClaudeProcesses: async () => rows });
+  }
+
   const service = new SeatLifecycleService({
+    resumeMetadataRefresher,
     db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
     runtimeAdapters: { "claude-code": claude as never },
     listProcesses: () => {
@@ -1452,6 +1472,18 @@ describe("rig seat restart --keep-conversation, Claude: the hook and identity fe
     expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete",
       remainingStep: expect.stringMatching(/Until OpenRig next launches Claude in this seat.*isn't recorded.*process-table read.*Relaunching the seat through OpenRig lifts it\./) });
     expect(new SessionRegistry(w.db).launchFence(w.node.id)).toMatchObject({ state: "pending", process: null });
+  });
+});
+
+describe("rig seat restart --keep-conversation, Claude: a /clear whose hook never arrived", () => {
+  it.each(["shell_backed", "direct_native"] as const)("plans and resumes the conversation Claude is in now, not the stored one (%s)", async (shape) => {
+    const w = world({ shape, liveConversation: ROTATED });
+    w.sessionRegistry.recordHookSessionIdentity(w.session.id, "claude_id", TOKEN, { source: "startup", currentGeneration: true });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true, conversation: { requested: ROTATED, proof: "rotation" } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", conversation: { requested: ROTATED } });
+    expect(w.builds.map((build) => build.resumeToken)).toEqual([ROTATED]);
+    expect(w.stored()).toBe(ROTATED);
   });
 });
 

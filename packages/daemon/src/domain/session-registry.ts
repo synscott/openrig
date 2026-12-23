@@ -1019,6 +1019,46 @@ export class SessionRegistry {
     })();
   }
 
+  /** The conversation this row stores, and the process its launch recorded as the seat's Claude. */
+  claudeConversationState(sessionId: string): { token: string | null; process: ClaudeLaunchedProcess | null } {
+    const row = this.db.prepare("SELECT resume_token, resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+      { resume_token: string | null; resume_launch_process: string | null } | undefined;
+    const process = launchedProcess(row?.resume_launch_process);
+    return { token: row?.resume_token?.trim() || null, process: process ? { pid: process.pid, startedAt: process.startedAt } : null };
+  }
+
+  /** Record the conversation the seat's own Claude was read to be in now, for a `/clear` whose hook never arrived. It is
+   *  that Claude's own report, so it is written as its hook would have been, rotation included.
+   *
+   *  Only the seat's own process counts: the one its launch recorded or, for a row whose launch recorded none, one whose
+   *  argv (`startedOn`) names the stored conversation. An operator's token is kept, and so is anything recorded since
+   *  `storedToken` was read. Returns whether it was written. */
+  recordOwnClaudeConversation(sessionId: string, storedToken: string | null,
+    live: { token: string; process: ClaudeLaunchedProcess; startedOn: string | null }): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.prepare("SELECT node_id, resume_provenance FROM sessions WHERE id = ?").get(sessionId) as
+        { node_id: string; resume_provenance: string | null } | undefined;
+      if (!row || row.resume_provenance === "operator" || this.claudeConversationState(sessionId).token !== storedToken) return false;
+      if (this.launchFence(row.node_id)?.state === "pending" || this.isForkClaimingHeldToken(sessionId, "claude_id", live.token)) return false;
+      if (storedToken && live.startedOn === storedToken) this.recordFreshLaunchConversation(sessionId, storedToken, live.process);
+      const own = this.claudeConversationState(sessionId).process;
+      if (own?.pid !== live.process.pid || own.startedAt !== live.process.startedAt) return false;
+      // The launch's first hook has nothing left to tell: its process is known, and so is where it went.
+      this.db.prepare("UPDATE sessions SET resume_launch_token = NULL WHERE id = ?").run(sessionId);
+      return this.recordHookSessionIdentity(sessionId, "claude_id", live.token,
+        { source: "live-process", currentGeneration: true, launchedProcess: live.process });
+    })();
+  }
+
+  /** The conversation this row's Claude was launched on, while the seat's launch fence is still pending: what its process's
+   *  argv must name for the fence to be completed for it. Null when the fence isn't pending or the row isn't the seat's latest. */
+  pendingLaunchConversation(nodeId: string, sessionId: string): string | null {
+    if (this.launchFence(nodeId)?.state !== "pending") return null;
+    const latest = this.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId) as { id: string } | undefined;
+    if (latest?.id !== sessionId) return null;
+    return this.armedResumeLaunch(sessionId) ?? this.launchedConversation(sessionId) ?? this.claudeConversationState(sessionId).token;
+  }
+
   /** The conversation this row's launch recorded its process starting on (`resume_launch_process`'s token): what that
    *  process's argv names. Null when no launch recorded one. */
   launchedConversation(sessionId: string): string | null {

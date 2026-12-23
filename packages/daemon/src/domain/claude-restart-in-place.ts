@@ -7,6 +7,7 @@ import type BetterSqlite3 from "better-sqlite3";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { EventBus } from "./event-bus.js";
+import type { ResumeMetadataRefresher } from "./resume-metadata-refresher.js";
 import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegistry } from "./session-registry.js";
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
@@ -103,6 +104,8 @@ export interface ClaudeRestartDeps {
   daemonStartedAt?: Date;
   /** The hook bridge, whose in-memory arm for the seat ends when its Claude is about to be stopped (#3766). */
   hookBridge?: { retireArm(nodeId: string): void } | null;
+  /** Brings the seat's stored conversation to the one its running Claude is in before a restart plans to resume it. */
+  conversations?: Pick<ResumeMetadataRefresher, "followOwnClaude"> | null;
 }
 
 export interface ClaudeRestartTarget {
@@ -220,7 +223,7 @@ const UNOBSERVED_STEP = (session: string) => `Check the pane (rig capture ${sess
   + "a Claude may still be running in the pane, and a resume beside it puts two on the conversation. Nothing was retried.";
 
 /** #3766: the step a stop without a published replacement adds; the seat's launch fence stays pending meanwhile. */
-const FENCE_PENDING_STEP = "Until OpenRig next launches Claude in this seat, its hook bridge and identity recorder stay fenced: "
+const FENCE_PENDING_STEP = "Until OpenRig next launches Claude in this seat, or a later check finds its pane's one Claude running this conversation, its hook bridge and identity recorder stay fenced: "
   + "the session identity of whatever Claude runs in the pane isn't recorded, sends to the seat are typed, and each hook-bridge request from that Claude costs the daemon a "
   + "process-table read. Relaunching the seat through OpenRig lifts it.";
 const NOT_VERIFIED = [
@@ -357,7 +360,8 @@ export class ClaudeInPlaceRestart {
           message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards. It was not retried.`,
         };
       }
-      // A stop with no published replacement leaves the seat's launch fence pending until OpenRig next launches Claude in it.
+      // A stop with no published replacement leaves the seat's launch fence pending until OpenRig next launches Claude in it, or
+      // the refresher finds its Claude (completeInterruptedLaunch).
       if ((result.outcome === "incomplete" || result.outcome === "native_unknown") && progress.fence !== undefined) {
         let fence: ReturnType<SessionRegistry["launchFence"]> = null;
         try { fence = this.deps.sessionRegistry.launchFence(seat.nodeId); } catch { /* unread: no note */ }
@@ -592,6 +596,7 @@ export class ClaudeInPlaceRestart {
       return { ok: false, code: "pane_unverified", message: `Session "${sessionName}" must have exactly the seat's bound pane ${pane ?? "(none)"}; observed ${panes.map((p) => p.id).join(", ") || "no panes"}. Nothing was stopped.` };
     }
 
+    await this.deps.conversations?.followOwnClaude({ nodeId: seat.nodeId, sessionId: target.sessionId, sessionName, cwd: binding.cwd });
     const row = this.sessionRow(target.sessionId);
     const token = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
     if (!token) {

@@ -3,6 +3,9 @@
 // the real bridge routes and the real activity route run against a process table the test controls; the fence moves
 // through the same registry calls the restart and the launch paths make (enter before the stop, the launch's arm, the
 // launch path's published process). Each hook names its own pid; the daemon reads its nearest Claude itself.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -13,6 +16,9 @@ import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delive
 import { HookBridge } from "../src/domain/hook-bridge.js";
 import { hookBridgeRoutes } from "../src/routes/hook-bridge.js";
 import { activityRoutes } from "../src/routes/activity.js";
+import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
+import { whileRestartInFlight } from "../src/domain/seat-restart-in-place.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 
 // The daemon's own process-table read, for a fixture that leaves the routes on their default reader (`productionReader`).
@@ -482,5 +488,65 @@ describe("the identity recorder on a seat restarted in place (#3766)", () => {
     expect(f.bridge.preference(f.node.id)).toBeNull();
     expect(await f.identity(220, T2)).toMatchObject({ status: 409, body: { code: "identity_retired_process" } });
     expect(await f.identity(320, T2, { resumeLaunch: T, resumeLaunchFirst: true })).toMatchObject({ status: 200, body: { tokenPersisted: true } });
+  });
+});
+
+describe("a restart in place the daemon stopped in the middle of", () => {
+  /** The next daemon's periodic refresh, with what each Claude's own session file says now. */
+  function nextDaemon(f: ReturnType<typeof fixture>, conversations: Record<number, string>) {
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "launch-fence-"));
+    cleanups.push(() => fs.rmSync(configDir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(configDir, "sessions"));
+    for (const [pid, sessionId] of Object.entries(conversations)) {
+      const file = path.join(configDir, "sessions", `${pid}.json`);
+      fs.writeFileSync(file, JSON.stringify({ sessionId }));
+      fs.utimesSync(file, new Date("2026-12-05T00:00:00Z"), new Date("2026-12-05T00:00:00Z"));
+    }
+    const registry = new SessionRegistry(f.db);
+    const refresher = new ResumeMetadataRefresher({ sessionRegistry: registry, claudeConfigDir: configDir, listClaudeProcesses: async () => f.rows(),
+      tmuxAdapter: { getPanePid: async () => 100, listPanes: async () => [{ id: "%1" }] } as unknown as TmuxAdapter });
+    return { registry, refresh: () => refresher.refresh(registry.getLatestLiveSessions(f.node.rigId), { fillNullOnly: true }) };
+  }
+
+  it("is completed for the relaunched Claude: the /clear it missed is recorded, and so is the next one", async () => {
+    const f = fixture();
+    f.restartInPlace(false);
+    expect(await f.identity(320, T2, { source: "clear" })).toMatchObject({ status: 409, body: { code: "identity_fence_pending" } });
+    const next = nextDaemon(f, { 300: T2 });
+    await next.refresh();
+    expect(next.registry.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 300, startedAt: NEW_START } });
+    expect(f.row()).toMatchObject({ resume_token: T2, resume_rotated_from: T });
+    expect(await f.identity(320, T3, { source: "clear" })).toMatchObject({ status: 200, body: { tokenPersisted: true } });
+    expect(f.row()).toMatchObject({ resume_token: T3, resume_rotated_from: T });
+    // The Claude the restart replaced is still refused.
+    expect(await f.identity(220, T2)).toMatchObject({ status: 409, body: { code: "identity_retired_process" } });
+  });
+
+  it("is completed for the original Claude when the daemon stopped before stopping it", async () => {
+    const f = fixture();
+    f.sessions.enterLaunchFence(f.node.id, f.sessions.currentOccupantTenure(f.node.id)!.generationUuid);
+    const next = nextDaemon(f, { 200: T2 });
+    await next.refresh();
+    expect(next.registry.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 200, startedAt: OLD_START } });
+    expect(f.row()).toMatchObject({ resume_token: T2 });
+  });
+
+  it("stays pending for a Claude that wasn't started on the seat's conversation", async () => {
+    const f = fixture();
+    f.restartInPlace(false);
+    f.relaunchByHand();
+    const next = nextDaemon(f, { 500: T2 });
+    await next.refresh();
+    expect(next.registry.launchFence(f.node.id)).toMatchObject({ state: "pending", process: null });
+    expect(f.row()).toMatchObject({ resume_token: T });
+  });
+
+  it("is left alone while the restart is still running in this daemon", async () => {
+    const f = fixture();
+    f.restartInPlace(false);
+    const next = nextDaemon(f, { 300: T2 });
+    await whileRestartInFlight(f.node.id, next.refresh);
+    expect(next.registry.launchFence(f.node.id)).toMatchObject({ state: "pending", process: null });
+    expect(f.row()).toMatchObject({ resume_token: T });
   });
 });

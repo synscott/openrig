@@ -19,6 +19,8 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 const oldId = "11111111-1111-4111-8111-111111111111";
 const newId = "22222222-2222-4222-8222-222222222222";
 const startedAt = "2020-01-01T01:00:00Z";
+/** The seat's Claude in the fixture's pane, as a launch records it. */
+const seatClaude = { pid: 901, startedAt };
 
 describe("Claude current conversation at shutdown", () => {
   let db: ReturnType<typeof createDb>;
@@ -271,12 +273,91 @@ describe("Claude current conversation at shutdown", () => {
     expect(f.probe).toHaveBeenCalledWith(f.name, oldId, root);
   });
 
-  it.each(["operator", "hook"] as const)("does not replace a protected %s token", async (provenance) => {
-    const f = fixture(provenance);
+  it("does not replace an operator's token", async () => {
+    const f = fixture("operator");
+    registry.recordFreshLaunchConversation(f.session.id, oldId, seatClaude);
+    await f.refresher.refresh(registry.getLatestLiveSessions(f.rig.id), { fillNullOnly: true });
     await f.teardown.teardown(f.rig.id);
     const session = registry.getSessionsForRig(f.rig.id)[0]!;
     expect(session.resumeToken).toBe(oldId);
-    expect(session.resumeProvenance).toBe(provenance);
+    expect(session.resumeProvenance).toBe("operator");
+  });
+
+  describe("a /clear whose hook never arrived", () => {
+    const thirdId = "33333333-3333-4333-8333-333333333333";
+    const stored = (f: ReturnType<typeof fixture>) => registry.getSessionsForRig(f.rig.id)[0]?.resumeToken;
+    const periodic = (f: ReturnType<typeof fixture>) => f.refresher.refresh(registry.getLatestLiveSessions(f.rig.id), { fillNullOnly: true });
+    const provenRotation = { resumeToken: newId, resumeRotation: { token: oldId, process: seatClaude } };
+
+    it("is recorded at shutdown over the hook's older conversation, as that process's own rotation", async () => {
+      const f = fixture("hook");
+      const result = await f.teardown.teardown(f.rig.id);
+      expect(snapshotRepo.getSnapshot(result.snapshotId!)!.data.sessions.find(s => s.id === f.session.id)?.resumeToken).toBe(newId);
+      expect(stored(f)).toBe(newId);
+      expect(registry.claudeReadinessOptions(f.session.id)).toEqual(provenRotation);
+    });
+
+    it("is recorded by the periodic refresh, for the Claude the launch recorded", async () => {
+      const f = fixture("hook");
+      registry.recordFreshLaunchConversation(f.session.id, oldId, seatClaude);
+      await periodic(f);
+      expect(stored(f)).toBe(newId);
+      expect(registry.claudeReadinessOptions(f.session.id)).toEqual(provenRotation);
+      expect(f.probe).not.toHaveBeenCalled();
+    });
+
+    it("is recorded when an earlier /clear was", async () => {
+      const f = fixture("hook");
+      registry.recordFreshLaunchConversation(f.session.id, oldId, seatClaude);
+      registry.recordHookSessionIdentity(f.session.id, "claude_id", thirdId, { source: "clear", currentGeneration: true, launchedProcess: seatClaude });
+      await f.teardown.teardown(f.rig.id);
+      expect(stored(f)).toBe(newId);
+      expect(registry.claudeReadinessOptions(f.session.id)).toEqual(provenRotation);
+    });
+
+    it("costs the periodic refresh no process read while the conversation is unchanged", async () => {
+      const f = fixture("hook");
+      registry.recordFreshLaunchConversation(f.session.id, oldId, seatClaude);
+      fs.writeFileSync(f.file, JSON.stringify({ sessionId: oldId }));
+      await periodic(f);
+      expect(f.listClaudeProcesses).not.toHaveBeenCalled();
+      expect(stored(f)).toBe(oldId);
+    });
+
+    it.each(["periodic", "shutdown"])("%s keeps the seat's conversation when the pane's Claude isn't the one the launch recorded", async when => {
+      const f = fixture("hook");
+      registry.recordFreshLaunchConversation(f.session.id, oldId, { pid: 800, startedAt });
+      fs.writeFileSync(path.join(path.dirname(f.file), "800.json"), JSON.stringify({ sessionId: newId }));
+      if (when === "periodic") await periodic(f); else await f.teardown.teardown(f.rig.id);
+      expect(stored(f)).toBe(oldId);
+    });
+
+    it("never takes the conversation of a Claude started inside the seat", async () => {
+      const f = fixture("hook");
+      registry.recordFreshLaunchConversation(f.session.id, oldId, seatClaude);
+      f.rows.push({ pid: 950, ppid: 901, pgid: 950, tpgid: 901, executableName: "claude", command: `claude -p --resume ${thirdId}`, startedAt });
+      fs.writeFileSync(path.join(path.dirname(f.file), "950.json"), JSON.stringify({ sessionId: thirdId }));
+      await periodic(f);
+      expect(stored(f)).toBe(newId);
+    });
+
+    it.each(["the hook lands during the read", "Claude's file lags the hook"])("keeps the newer conversation when %s", async order => {
+      const f = fixture("hook");
+      registry.recordFreshLaunchConversation(f.session.id, oldId, seatClaude);
+      const hook = () => registry.recordHookSessionIdentity(f.session.id, "claude_id", thirdId, { source: "clear", currentGeneration: true, launchedProcess: seatClaude });
+      if (order === "Claude's file lags the hook") hook();
+      let reads = 0;
+      f.listClaudeProcesses.mockImplementation(async () => {
+        if (++reads === 2) {
+          if (order === "the hook lands during the read") hook();
+          else fs.writeFileSync(f.file, JSON.stringify({ sessionId: thirdId }));
+        }
+        return f.rows;
+      });
+      await periodic(f);
+      expect(reads).toBe(2);
+      expect(stored(f)).toBe(thirdId);
+    });
   });
 
   it("does not add process reads or change tokens on periodic fill-null refresh", async () => {

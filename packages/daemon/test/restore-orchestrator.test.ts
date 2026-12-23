@@ -1353,6 +1353,32 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
     });
 
+    // Claude was launched on "launched", moved to "first" (which the periodic snapshot saved), then its stored id changed again.
+    it.each([
+      { change: "the seat's own Claude cleared again", resumes: "second" },
+      { change: "an operator corrected it", resumes: "second" },
+      { change: "a hook from an unproven process", resumes: "first" },
+      { change: "no recorded source", resumes: "first" },
+    ])("after the snapshot, $change: a one-seat launch resumes $resumes", async ({ change, resumes }) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "launched" });
+      const row = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(original.data.nodes[0]!.id) as { id: string };
+      const seatClaude = { pid: 4242, startedAt: "Tue Dec 1 02:00:00 2026" };
+      const cleared = (token: string) => sessionRegistry.recordHookSessionIdentity(row.id, "claude_id", token,
+        { source: "clear", currentGeneration: true, launchedProcess: seatClaude });
+      sessionRegistry.recordResumeLaunchProcess(row.id, "launched", seatClaude);
+      if (change === "no recorded source") sessionRegistry.updateResumeToken(row.id, "claude_id", "first"); else cleared("first");
+      snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      if (change === "the seat's own Claude cleared again") cleared("second");
+      else sessionRegistry.updateResumeToken(row.id, "claude_id", "second",
+        change === "an operator corrected it" ? "operator" : change === "a hook from an unproven process" ? "hook" : undefined);
+      sessionRegistry.markIntentionallyStopped(row.id);
+      const claude = mockClaudeResume();
+      await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", resumes) })
+        .launchSingleNode(original.rigId, "worker");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
+    });
+
     it.each([
       { rotatedFrom: "before-clear", resumes: "after-clear" },
       { rotatedFrom: null, resumes: "before-clear" },

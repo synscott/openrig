@@ -1387,6 +1387,11 @@ export async function whileRestartInFlight<T>(nodeId: string, restart: () => Pro
   try { return await restart(); } finally { restartsInFlight.delete(nodeId); }
 }
 
+/** Whether an in-place restart of this seat is running in this daemon process. */
+export function restartInFlight(nodeId: string): boolean {
+  return restartsInFlight.has(nodeId);
+}
+
 /** #3766, shared by both in-place restarters: refuses while a restart of this seat is running in this daemon (#4628), or
  *  ran while the request waited. Any other started restart with no result can't still be running: one from before this
  *  daemon started, or one under it whose result wasn't recorded. It is reported, not refused. */

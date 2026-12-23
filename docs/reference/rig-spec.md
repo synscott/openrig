@@ -1227,9 +1227,9 @@ recovery command where one applies:
   the stop: look at the pane (`rig capture <seat>`) first.
 
 After `incomplete`, or `native_unknown` before the replacement's process was recorded, the seat stays fenced until
-OpenRig next launches Claude in it: sends are typed and its session identity isn't recorded. The result's
-`remainingStep` says so. Meanwhile each hook-bridge waiter the seat starts asks to arm for at most two minutes, then
-exits.
+OpenRig next launches Claude in it, or its periodic check finds the pane's one Claude running the conversation the
+restart resumed: sends are typed and its session identity isn't recorded. The result's `remainingStep` says so.
+Meanwhile each hook-bridge waiter the seat starts asks to arm for at most two minutes, then exits.
 
 If the CLI's wait for the reply times out, it reports `restart_outcome_unknown` (exit 1) and never sends the restart
 again. Run `--plan`: it refuses with `restart_in_progress` while the restart is still running, then shows its result
