@@ -10,7 +10,8 @@ export function attachDraftHeldReoffer(
     draftHeldWakeSeats(): Array<{ session: string; lastTry: string }>;
     retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
     draftRefusedWakeSeats(): Array<{ session: string; newest: string }>;
-    retryDraftRefusedWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> },
+    retryDraftRefusedWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined,
+      currentState?: () => AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> },
   stateOf: (sessionName: string) => AgentActivity["state"] | undefined,
   opts: Pick<DraftHeldReofferDeps, "now" | "intervalMs" | "onError" | "quietUntil"> = {},
 ): void {
@@ -21,7 +22,7 @@ export function attachDraftHeldReoffer(
     heldWakeSeats: () => repo.draftHeldWakeSeats(),
     deliverWakes: sessionName => repo.retryDraftHeldWakesOnIdle(sessionName, stateOf(sessionName)),
     refusedWakeSeats: () => repo.draftRefusedWakeSeats(),
-    deliverRefusedWakes: sessionName => repo.retryDraftRefusedWakesOnIdle(sessionName, stateOf(sessionName)),
+    deliverRefusedWakes: sessionName => repo.retryDraftRefusedWakesOnIdle(sessionName, stateOf(sessionName), () => stateOf(sessionName)),
   }));
 }
 

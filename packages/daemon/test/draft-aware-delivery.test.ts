@@ -4004,22 +4004,111 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(t.arrived()).toHaveLength(0);
   });
 
-  it("several notices on one row: a pass stops at the first one refused, and all arrive once the draft goes", async () => {
+  /** Two notices to the holder of one canceled row, each refused for the draft. `restoreOwed` pauses the seat. */
+  async function twoNoticesOnOneRow(restoreOwed: () => boolean = () => false) {
     const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+    const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, hasPendingPostCompactStage: restoreOwed,
+      loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(f.outbox);
     f.bodies.a = "a person's draft";
-    const item = await f.repo.create({ sourceSession: "orch@test", destinationSession: "worker@test", body: "the work", nudge: false });
-    f.repo.update({ qitemId: item.qitemId, actorSession: "other@test", state: "canceled", transitionNote: "set to canceled" });
+    const item = await repo.create({ sourceSession: "orch@test", destinationSession: "worker@test", body: "the work", nudge: false });
+    repo.update({ qitemId: item.qitemId, actorSession: "other@test", state: "canceled", transitionNote: "set to canceled" });
     for (const [n, hostId] of [[1, "vps-b"], [2, "vps-c"]] as const)
-      f.repo.recordKeptHandoff({ source: f.repo.getById(item.qitemId)!, fromSession: "orch@test", toSession: "flatseat", successorId: `qitem-successor-${n}`, hostId, receiver: "", boundary: 0 });
+      repo.recordKeptHandoff({ source: repo.getById(item.qitemId)!, fromSession: "orch@test", toSession: "flatseat", successorId: `qitem-successor-${n}`, hostId, receiver: "", boundary: 0 });
     const states = () => f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id LIKE 'wake-intent-claim-overridden-%'").pluck().all();
     await vi.waitFor(() => expect(states()).toEqual(["failed", "failed"]));
+    return { f, repo, states };
+  }
+
+  it("several notices on one row: a pass stops at the first one refused, and all arrive once the draft goes", async () => {
+    const { f, repo, states } = await twoNoticesOnOneRow();
     const send = vi.spyOn(f.transport, "send");
-    expect(await f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("draft");
+    expect(await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("draft");
     expect(send).toHaveBeenCalledTimes(1);
     f.bodies.a = "";
-    expect(await f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("done");
+    expect(await repo.retryDraftRefusedWakesOnIdle("worker@test", "idle")).toBe("done");
     expect(states()).toEqual(["delivered", "delivered"]);
-    expect(f.repo.draftRefusedWakeSeats()).toEqual([]);
+    expect(repo.draftRefusedWakeSeats()).toEqual([]);
+  });
+
+  it.each(["offer", "clear pass"] as const)("a restore that comes due after a row's first notice holds back its second, which arrives afterwards (%s)", async by => {
+    let owed = false;
+    const { f, repo, states } = await twoNoticesOnOneRow(() => owed);
+    const pass = () => by === "offer" ? repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : repo.retryPromptWakesOnClear("worker@test", "idle");
+    const send = f.transport.send.bind(f.transport);
+    vi.spyOn(f.transport, "send").mockImplementation(async (...args) => { const sent = await send(...args); owed = true; return sent; });
+    f.bodies.a = "";
+    await pass();
+    expect(states()).toEqual(["delivered", "failed"]);
+    await pass(); // the restore is still owed
+    expect(states()).toEqual(["delivered", "failed"]);
+    vi.mocked(f.transport.send).mockRestore();
+    owed = false;
+    await pass();
+    expect(states()).toEqual(["delivered", "delivered"]);
+  });
+
+  describe.each(["stored", "older, without an entry"] as const)("a second notice (%s) whose send no longer applies when it starts", kind => {
+    /** Two refused notices, the draft gone, and `change` as the second one's send starts, after the pass claimed it. */
+    async function secondSend(change: (t: { repo: QueueRepository; second: string; pause: (on: boolean) => void }) => void) {
+      let restore = false, state: "idle" | "running" = "idle";
+      const f = fixture(undefined, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+      const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, hasPendingPostCompactStage: () => restore,
+        loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+      repo.attachOutbox(f.outbox);
+      f.bodies.a = "a person's draft";
+      const ids: string[] = [];
+      for (const body of ["first", "second"]) {
+        ids.push((await repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body })).qitemId);
+        await vi.waitFor(() => expect(repo.getById(ids.at(-1)!)!.lastNudgeResult).toContain("(prompt_draft)"));
+      }
+      if (kind !== "stored") f.db.prepare("DELETE FROM outbox_entries").run();
+      const second = ids[1]!, refusal = repo.getById(second)!.lastNudgeResult;
+      const send = f.transport.send.bind(f.transport);
+      let sends = 0;
+      const spy = vi.spyOn(f.transport, "send").mockImplementation((...args) => {
+        if (++sends === 2) change({ repo, second, pause: on => { restore = on; } });
+        return send(...args);
+      });
+      const arrived = (id: string) => f.submissions.filter(text => text.includes(id)).length;
+      return { f, repo, ids, second, refusal, arrived, spy, sends: () => sends, setRestore: (on: boolean) => { restore = on; },
+        setState: (to: typeof state) => { state = to; }, state: () => state };
+    }
+    type Second = Awaited<ReturnType<typeof secondSend>>;
+    const offer = (t: Second) => t.repo.retryDraftRefusedWakesOnIdle("worker@test", t.state(), t.state);
+    const clear = (t: Second) => t.repo.retryPromptWakesOnClear("worker@test", "idle");
+
+    it.each(["restore owed", "seat not idle", "delivery drain"] as const)("%s: it stays owed and arrives once that passes", async why => {
+      for (const pass of why === "seat not idle" ? [offer] : [offer, clear]) {
+        const t: Second = await secondSend(() => set(true));
+        const holds = vi.spyOn((t.repo as unknown as { deliveryDrains: { holds: (s: string) => boolean } }).deliveryDrains, "holds");
+        const set = (on: boolean) => {
+          if (why === "restore owed") t.setRestore(on);
+          else if (why === "seat not idle") t.setState(on ? "running" : "idle");
+          else holds.mockImplementation(() => on);
+        };
+        t.f.bodies.a = "";
+        await pass(t);
+        expect(t.sends()).toBe(2);
+        expect(t.ids.map(t.arrived)).toEqual([1, 0]);
+        expect(t.repo.getById(t.second)!.lastNudgeResult).toBe(t.refusal);
+        set(false);
+        await pass(t);
+        expect(t.ids.map(t.arrived)).toEqual([1, 1]);
+      }
+    });
+
+    it.each(["closed", "no longer refused"] as const)("its row is %s: it isn't sent", async why => {
+      for (const pass of [offer, clear]) {
+        const t: Second = await secondSend(({ repo, second }) => {
+          if (why === "closed") repo.update({ qitemId: second, actorSession: "pm@test", state: "canceled", transitionNote: "not needed" });
+          else repo.recordNudgeAttempt(second, "verified");
+        });
+        t.f.bodies.a = "";
+        await pass(t); await pass(t);
+        expect(t.ids.map(t.arrived)).toEqual([1, 0]);
+      }
+    });
   });
 
   it("under a screen that never rests, tries at a sitting draft slow down to one a minute, and a cleared one still arrives", async () => {
