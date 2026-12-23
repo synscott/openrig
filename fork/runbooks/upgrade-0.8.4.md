@@ -91,6 +91,11 @@ Never use `rig down`: it stops the seats.
 Expected, not faults: the Operator may get one task saying its guidance changed, and a seat can get an old message again,
 marked "Recovered queue notification". In the rehearsal windows-t3 and operator-teams-t3 did.
 
+**A seat shows detached right after the start:** look at pull request #25 first; the old build doesn't have it. At start,
+the daemon now marks a seat detached when tmux answers `server exited unexpectedly` and it finds no matching process.
+Seats with a running process are left alone, so check the seat's pane with `tmux list-panes -a` before relaunching anything.
+The rehearsal's starts detached none.
+
 ## Go back
 
 1. `rig daemon stop`
