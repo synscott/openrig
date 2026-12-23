@@ -9,7 +9,7 @@ import { emitCrossHostError, emitRemoteHttpFailure } from "../cross-host-cli-hel
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
 import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
-import { heldSuffix, refuseEmptyMessage } from "./send.js";
+import { heldSuffix, notRunningSuffix, refuseEmptyMessage } from "./send.js";
 import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 
 /**
@@ -329,7 +329,7 @@ function renderBroadcastResults(data: Record<string, unknown>): void {
     if (typeof r.usageLimit?.notice === "string") console.log(`Notice: ${r.usageLimit.notice}`);
     if (typeof r.inputRequest?.notice === "string") console.log(`Notice: ${r.inputRequest.notice}`);
   }
-  console.log(`${data["sent"]}/${data["total"]} delivered${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}`);
+  console.log(`${data["sent"]}/${data["total"]} delivered${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}${notRunningSuffix(data)}`);
   // S2 (OPR.0.5.4.3): surface additive advisories (e.g. the unknown-sender
   // sign-it notice) — an env-less operator must see it, not "sent" lines alone.
   const advisory = data["warning"] as string | undefined;

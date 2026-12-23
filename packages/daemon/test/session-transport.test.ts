@@ -3211,6 +3211,28 @@ describe("SessionTransport", () => {
     );
   });
 
+  it("a rig or pod broadcast names the seats it skipped because they aren't running", async () => {
+    const { rig } = seedCanonicalRig(); // dev-impl@my-rig, running
+    const exited = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(exited.id, "dev-qa@my-rig");
+    sessionRegistry.updateStatus(session.id, "exited");
+    rigRepo.addNode(rig.id, "ops.new", { role: "worker", runtime: "claude-code" }); // never launched
+    const stopped = rigRepo.addNode(rigRepo.createRig("stopped-rig").id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(stopped.id, "dev-impl@stopped-rig").id, "exited");
+    const transport = createTransport();
+    const qa = { sessionName: "dev-qa@my-rig", status: "exited" };
+    const unlaunched = { sessionName: "ops-new@my-rig", status: "never launched" };
+
+    const toRig = await transport.broadcast({ rig: "my-rig" }, "hello", { force: true });
+    expect(toRig).toMatchObject({ total: 1, sent: 1, failed: 0 });
+    expect(toRig.notRunning).toEqual([qa, unlaunched]);
+
+    // A rig with no running seat in the group is stopped, not a seat that was missed.
+    expect((await transport.broadcast({ pod: "dev" }, "hello", { force: true })).notRunning).toEqual([qa]);
+    expect((await transport.broadcast({ global: true }, "hello", { force: true })).notRunning).toEqual([qa, unlaunched]);
+    expect(await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "hello", { force: true })).not.toHaveProperty("notRunning");
+  });
+
   // Send/broadcast header (ruling 03c35295) — the fan-out threads the scale scope + a Sent stamp
   // through the daemon-side wrap, so every recipient's header carries the same envelope facts.
   it("multi-send fan-out renders the FULL recipient list + a Sent stamp on each recipient's To header", async () => {
