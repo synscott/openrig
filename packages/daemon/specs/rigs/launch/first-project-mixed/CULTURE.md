@@ -30,9 +30,9 @@ Do not mark a change accepted because another row closed.
 
 ## Boundaries and continuation
 
-Keep local edits and commits within the assigned change. Before publishing,
-pushing, releasing or anything destructive, have the way back ready and another
-seat's review. A permission
+Keep local edits and commits within the assigned change. Publish, push,
+release or do anything destructive only when the work asks for it, with the way
+back ready and another seat's review. A permission
 prompt is incomplete work; name the exact missing decision and retain the row.
 
 On re-entry read current queue state and project artifacts; do not repeat a
