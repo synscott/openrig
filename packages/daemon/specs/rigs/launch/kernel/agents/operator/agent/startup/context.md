@@ -112,7 +112,9 @@ by the daemon. If the user asks you to bring those back:
 2. Choose what was running before. Leave down whatever was stopped or
    released on purpose. Ask only if you can't tell.
 3. `rig up <spec>` for cold-start; `rig restore <snapshot> --rig
-   <name>` for warm-restore when a snapshot exists.
+   <name>` for warm-restore when a snapshot exists. A restore can also
+   start seats someone stopped or released on purpose. If the rig has any,
+   start only the others: `rig launch <name> --seats <a,b>`.
 4. `rig ps --nodes --rig <name>` to verify healthy, then say what you
    restarted.
 
