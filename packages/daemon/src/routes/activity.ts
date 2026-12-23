@@ -137,7 +137,7 @@ export function restoredUsageLimitEvidence(
   if (!held) return null;
   if (runtime === "codex") {
     return { seatNodeId: seat.seatNodeId, sessionName: seat.sessionName, rung: "window-sampling", sourceId: "codex:limit-banner",
-      seq: 0, observedAt: held.eventAt ?? held.sampledAt, usageLimit: { resetsAt: null } };
+      seq: 0, observedAt: held.eventAt ?? held.sampledAt, usageLimit: { resetsAt: held.resetsAt ?? null } };
   }
   return evidenceFromHookActivity({ seatNodeId: seat.seatNodeId, sessionName: seat.sessionName, runtime, activity: held, seq: 0 });
 }

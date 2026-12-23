@@ -35,7 +35,7 @@ export interface HookActivityInput {
   sourceSequence?: number | null;
   /** How often the emitter promises to report while it stays idle (OpenRig's pi runner). */
   livenessSeconds?: number | null;
-  /** #99: the reset instant a Claude usage limit stated; kept only on that typed failure. */
+  /** #99: the reset instant a usage limit stated; kept only on Claude's typed failure and Codex's at_limit and its clear. */
   resetsAt?: string | null;
   /** The provider's own session id the hook reports (Claude's session_id). A stated reset is kept only when this is
    *  the seat's own Claude session (its resume token), so a helper on another login can't park the seat's pool. */
@@ -305,6 +305,10 @@ export class AgentActivityStore {
     }
     if (input.resetsAt && isClaudeRateLimitHook(activity.runtime, input.hookEvent, input.subtype)
       && this.isSeatOwnClaudeSession(session.node_id, input.sessionId)) {
+      activity.resetsAt = input.resetsAt;
+    }
+    if (input.resetsAt && activity.runtime === "codex" && session.runtime === "codex"
+      && (input.hookEvent === "at_limit" || input.subtype === "usage_limit_cleared")) {
       activity.resetsAt = input.resetsAt;
     }
 
