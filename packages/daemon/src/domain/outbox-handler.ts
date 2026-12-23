@@ -776,6 +776,14 @@ export class OutboxHandler {
       .run(outboxId).changes === 1;
   }
 
+  /** The same for a held queue wake that its sender's newer held message took the place of (#2430): it was never typed. One
+   *  that somebody retired by hand stays retired. */
+  reopenCoalesced(outboxId: string): boolean {
+    return this.db.prepare(`UPDATE outbox_entries SET delivery_state='pending', retired_at=NULL, retired_by=NULL, retirement_reason=NULL
+      WHERE outbox_id=? AND delivery_state='retired' AND retired_by=? AND retirement_reason LIKE ?`)
+      .run(outboxId, COALESCE_ACTOR, `${COALESCED_INTO}%`).changes === 1;
+  }
+
   /** Return a claimed held message after a positive no-write recipient refusal. Its original binding/custody stays
    * listed; this admits no new message and never overwrites a delivered, uncertain or retired outcome. */
   retainUnwritten(outboxId: string): boolean {

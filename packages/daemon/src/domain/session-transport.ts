@@ -242,6 +242,9 @@ export interface PaneActivityClassification {
   evidence: string | null;
 }
 
+/** A prompt opened on the seat's screen after the paste, so Enter would have answered it. */
+const PROMPT_OPENED_BEFORE_ENTER = "prompt_opened_before_enter";
+
 /** Refusal codes from the checks that run before Enter reaches the adapter (the seat's input guard, the expected
  *  conversation and managed compaction): a written send that stopped with one left its text without Enter. */
 /** The written text's fingerprint, byte length and paste time, to match a harness's own prompt hook against; nulls when
@@ -254,7 +257,7 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
 
 function enterWithheld(reason: string | undefined): boolean {
   return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
-    || reason.startsWith("draft_") || reason === "managed_compaction_pending");
+    || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === PROMPT_OPENED_BEFORE_ENTER);
 }
 
 /** What a send's own result shows reached the seat's input. A send that succeeded without being retained issued the text
@@ -415,6 +418,15 @@ function findCurrentClaudeQuestion(paneContent: string): string | null {
     if (!/^(?: {2}\d+\.\s+\S| {5}\S| {34,}\S|─{3,}$)/.test(line)) break;
   }
   return null;
+}
+
+/** A prompt or menu the program shows in place of its input box, where Enter picks the highlighted answer. Only the readers
+ *  that recognize one whole, at the bottom of the screen: a message that quotes a prompt isn't one.
+ *  Claude's resume picker is left out: it only shows at a launch, and its reader looks at the whole screen. */
+function promptInPlaceOfInput(paneContent: string, runtime: "claude-code" | "codex"): string | null {
+  return runtime === "codex" ? currentCodexCommandApproval(paneContent) ?? currentCodexModelPicker(paneContent)
+    : currentClaudePermissionDialog(paneContent) ?? findCurrentClaudeQuestion(paneContent) ?? currentClaudeModelMenu(paneContent)
+      ?? currentClaudeThemeMenu(paneContent) ?? currentClaudeMcpMenu(paneContent);
 }
 
 // Current Claude status rows need not end in "thinking)" or show "esc to interrupt".
@@ -4863,6 +4875,19 @@ export class SessionTransport {
           : staged === "unreadable"
             ? "prompt-override: answer sent as unbracketed input; the screen couldn't be read, so Enter was sent without confirming the staged answer."
             : "prompt-override: answer sent as unbracketed input; no input box was recognized on the screen, so Enter was sent without confirming the staged answer."].filter(Boolean).join(" ");
+      }
+
+      // The readiness check ran before the paste, and a busy seat can open a prompt since. With the typing guard's input check
+      // on, the guard reads the box itself before this Enter. A screen that can't be read keeps the Enter, as before.
+      if (boxRuntime && !promptOverride && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName)) {
+        const screen = await this.readWithinDeadline("session_transport.pre_submit_capture", () => this.tmuxAdapter.capturePaneContent(readTarget, 50));
+        const prompt = screen ? promptInPlaceOfInput(screen, boxRuntime) : null;
+        if (prompt) {
+          if (!opts?.preserveInput && !opts?.typedExactly && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll && sessionMeta.nodeId)
+            this.noteOwnLeftover(sessionMeta.nodeId, text, pastedAt, { state: "unconfirmed", retries: 0, staged: true, reason: "a prompt opened before Enter" }, boxRuntime);
+          return observe({ ok: false, sessionName, sent: true, inputPhase: "written", reason: PROMPT_OPENED_BEFORE_ENTER, outcome: "failed", ...(waitMode ? waitEvidence : {}),
+            error: `Text was pasted into '${sessionName}', but a prompt opened there before Enter (${prompt}), so Enter was not sent. The message may still be in the input box once the prompt is answered; look at the seat before sending it again.` });
+        }
       }
 
       // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's

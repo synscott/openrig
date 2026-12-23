@@ -3526,10 +3526,15 @@ export class QueueRepository {
         AND transition_note LIKE '${LADDER_ATTEMPT_PREFIX}%'`).get(qitem_id, after) as { n: number }).n;
       if (tries >= cap) { held = true; continue; }
       // The row's held wake, whichever intent holds it: its own, an unpark's or a reroute's, as the ladder's retry selects.
-      const intents = this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?
-        AND delivery_state = 'retained' ORDER BY rowid`).all(qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string }>;
-      for (const { outbox_id: intent } of intents) {
-        if (!this.outbox.reopenHeld(intent)) continue;
+      const heldWakes = this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?
+        AND delivery_state = ? ORDER BY rowid`);
+      const intentsIn = (deliveryState: "retained" | "retired") =>
+        (heldWakes.all(qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, deliveryState) as Array<{ outbox_id: string }>).map(entry => entry.outbox_id);
+      const retained = intentsIn("retained");
+      // With none held, the row's newest wake may have been folded into its sender's newer held message. That one announces
+      // another row, so this row's is still owed.
+      for (const intent of retained.length ? retained : intentsIn("retired").slice(-1)) {
+        if (!(retained.length ? this.outbox.reopenHeld(intent) : this.outbox.reopenCoalesced(intent))) continue;
         const outcome = await this.deliverWakeIntent(intent);
         // Not sent: a drain or a restore met it at its claim. No try is recorded, and the offer is kept. The entry stays
         // owed as pending, which the drain's end (or wake recovery) sends again.

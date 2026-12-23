@@ -395,6 +395,23 @@ describe("transport routes", () => {
     expect(body.results[0]).toMatchObject({ ok: false, inputPhase: "written" });
     expect(outboxRows().map(row => row["delivery_state"])).toEqual(["indeterminate"]);
   });
+  it.each([
+    ["send", { session: "dev-impl@my-rig", text: "team update" }],
+    ["broadcast", { sessions: ["dev-impl@my-rig"], text: "team update" }],
+  ])("%s records a message it couldn't confirm as indeterminate, not delivered", async (route, request) => {
+    seedRig();
+    migrate(db, [outboxEntriesSchema]);
+    db.exec("ALTER TABLE outbox_entries ADD COLUMN identity_provenance TEXT");
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux() });
+    transport.send = async sessionName => ({ ok: true, sessionName, verified: false, outcome: "rendered-unconfirmed", submission: "unconfirmed" });
+    const app = createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db) });
+    const res = await app.request(`/api/transport/${route}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify(request),
+    });
+    expect(res.status).toBe(200);
+    expect(outboxRows().map(row => row["delivery_state"])).toEqual(["indeterminate"]);
+  });
   it("broadcast distinguishes a lost text-write result from another recipient's successful send", async () => {
     seedRig();
     migrate(db, [outboxEntriesSchema]);

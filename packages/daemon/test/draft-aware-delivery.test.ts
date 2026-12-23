@@ -1525,6 +1525,39 @@ describe("supported seat and queue integration", () => {
     expect(f.writes).toEqual([]);
   });
 
+  it("submits a queue wake whose row moves on after the paste, so it never blocks the seat's input", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    let closed = false;
+    f.hooks.sleep = ms => {
+      if (ms !== 200 || closed || !f.bodies.a?.includes(item.qitemId)) return;
+      closed = true; f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId);
+    };
+    await f.repo.drainPendingWakeIntents();
+    expect(closed).toBe(true);
+    expect(f.submissions).toEqual([expect.stringContaining(item.qitemId)]);
+    expect(f.guarded.lookup(id)?.reason).not.toBe("draft_wake_superseded");
+    expect(await f.send("next", "next message", { verify: false })).toMatchObject({ ok: true, sent: true });
+    expect(f.submissions).toHaveLength(2);
+    expect(f.bodies.a).toBe("");
+  });
+
+  it("still withholds Enter when a person types after the paste of a wake whose row moved on", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    let typed = false;
+    f.hooks.sleep = ms => {
+      if (ms !== 200 || typed || !f.bodies.a?.includes(item.qitemId)) return;
+      typed = true; f.bodies.a += " a person's words"; f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId);
+    };
+    await f.repo.drainPendingWakeIntents();
+    expect(typed).toBe(true);
+    expect(f.submissions).toEqual([]);
+    expect(f.bodies.a).toContain("a person's words");
+  });
+
   it("a wake refused as no longer applicable takes no held message's place: the sender's earlier held message stays held", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     f.outbox.retain({ outboxId: "held-earlier", senderSession: "sender@test", destinationSession: "worker@test", body: "earlier held request" }, f.guard.target("worker@test"));
@@ -2823,6 +2856,17 @@ describe("plain messages held for a draft", () => {
     expect(f.submissions.filter(s => s.includes("first request") || s.includes("second request"))).toHaveLength(2);
   });
 
+  it("records a held message as uncertain, not delivered, when its Enter is lost each time", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    await f.transport.send("worker@test", "first request", { actorSession: "pm@test" });
+    expect(held(f).map(r => r.delivery_state)).toEqual(["retained"]);
+    f.bodies.a = "";
+    vi.spyOn(f.tmux, "sendKeys").mockResolvedValue({ ok: true });   // tmux takes the Enter, the seat never gets it
+    await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
+    expect(f.bodies.a).toContain("first request");
+    expect(held(f).map(r => r.delivery_state)).toEqual(["indeterminate"]);
+  });
+
   it("keeps them held while the draft stays, typing nothing over it", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
     await f.transport.send("worker@test", "first request", { actorSession: "pm@test" });
@@ -3681,6 +3725,35 @@ describe("draft-held queue wake offers: the terminal's quiet window, a paused of
     await vi.waitFor(() => expect(intent()?.state).toBe("retained"));
     return intent()!.id;
   };
+
+  // One sender's held messages at a seat fold into its newest, which frees the seat's held quota. The folded wake's row
+  // still waits, so its notice is still owed.
+  it("announces every row one sender gave the seat while a draft was in the way, each once", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    const ids = [await heldWake(f), await heldWake(f), await heldWake(f)];
+    const announced = () => f.submissions.flatMap(s => ids.filter(id => s.includes(id))).sort();
+    ids.sort();
+    expect(f.outbox.heldForNode("a").items).toHaveLength(1);
+
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");   // the draft is still there
+    expect(announced()).toEqual([]);
+    expect(f.outbox.heldForNode("a").items).toHaveLength(1);
+
+    f.bodies.a = "";
+    await expect(f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle")).resolves.toBe("done");
+    expect(announced()).toEqual(ids);
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");
+    expect(announced()).toEqual(ids);
+  });
+
+  it("leaves a held wake that someone retired by hand retired", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    const id = await heldWake(f);
+    f.outbox.retire(`wake-intent-${id}`, "human@test", "told them myself");
+    f.bodies.a = "";
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");
+    expect(f.submissions).toEqual([]);
+  });
 
   // The ladder leaves a held wake of a row that wasn't handed off to the idle retry, so the retry has to find it whichever
   // intent holds it: here an unpark's, not the row's own.
