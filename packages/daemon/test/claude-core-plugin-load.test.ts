@@ -1205,7 +1205,7 @@ describe("the plugin's seat effects stay inside the seat's project", () => {
       const planted = { sessionName: "seat@rig", outputDir: "/packet" };
       writeFileSync(markerFile, JSON.stringify(planted));
       const bridge = spawnSync(process.execPath, [join(scripts, "hooks/scripts/compaction-restore-bridge.cjs")], {
-        input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-1", cwd: w.sub }),
+        input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "s-1", cwd: w.sub }),
         encoding: "utf8", env: envFor(c, base), timeout: 10_000,
       });
       expect(bridge.stdout.includes("/packet"), `${c.label}: bridge delivery`).toBe(c.acts);

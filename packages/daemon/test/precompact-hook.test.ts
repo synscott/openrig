@@ -46,7 +46,7 @@ const BRIDGE_SCRIPT = resolve(
 const APPEND_MARKER = "Operator-configured post-compaction restore instruction";
 
 function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0,
-  eventIdentity: { session_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
+  eventIdentity: { session_id?: string; agent_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
   const fixtureRoot = dirname(openrigHome);
   const transcript = join(fixtureRoot, "transcript.jsonl");
   if (withTranscript) writeFileSync(transcript, `${JSON.stringify({
@@ -78,8 +78,9 @@ function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.Pr
   };
 }
 
+// Claude runs the bridge on SessionStart (source compact) once it has compacted; that's the default here.
 function runBridge(openrigHome: string, input: Record<string, unknown> = {
-  hook_event_name: "UserPromptSubmit",
+  hook_event_name: "SessionStart",
 }, extraEnv: NodeJS.ProcessEnv = {}): { stdout: string; stderr: string; status: number | null } {
   const result = spawnSync(process.execPath, [BRIDGE_SCRIPT], {
     input: JSON.stringify({ transcript_path: join(dirname(openrigHome), "transcript.jsonl"), ...input }),
@@ -203,7 +204,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     // A marker that doesn't name its packet: the bridge points at the same folder.
     delete marker.outputDir;
     writeFileSync(markerPath, JSON.stringify(marker));
-    const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, seatEnv(project, packets));
+    const bridge = runBridge(openrigHome, { hook_event_name: "SessionStart" }, seatEnv(project, packets));
     expect(bridge.status).toBe(0);
     expect(JSON.parse(bridge.stdout.trim()).hookSpecificOutput.additionalContext).toContain(`Restore packet: ${packets}`);
   });
@@ -293,7 +294,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     expect(marker.deliveryCount).toBe(0);
 
     const wrongTranscript = runBridge(openrigHome, {
-      hook_event_name: "UserPromptSubmit", transcript_path: join(tmpDir, "other.jsonl"),
+      hook_event_name: "SessionStart", transcript_path: join(tmpDir, "other.jsonl"),
     });
     expect(wrongTranscript.status).toBe(0);
     expect(wrongTranscript.stdout).toBe("");
@@ -302,7 +303,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     const bridge = runBridge(openrigHome);
     expect(bridge.status).toBe(0);
     const bridgePayload = JSON.parse(bridge.stdout.trim());
-    expect(bridgePayload.hookSpecificOutput.hookEventName).toBe("UserPromptSubmit");
+    expect(bridgePayload.hookSpecificOutput.hookEventName).toBe("SessionStart");
     expect(bridgePayload.hookSpecificOutput.additionalContext).toContain("OpenRig compaction restore packet is available");
     expect(bridgePayload.hookSpecificOutput.additionalContext).toContain("informational context");
     expect(bridgePayload.hookSpecificOutput.additionalContext).toContain(marker.outputDir);
@@ -452,7 +453,7 @@ const whenReleased = (finish) => { setTimeout(() => process.exit(1), 60000).unre
     expect(run.stderr).toBe("");
     const out = JSON.parse(run.stdout);
     expect(out.continue).toBe(true);
-    expect(out.hookSpecificOutput.hookEventName).toBe(input?.hook_event_name ?? "UserPromptSubmit");
+    expect(out.hookSpecificOutput.hookEventName).toBe(input?.hook_event_name ?? "SessionStart");
     return out.hookSpecificOutput.additionalContext;
   }
 
@@ -484,6 +485,60 @@ whenReleased(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir
     expect(marker.jobId).toBe(sentinel().packetJob.jobId);
     expect(marker.outputDir).toBe(join(tmpDir, "packets", "late-packet"));
     expect(marker.restoreInstruction).toContain(`Pre-compaction restore seed packet prepared at ${join(tmpDir, "packets", "late-packet")}`);
+  });
+
+  // Claude can prepare an automatic compaction long before it compacts, so PreCompact may be followed by ordinary prompts.
+  it("a prompt before the compaction is not offered the packet; the compaction is", () => {
+    runHook(openrigHome, true);
+    const [marker, expected] = [markerFile(), sentinelFile()];
+    const early = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" });
+    expect([early.status, early.stdout, early.stderr]).toEqual([0, "", ""]);
+    expect(readJson(marker)).toMatchObject({ deliveryCount: 0, deliveredAt: null });
+    expect(existsSync(expected)).toBe(true);
+    expect(bridgeContext({ hook_event_name: "SessionStart" })).toContain("OpenRig compaction restore packet is available");
+    expect(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout).toBe("");
+  });
+
+  it("a packet still being built at the compaction is offered on a later prompt", async () => {
+    const hook = slowSkill(`${whenReleased()}import fs from "node:fs"; import path from "node:path";
+const out = process.env.OPENRIG_COMPACTION_OUT_ROOT;
+whenReleased(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), JSON.stringify({ sessionId: null, records: 0 })); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); });
+`);
+    runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
+    const { resultPath } = sentinel().packetJob;
+    // Before the compaction a prompt hears nothing about the build either: that is told once, and it belongs after.
+    expect(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout).toBe("");
+    // PostCompact can't carry context, but it is as good a sign that the compaction happened.
+    expect(runBridge(openrigHome, { hook_event_name: "PostCompact" }).stdout).toBe("");
+    expect(bridgeContext({ hook_event_name: "UserPromptSubmit" })).toContain("the restore packet is still being built");
+    writeFileSync(releaseFile(), "go");
+    await vi.waitFor(() => expect(existsSync(resultPath)).toBe(true), { timeout: 15_000, interval: 100 });
+    expect(bridgeContext({ hook_event_name: "UserPromptSubmit" })).toContain(join(tmpDir, "packets", "late-packet"));
+  });
+
+  // A subagent shares the seat's session and environment; only agent_id tells its events apart.
+  it("a subagent's compaction builds no packet for the seat and doesn't use up the seat's offer", () => {
+    const own = runHook(openrigHome, true, {}, undefined, 0, { agent_id: "agent-1" });
+    expect([own.status, own.stdout, own.stderr]).toEqual([0, "", ""]);
+    expect(existsSync(pendingDir())).toBe(false);
+
+    runHook(openrigHome, true);
+    const before = readFileSync(markerFile(), "utf8");
+    for (const hook_event_name of ["PostCompact", "SessionStart", "UserPromptSubmit"]) {
+      const run = runBridge(openrigHome, { hook_event_name, agent_id: "agent-1" });
+      expect([run.status, run.stdout, run.stderr]).toEqual([0, "", ""]);
+    }
+    expect(readFileSync(markerFile(), "utf8")).toBe(before);
+    expect(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout).toBe("");
+    expect(bridgeContext({ hook_event_name: "SessionStart" })).toContain("OpenRig compaction restore packet is available");
+  });
+
+  it("one compaction doesn't count for the next one's packet", () => {
+    runHook(openrigHome, true);
+    expect(bridgeContext({ hook_event_name: "SessionStart" })).toContain("OpenRig compaction restore packet is available");
+    runHook(openrigHome, true);
+    expect(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout).toBe("");
+    expect(bridgeContext({ hook_event_name: "SessionStart" })).toContain("OpenRig compaction restore packet is available");
   });
 
   it("a background build that fails is recorded, and the bridge names the failure", async () => {
@@ -897,13 +952,13 @@ fs.createReadStream = (target, ...args) => {
     expect(readFileSync(join(result.outputDir, "transcript-narrative.txt"), "utf8")).not.toContain("later turn");
     // The writer's discovered source belongs to the result/keep record, not the hook event's identity.
     const wrongSession = runBridge(openrigHome, {
-      hook_event_name: "UserPromptSubmit", transcript_path: undefined, session_id: "another-session",
+      hook_event_name: "SessionStart", transcript_path: undefined, session_id: "another-session",
     });
     expect(wrongSession.status).toBe(0);
     expect(wrongSession.stdout).toBe("");
     expect(JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8")).deliveryCount).toBe(0);
     const bridge = runBridge(openrigHome, {
-      hook_event_name: "UserPromptSubmit", transcript_path: undefined, session_id: "discovered-session",
+      hook_event_name: "SessionStart", transcript_path: undefined, session_id: "discovered-session",
     });
     expect(bridge.status).toBe(0);
     expect(bridge.stdout.trim()).not.toBe("");
@@ -916,7 +971,7 @@ fs.createReadStream = (target, ...args) => {
   it("the bridge takes a claim before it hands over the path, and tells the agent how to release exactly that claim", async () => {
     expect(runHook(openrigHome).status).toBe(0);
     await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
-    const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit", session_id: "claude-session-1" });
+    const bridge = runBridge(openrigHome, { hook_event_name: "SessionStart", session_id: "claude-session-1" });
     const context = bridgeContextOf(bridge.stdout);
     const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
     expect(context).toContain(`Restore packet: ${marker.outputDir}`);
@@ -934,7 +989,7 @@ fs.createReadStream = (target, ...args) => {
     await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
     const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
     writeFileSync(join(jobsDir(), `${names("result.json")[0]!.replace(/\.result\.json$/, "")}.unavailable.json`), "{}\n");
-    const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout);
+    const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "SessionStart" }).stdout);
     expect(context).not.toContain(`Restore packet: ${marker.outputDir}`);
     expect(context).toContain("cleanup already removed it");
     expect(context).toContain("fall back to the JSONL restore");
@@ -965,7 +1020,7 @@ fs.createReadStream = (target, ...args) => {
     for (const seat of seats) {
       const markerFile = join(openrigHome, "compaction", "restore-pending", `${seat}.json`);
       const marker = JSON.parse(readFileSync(markerFile, "utf8"));
-      const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, { OPENRIG_SESSION_NAME: seat }).stdout);
+      const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "SessionStart" }, { OPENRIG_SESSION_NAME: seat }).stdout);
       expect(context).toContain(`Restore packet: ${marker.outputDir}`);
       expect(existsSync(join(marker.outputDir, "restore-instructions.md"))).toBe(true);
     }

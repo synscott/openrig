@@ -164,10 +164,10 @@ describe("A3-R3 compaction-asset clock/stamp injection (real-spawn)", () => {
       const jsonl = writeFixtureJsonl(dirname(home));
       expect(runHook(home, { transcript_path: jsonl, cwd: dirname(home) }, INJECTED_ISO).status).toBe(0);
       // The delivery event carries the SAME transcript identity the marker recorded (the real
-      // SessionStart/UserPromptSubmit event shape). The bridge's R5 premise gate delivers ONLY
+      // SessionStart event shape). The bridge's R5 premise gate delivers ONLY
       // for the matching compaction — a bare, identity-less payload is (correctly) gated to
       // no-deliver, so exercising the deliveredAt stamp requires passing the real identity.
-      expect(runBridge(home, { hook_event_name: "UserPromptSubmit", transcript_path: jsonl }, INJECTED_ISO).status).toBe(0);
+      expect(runBridge(home, { hook_event_name: "SessionStart", transcript_path: jsonl }, INJECTED_ISO).status).toBe(0);
       expect(runBridge(home, { hook_event_name: "PostCompact" }, INJECTED_ISO).status).toBe(0);
       const m = readMarker(home);
       // Normalize the ephemeral per-run tmp prefix out of outputDir — the timestamped
