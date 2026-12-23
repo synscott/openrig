@@ -209,7 +209,8 @@ export class DraftAwareDelivery {
       result = await this.deliver(session, text, { ...opts,
         onInputEffect: (phase, written) => { inputWritten = true; opts.onInputEffect?.(phase, written); },
         beforeWrite: () => {
-          if (opts.queueWake && !this.wakeApplicable?.(entries)) throw new DeliveryGuardError("draft_wake_superseded", "The queue wake is no longer applicable; no further input was written.");
+          // Only until the paste: a notice for a row that just moved on is harmless, and one left in the input holds everything after it.
+          if (opts.queueWake && !inputWritten && !this.wakeApplicable?.(entries)) throw new DeliveryGuardError("draft_wake_superseded", "The queue wake is no longer applicable; no further input was written.");
           opts.beforeWrite?.();
         },
       });
