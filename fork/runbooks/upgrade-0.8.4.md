@@ -40,6 +40,13 @@ KEEP=~/openrig-builds
    cp packages/cli/openrig-cli-*.tgz "$KEEP/$NEW/"
    ```
 
+   Then install it beside the running build, into `$KEEP/standby`. Seats aren't affected:
+
+   ```
+   node scripts/switch-build.mjs prepare "$KEEP/$NEW"/openrig-cli-*.tgz
+   ```
+
+   Go on only if it prints `ready:` with `$NEW`'s short commit. Not used on the live install yet: it was written after the 0.8.4 install.
 3. Turn Studio off with the **old** build. 0.8 turns it on by default, and it then registers daily writing reminders
    for team leads. Decided on 2026-12-23: keep it off.
 
@@ -82,9 +89,11 @@ Never use `rig down`: it stops the seats.
    ```
 
    Go on only if it prints the new folder and `"ok": true`. If not, start the old build again and stop here. The backup holds private messages: keep it local.
-3. `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz`
-   `rig` is missing for a moment while npm replaces it, so a seat's `rig` command can fail until the daemon is back up.
-   Tell the seats first.
+3. `node scripts/switch-build.mjs switch "$NEW"`
+   It swaps the two builds in one step, so `rig` is never missing, and puts the old build in `$KEEP/standby`. It refuses
+   while the daemon runs, and puts the old build back if the new one doesn't answer. A seat's `rig` command still fails
+   until the daemon is back up, so tell the seats first.
+   If the script fails, `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz` does the same job, with `rig` missing for about 30 s.
 4. Start the daemon with the command in [The daemon's environment](#the-daemons-environment). It took about 5 s,
    including the 26 migrations.
 
@@ -110,7 +119,8 @@ The rehearsal's starts detached none.
 
 1. Save the running daemon's environment again ([how](#the-daemons-environment)), while it still runs.
 2. `rig daemon stop`. Go on only if it prints `Daemon stopped` and nothing listens on 7433 (`ss -ltn`).
-3. `npm install -g "$KEEP/$OLD/openrig-cli-0.7.30.tgz"`
+3. `node scripts/switch-build.mjs switch "$OLD"` from `$SRC`, while the old build is still in `$KEEP/standby`. Otherwise
+   `npm install -g "$KEEP/$OLD/openrig-cli-0.7.30.tgz"`.
 4. Start it with the saved environment, then run the checks above, with `rig --version` showing `6937d3c3`.
 
 This keeps the live database, so nothing is replaced with an older copy. It has only been tried on a copy, where the old
