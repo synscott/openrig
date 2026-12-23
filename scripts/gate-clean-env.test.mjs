@@ -50,6 +50,12 @@ test("the gate's temporary files go in its own folder under the root, removed wh
   assert.deepEqual(readdirSync(tmpRoot), []);
 });
 
+test("the gate runs 10 Vitest workers, or the number its caller sets", (t) => {
+  const { run } = gateWithoutScopes(t, { ...soft, VITEST_MAX_WORKERS: "" }, 'echo "workers: $VITEST_MAX_WORKERS"');
+  assert.match(run().stdout, /^workers: 10$/m);
+  assert.match(run({ VITEST_MAX_WORKERS: "4" }).stdout, /^workers: 4$/m);
+});
+
 test("a gate removes the folder that a killed gate left", (t) => {
   const { run, tmpRoot } = gateWithoutScopes(t, soft, '[ -n "$KILL_GATE" ] && kill -9 $PPID; exit 0');
   assert.equal(run({ KILL_GATE: "1" }).signal, "SIGKILL");

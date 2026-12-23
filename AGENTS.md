@@ -29,6 +29,7 @@ you run it:
   `run-capped: MEMORY CAP HIT` and exit 137: find what grew, don't rerun it as a flake.
   Where the cap can't be set it refuses to start (exit 2); `OPENRIG_GATE_ALLOW_SOFT_CAP=1` overrides that.
   Its temporary files live in memory under `/dev/shm` and count against the cap (`OPENRIG_GATE_TMP_ROOT` moves them).
+- **It runs 10 Vitest workers**, not one per core, so timing tests get a CPU (`VITEST_MAX_WORKERS` changes it).
 - **It is red on this host today**, in the tests listed in `fork/gate-known-failures.json` (temporary rule in
   fork/decisions/0002). Anything else failing is yours.
 - **One gate per machine.** It takes a machine-wide lock and refuses, without waiting, while another gate is running.
