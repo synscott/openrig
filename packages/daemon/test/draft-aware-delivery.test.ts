@@ -1525,6 +1525,39 @@ describe("supported seat and queue integration", () => {
     expect(f.writes).toEqual([]);
   });
 
+  it("submits a queue wake whose row moves on after the paste, so it never blocks the seat's input", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    const id = "wake-intent-" + item.qitemId; f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    let closed = false;
+    f.hooks.sleep = ms => {
+      if (ms !== 200 || closed || !f.bodies.a?.includes(item.qitemId)) return;
+      closed = true; f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId);
+    };
+    await f.repo.drainPendingWakeIntents();
+    expect(closed).toBe(true);
+    expect(f.submissions).toEqual([expect.stringContaining(item.qitemId)]);
+    expect(f.guarded.lookup(id)?.reason).not.toBe("draft_wake_superseded");
+    expect(await f.send("next", "next message", { verify: false })).toMatchObject({ ok: true, sent: true });
+    expect(f.submissions).toHaveLength(2);
+    expect(f.bodies.a).toBe("");
+  });
+
+  it("still withholds Enter when a person types after the paste of a wake whose row moved on", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    let typed = false;
+    f.hooks.sleep = ms => {
+      if (ms !== 200 || typed || !f.bodies.a?.includes(item.qitemId)) return;
+      typed = true; f.bodies.a += " a person's words"; f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(item.qitemId);
+    };
+    await f.repo.drainPendingWakeIntents();
+    expect(typed).toBe(true);
+    expect(f.submissions).toEqual([]);
+    expect(f.bodies.a).toContain("a person's words");
+  });
+
   it("a wake refused as no longer applicable takes no held message's place: the sender's earlier held message stays held", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     f.outbox.retain({ outboxId: "held-earlier", senderSession: "sender@test", destinationSession: "worker@test", body: "earlier held request" }, f.guard.target("worker@test"));
