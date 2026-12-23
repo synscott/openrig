@@ -7107,10 +7107,13 @@ export class QueueRepository {
           transitionNote: `blocker custody moved from ${input.qitemId} to ${successor.qitemId}`,
           identityProvenance: input.identityProvenance });
         const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
-        const retainedTimer = oldWake?.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, successor.qitemId);
-        if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
+        // The row is still parked, so the wake its owner asked for stays, with its deadline. Only a spent one gives way
+        // to the blocker. The successor's close releases the row by blocked_on, whichever wake is recorded.
+        const keptWake = oldWake && oldWake.kind !== "blocker"
+          && ((oldWake.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, successor.qitemId))
+            || jobs.getById(oldWake.ref)?.state === "active") ? oldWake : null;
         this.wakeRepo.record({ transitionId: rebound.transitionId, qitemId: r.qitem_id, phase: "armed",
-          kind: retainedTimer ? "timer" : "blocker", ref: retainedTimer ? oldWake!.ref : successor.qitemId, deliveryStatus: null });
+          kind: keptWake?.kind ?? "blocker", ref: keptWake?.ref ?? successor.qitemId, deliveryStatus: null });
         const event = this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId: r.qitem_id,
           fromState: "blocked", toState: "blocked", closureReason: null, closureTarget: null,
           actorSession: input.actorSession, summary: this.getById(r.qitem_id)?.summary ?? null });
