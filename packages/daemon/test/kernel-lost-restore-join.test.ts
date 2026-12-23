@@ -5,7 +5,7 @@
 // routes; terminal and provider I/O are fixtures, with the automatic launch held at a gate.
 // Derived from dev-review's boundary reproductions in its reviews of bc72e6bf and 0bd8f934.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { corrected, external, heldRestore, name, released, token } from "./helpers/held-kernel-restore.js";
 
 describe("manual up while daemon start restores the kernel", () => {
@@ -151,6 +151,23 @@ describe("manual up while daemon start restores the kernel", () => {
         expect(JSON.stringify(body)).not.toContain("no second restore was started");
       } finally { h.close(); }
     });
+
+  it.each(["during", "after"] as const)("a manual up %s the restore takes the ordinary path when a restored seat's terminal can't be checked", async when => {
+    const h = await heldRestore({ at: "create" });
+    try {
+      // The next check of the restored seat after its restore is the join's own; it fails once.
+      h.eventBus.subscribe(event => { if (event.type === "restore.completed" && when === "during") vi.mocked(h.tmux.hasSession).mockRejectedValueOnce(new Error("fixture tmux error")); });
+      const request = when === "during" ? h.up() : null;
+      if (request) await h.upWaits();
+      await h.finish();
+      if (when === "after") vi.mocked(h.tmux.hasSession).mockRejectedValueOnce(new Error("fixture tmux error"));
+      const response = await (request ?? h.up());
+      const body = await response.text();
+      expect(response.status, body).toBeLessThan(500);
+      expect(body).not.toContain("fixture tmux error");
+      expect(body).not.toContain("no second restore was started");
+    } finally { h.close(); }
+  });
 
   it("a plan stays read-only and is not merged", async () => {
     const h = await heldRestore({ at: "create" });

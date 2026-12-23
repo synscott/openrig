@@ -298,11 +298,12 @@ async function keptDownTerminalAbsent(db: Database.Database, snapshot: Snapshot,
   catch { return false; }
 }
 
-/** Whether a seat the attempt launched still has its terminal. Without a terminal server to ask, that isn't checked. */
+/** Whether a seat the attempt launched still has its terminal. Without a terminal adapter, that isn't checked; a check that
+ *  fails reads false, so the request takes the ordinary path. */
 async function launchedTerminalPresent(db: Database.Database, attempt: AutomaticRestore, sessionId: string): Promise<boolean> {
   if (!attempt.hasSession) return true;
   const row = db.prepare("SELECT session_name AS sessionName FROM sessions WHERE id = ?").get(sessionId) as { sessionName: string } | undefined;
-  return !!row && attempt.hasSession(row.sessionName);
+  try { return !!row && await attempt.hasSession(row.sessionName); } catch { return false; }
 }
 
 /** Launched terminals remain present; a pool agent this attempt kept down remains absent. The terminal of a seat it left
@@ -389,7 +390,7 @@ export async function joinAutomaticRestore(
     };
     if (!keptHeld()) return null;
     for (const k of kept) if (!attempt.leftAlone.has(k.nodeId) && !(await keptDownTerminalAbsent(db, snapshot, k.nodeId, attempt.probeSession))) return null;
-    // A seat whose launch failed has no terminal to keep: the outcome says so itself.
+    // A seat the outcome reports as failed needs no terminal, whether or not its launch left one.
     for (const node of outcome.ok && outcome.result.ok ? outcome.result.result.nodes : []) {
       const sessionId = node.status === "failed" ? undefined : attempt.launched.get(node.nodeId);
       if (sessionId && !(await launchedTerminalPresent(db, attempt, sessionId))) return null;
