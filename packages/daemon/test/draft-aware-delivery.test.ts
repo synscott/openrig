@@ -4224,6 +4224,22 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
       expect(repo.draftRefusedWakeSeats()).toEqual([]);
     });
 
+  it.each(["off", "draft-aware"] as const)("a draft typed while the offer prepares its paste is left alone, and the notice stays owed (typing guard %s)", async guard => {
+    const t = await refusedOnce();
+    if (guard !== "off") await t.f.enable();
+    t.f.bodies.a = "";
+    t.f.hooks.load = () => { t.f.bodies.a = "just typed"; };
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.f.writes).toEqual([]);
+    expect(t.f.submissions).toEqual([]);
+    expect(t.f.bodies.a).toBe("just typed");
+    expect(t.wake()).toBe("failed");
+    expect(t.f.repo.draftRefusedWakeSeats()).toHaveLength(1);
+    t.f.hooks.load = undefined; t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(t.arrived()).toHaveLength(1);
+  });
+
   it("after the setting changes to deliver, the offer still leaves the draft alone, and the notice arrives once it's gone", async () => {
     const setting: { runtime: string; draftDelivery: "deliver" | "refuse"; appendPaste: boolean } = { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true };
     const f = fixture(undefined, setting);

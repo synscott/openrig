@@ -133,10 +133,10 @@ it("a prompt-clear retry leaves an uncertain correlated return unsent, while gen
   expect(f.outbox.getById(peer)?.deliveryState).toBe("delivered");
 });
 
-it.each(["offer", "clear pass"] as const)("a wake released from its group is checked at its own send too: a restore due by then keeps it owed (%s)", async by => {
-  let owed = false;
+/** A handed-back result and the wake of the row it unparks: one group, the unparked row's wake first. */
+async function returnedGroup(hasPendingPostCompactStage: () => boolean = () => false) {
   const f = fixture();
-  const queue = new QueueRepository(f.db, f.bus, { hasPendingPostCompactStage: () => owed, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+  const queue = new QueueRepository(f.db, f.bus, { hasPendingPostCompactStage, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   queue.attachOutbox(f.outbox);
   const blocker = await queue.create({ sourceSession: "owner@demo", destinationSession: "worker@demo", body: "work", nudge: false });
   const waiter = await queue.create({ sourceSession: "owner@demo", destinationSession: "owner@demo", body: "wait", nudge: false });
@@ -146,6 +146,12 @@ it.each(["offer", "clear pass"] as const)("a wake released from its group is che
   const resultId = WAKE_INTENT_PREFIX + returned.created.qitemId;
   const peer = (f.db.prepare("SELECT outbox_id FROM outbox_entries WHERE audit_pointer=?").get(waiter.qitemId) as { outbox_id: string }).outbox_id;
   const states = () => [resultId, peer].map(id => f.outbox.getById(id)?.deliveryState);
+  return { queue, resultId, peer, states };
+}
+
+it.each(["offer", "clear pass"] as const)("a wake released from its group is checked at its own send too: a restore due by then keeps it owed (%s)", async by => {
+  let owed = false;
+  const { queue, resultId, peer, states } = await returnedGroup(() => owed);
   let refused = true;
   const arrived: string[][] = [];
   queue.attachTransport({ send: async (_target, _text, opts) => {
@@ -172,6 +178,27 @@ it.each(["offer", "clear pass"] as const)("a wake released from its group is che
   owed = false;
   await pass();
   expect(arrived).toEqual([[peer], [resultId]]);
+  expect(states()).toEqual(["delivered", "delivered"]);
+});
+
+it("the offer stops when a split group's first wake is refused again: the released one isn't tried, and both arrive later", async () => {
+  const { queue, resultId, peer, states } = await returnedGroup();
+  let refused = true, split = false;
+  const tried: string[][] = [];
+  queue.attachTransport({ send: async (_target, _text, opts) => {
+    const kept = split ? opts?.recheckMembers?.(input => input.source !== "openrig", false) : undefined;
+    tried.push(kept ? kept.outboxIds : opts?.committedOutboxIds ?? []);
+    return refused ? { ok: false, sent: false, reason: "target_needs_input", error: "Refused: 'owner@demo' is at an interactive prompt (prompt_draft). No text was sent." }
+      : { ok: true, verified: true };
+  } });
+  await queue.drainPendingWakeIntents();
+  tried.length = 0; split = true;
+  expect(await queue.retryDraftRefusedWakesOnIdle("owner@demo", "idle")).toBe("draft");
+  expect(tried).toEqual([[peer]]);
+  expect(states()).toEqual(["failed", "failed"]);
+  refused = false;
+  await queue.retryDraftRefusedWakesOnIdle("owner@demo", "idle");
+  expect(tried).toEqual([[peer], [peer], [resultId]]);
   expect(states()).toEqual(["delivered", "delivered"]);
 });
 

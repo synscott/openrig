@@ -3008,6 +3008,8 @@ export class QueueRepository {
     // One attempt per member for the whole pass: they inherit this pass's history, less themselves (released before any
     // send, so never attempted), so nothing already sent here is regrouped, and each released member gets one attempt.
     for (const entry of released) attempted.delete(entry.outboxId);
+    // The periodic offer stops at its first refusal (resendPromptRefusedWakes): the members not tried yet stay owed.
+    if (retry?.leaveDraft && wakeRefusalOf(outcome.nudgeResult)) return reportedState;
     for (const entry of released) {
       await this.deliverWakeIntent(entry.outboxId, attempted, eligible, undefined, undefined, retry).catch((err) => console.error(`Queue wake delivery failed for ${entry.outboxId}:`, err));
     }

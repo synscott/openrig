@@ -4713,7 +4713,13 @@ export class SessionTransport {
       if (cancel?.aborted) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the paste");
       beforeEnter?.();
     } : opts?.beforeWrite;
-    const preserveInput = opts?.preserveInput ? async () => {
+    // A retry no one asked for reads the box once more after the buffer setup: what a person typed since the check above
+    // stops it with nothing pasted, and it stays owed.
+    const preserveInput = opts?.leaveDraft && boxRuntime ? async () => {
+      const box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
+      if (box.status === "typed" || box.status === "typed-with-suggestion")
+        throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, "A draft was typed while the held message's retry was prepared; nothing was pasted.");
+    } : opts?.preserveInput ? async () => {
       const readBox = async () => runtime === "claude-code" || runtime === "codex"
         ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName) : null;
       const box = opts?.readinessFromPaneOnly && runtime === "claude-code"
