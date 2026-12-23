@@ -5,6 +5,7 @@
 # <max> is a systemd size (200M, 8G). The command runs in its own systemd user scope with MemoryMax=<max> and
 # MemorySwapMax=0, and keeps its environment, working directory and output. The exit code is the command's own, or
 # 137 with a "MEMORY CAP HIT" line when the cap killed one of its processes: that is a leak to find, not a test to rerun.
+# When the command ends, or this script gets HUP, INT or TERM, whatever still runs in the scope is stopped too.
 # Without systemd user scopes it warns and caps each Node process's heap instead (NODE_OPTIONS=--max-old-space-size),
 # which does not bound the total. With --require-hard-cap before <max>, it refuses instead (exit 2).
 # While a gate runs it doesn't start the command (exit 3), or only warns when that names a few test files
@@ -48,10 +49,24 @@ export OPENRIG_BESIDE_GATE=1
 # OpenRig gives seats DBUS_SESSION_BUS_ADDRESS=disabled:, which systemd-run can't connect to. Without the variable it
 # finds the user's systemd through XDG_RUNTIME_DIR. The inner `env` gives the command its caller's value back.
 if why=$(env -u DBUS_SESSION_BUS_ADDRESS systemd-run --user --scope -q -p MemoryMax=64M true 2>&1); then
-  OPENRIG_RUN_CAPPED_SCOPE=1 exec env -u DBUS_SESSION_BUS_ADDRESS \
-    systemd-run --user --scope -q -p MemoryMax="$max" -p MemorySwapMax=0 -p OOMPolicy=continue \
+  # This shell stays outside the scope, to stop it: a daemon that a test detached outlives the command and its signals.
+  unit="run-capped-$$-$(date +%s).scope"
+  capped=
+  trap 'env -u DBUS_SESSION_BUS_ADDRESS systemctl --user stop "$unit" 2>/dev/null' EXIT
+  # The kill is for a systemd-run that has no scope yet: it would make one after the stop.
+  trap 'kill "$capped" 2>/dev/null; exit 129' HUP
+  trap 'kill "$capped" 2>/dev/null; exit 130' INT
+  trap 'kill "$capped" 2>/dev/null; exit 143' TERM
+  # In the background, because a trap waits for a foreground command to end. The shell gives a background command no
+  # input and makes it ignore INT and QUIT: fd 3 and --default-signal undo that.
+  { OPENRIG_RUN_CAPPED_SCOPE=1 env -u DBUS_SESSION_BUS_ADDRESS \
+    systemd-run --user --scope -q --unit="$unit" -p TimeoutStopSec=10 -p MemoryMax="$max" -p MemorySwapMax=0 -p OOMPolicy=continue \
     ${OPENRIG_RUN_CAPPED_CPUS:+-p CPUQuota=$((OPENRIG_RUN_CAPPED_CPUS * 100))%} \
-    env ${DBUS_SESSION_BUS_ADDRESS+"DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"} "$0" "$max" "$@"
+    env --default-signal=INT,QUIT ${DBUS_SESSION_BUS_ADDRESS+"DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"} \
+    "$0" "$max" "$@" <&3 3<&- & } 3<&0
+  capped=$!
+  wait "$capped"
+  exit
 fi
 
 if [ -n "$require_hard_cap" ]; then

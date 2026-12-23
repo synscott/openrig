@@ -35,15 +35,24 @@ if ! tmp=$(mktemp -d "$tmp_root/openrig-gate.XXXXXX") || ! exec 9<"$tmp" || ! fl
   exit 2
 fi
 trap 'rm -rf "${tmp:?}"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# run-capped.sh ends everything the gate started. Waiting for it keeps the folder until nothing writes there any more.
+capped=
+stop() {
+  [ -n "$capped" ] && kill "$capped" 2>/dev/null && wait "$capped"
+  exit "$1"
+}
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
 export TMPDIR="$tmp"
 # Why 10: on this 16-core host Vitest starts 15 workers by default. With 15, some task was waiting for a CPU 23% of the
 # time and tests ran into their 20 s limits. With 10 it was 3%, two gates in a row were green, neither took longer, and
 # about 6 cores stayed free for the fleet (2026-12-22). A caller's own VITEST_MAX_WORKERS wins.
 export VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-10}"
-"$(dirname "$0")/run-capped.sh" $require "$memory_max" npm run gate
+# In the background, because a trap waits for a foreground command to end. fd 3 gives it this script's input.
+{ "$(dirname "$0")/run-capped.sh" $require "$memory_max" npm run gate <&3 3<&- & } 3<&0
+capped=$!
+wait "$capped"
 code=$?
 if [ "$code" = 137 ]; then
   # Files in memory outlive the process that wrote them, so a full folder gets run-capped.sh killed before it can say so.
