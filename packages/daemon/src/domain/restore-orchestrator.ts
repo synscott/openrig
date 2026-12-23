@@ -844,11 +844,14 @@ export class RestoreOrchestrator {
     }
   }
 
+  /** `namedAgent`: the caller named these seats itself (`rig launch --seats`), so each returns to its current conversation,
+   *  as `launchSingleNode`'s seat does. A launch of whatever seats are left (fleet recovery) doesn't set it. */
   async launchNodeSubset(rigId: string, logicalIds: string[], opts?: {
     adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
     fsOps?: { exists(path: string): boolean };
     holdReason?: string;
     snapshotId?: string;
+    namedAgent?: boolean;
   }): Promise<NarrowLaunchResult> {
     return this.launchNodeTargets(rigId, logicalIds, { ...opts, nonTargetMode: "detach_and_hold" });
   }
