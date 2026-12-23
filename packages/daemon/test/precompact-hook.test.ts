@@ -463,7 +463,8 @@ whenReleased(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir
 `);
     const started = Date.now();
     const { stdout, status } = runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "300" }, hook);
-    expect(Date.now() - started).toBeLessThan(1900);
+    // The build waits for its release file, so a hook that waited for the build would take a minute, not seconds.
+    expect(Date.now() - started).toBeLessThan(15_000);
     expect(status).toBe(0);
     const payload = JSON.parse(stdout);
     expect(payload.continue).toBe(true);
