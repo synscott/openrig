@@ -3251,8 +3251,7 @@ export class QueueRepository {
       if (paused()) return "paused";
       // One that couldn't be tried (its entry is uncertain, or bound to an earlier pane) says nothing about the draft, so
       // it doesn't hold back the next.
-      const tried = await this.resendPromptRefusedWakes(addresses, [row], isDraftWakeRefusal);
-      if (tried && refused(row.qitem_id)) return "draft";
+      if (await this.resendPromptRefusedWakes(addresses, [row], isDraftWakeRefusal, true)) return "draft";
     }
     return "done";
   }
@@ -3286,15 +3285,21 @@ export class QueueRepository {
       .all(...(addresses ?? []), CLAIM_OVERRIDDEN_WAKE_PREFIX, CLAIM_OVERRIDDEN_WAKE_END, ...(addresses ?? [])) as PromptRefusedWake[];
   }
 
-  /** Sends these again, with only such correlated wakes as `retries` accepts by their refusal. Whether any was tried. */
+  /** Sends these again, with only such correlated wakes as `retries` accepts by their refusal. Whether one was tried and
+   *  refused again; `untilRefused` stops there. */
   private async resendPromptRefusedWakes(addresses: readonly string[], rows: readonly PromptRefusedWake[],
-    retries: (result: string | null | undefined) => boolean): Promise<boolean> {
-    let tried = false;
+    retries: (result: string | null | undefined) => boolean, untilRefused = false): Promise<boolean> {
+    let refusedAgain = false;
+    const stillRefused = (qitemId: string) => isPromptOwnedWakeRefusal(this.getById(qitemId)?.lastNudgeWireResult);
+    // A row can have several notices, one for each handoff that overrode its holder, but it keeps only the last result. So
+    // its notices qualify by the refusal it had when its turn began: one that arrives doesn't drop the others.
+    const refusalAtTurn = new Map<string, string | null | undefined>();
     // Correlation may expand the group or release members for separate sends. Each claim must
     // independently qualify for this pass; general recovery keeps its broader policy.
     const eligible = (entry: OutboxEntry): boolean => {
       if (entry.deliveryState !== "failed" || !entry.auditPointer) return false;
-      const current = this.getById(entry.auditPointer), refusal = current?.lastNudgeWireResult;
+      const current = this.getById(entry.auditPointer);
+      const refusal = refusalAtTurn.has(entry.auditPointer) ? refusalAtTurn.get(entry.auditPointer) : current?.lastNudgeWireResult;
       const notice = entry.outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX);
       return (current?.state === "pending" || notice) && addresses.includes(current?.destinationSession ?? "")
         && retries(refusal);
@@ -3305,19 +3310,30 @@ export class QueueRepository {
         WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?`).all(row.qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string; delivery_state: string }> : [];
       if (intents.length) {
         // Claims, known delivery, uncertainty and deliberate holds are not a prompt-refused wake.
-        for (const intent of intents) if (intent.delivery_state === "failed" && await this.deliverWakeIntent(intent.outbox_id, attempted, eligible) !== "skipped") tried = true;
+        refusalAtTurn.set(row.qitem_id, this.getById(row.qitem_id)?.lastNudgeWireResult);
+        for (const intent of intents) {
+          if (intent.delivery_state !== "failed") continue;
+          if (await this.deliverWakeIntent(intent.outbox_id, attempted, eligible) !== "failed" || !stillRefused(row.qitem_id)) continue;
+          refusedAgain = true;
+          if (untilRefused) return true;
+        }
+        refusalAtTurn.delete(row.qitem_id);
       } else if (!this.resendingNudges.has(row.qitem_id)) {
         // Older/non-precommitted nudges retain the existing best-effort path. They have no entry to claim, so one sender
         // at a time, and only while the row still says the wake was refused: the clear pass and the offer can overlap.
         const current = this.getById(row.qitem_id);
         if (current?.state !== "pending" || !retries(current.lastNudgeResult)) continue;
-        tried = true;
+        // maybeNudge never sends these: without a try, their old refusal says nothing about the draft.
+        if (this.transferFence(row.qitem_id) || this.informationOnly(row.qitem_id)) continue;
         this.resendingNudges.add(row.qitem_id);
         try { await this.maybeNudge(row.qitem_id, row.destination_session, undefined, row.source_session); }
         finally { this.resendingNudges.delete(row.qitem_id); }
+        if (!stillRefused(row.qitem_id)) continue;
+        refusedAgain = true;
+        if (untilRefused) return true;
       }
     }
-    return tried;
+    return refusedAgain;
   }
 
   /** The rule for re-sending a wake recorded unroutable once its seat may be back, shared by the stuck sweep and

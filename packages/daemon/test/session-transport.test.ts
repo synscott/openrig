@@ -2139,7 +2139,9 @@ describe("SessionTransport", () => {
         occurredAt: new Date(now.getTime() - (index + 1) * 1000).toISOString() }).ok).toBe(true);
     }
     const sendText = vi.fn(async () => ({ ok: true as const }));
-    const transport = createTransport(mockTmux({ sendText }), { agentActivityStore, now: () => now, sleep: async () => undefined });
+    // Time passes only while the wait sleeps, so an unknown state uses up the wait at once.
+    let waited = 0;
+    const transport = createTransport(mockTmux({ sendText }), { agentActivityStore, now: () => now, sleep: async (ms) => { waited += ms; }, monotonicNow: () => waited });
     const result = await transport.send("dev-impl@my-rig", "follow-on work", { waitForIdleMs: 10_000 });
     expect(result).toMatchObject({ ok, activity: { state, rawEvent: newer } });
     expect(sendText).toHaveBeenCalledTimes(ok ? 1 : 0);

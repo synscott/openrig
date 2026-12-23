@@ -67,7 +67,7 @@ async function sweep(packages, part) {
       const { code, output } = await new Promise((done) => execFile(join(root, "scripts/run-capped.sh"),
         ["4G", "npx", "vitest", "run", file.slice(`packages/${name}/`.length)],
         { cwd: join(root, "packages", name), timeout: 600_000, maxBuffer: 1 << 28, env: { ...env, VITEST_MAX_WORKERS: "1",
-          OPENRIG_LATE_STEP: limits.join(","), OPENRIG_LATE_STEP_LOG: log, NODE_OPTIONS: `--import ${fileURLToPath(import.meta.url)}` } },
+          OPENRIG_LATE_STEP: limits.join(","), OPENRIG_LATE_STEP_LOG: log, NODE_OPTIONS: `--import ${import.meta.url}` } },
         (error, stdout, stderr) => done({ code: error ? error.code ?? 1 : 0, output: stdout + stderr })));
       if (code) failed++;
       const held = readFileSync(log, "utf8").split("\n").length - 1;

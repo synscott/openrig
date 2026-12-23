@@ -442,8 +442,8 @@ describe("tmuxControlExec", () => {
     const exec = tmuxControlExec(fallback, { spawnClient: () => client.child, replyTimeoutMs: 200, now: () => clock });
 
     const reads = [1, 2, 3].map((n) => exec(["tmux", "display-message", "-p", "-t", "=seat@rig:", `r${n}`]));
-    await vi.waitFor(() => expect(client.written).toHaveLength(3), { interval: 5 });
-    deadline.release();
+    try { await vi.waitFor(() => expect(client.written).toHaveLength(3), { interval: 5 }); }
+    finally { deadline.release(); }
     // 360 ms in all, each reply within 120 ms of the one before.
     for (const n of [1, 2, 3]) {
       clock += 120;
