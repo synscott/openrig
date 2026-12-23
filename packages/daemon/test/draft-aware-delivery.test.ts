@@ -3912,6 +3912,47 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(t.arrived()).toHaveLength(1);
   });
 
+  // The daemon stops while a retry holds its claim: the image of the database is what the next daemon starts from.
+  const stoppedDuring = async (t: Awaited<ReturnType<typeof refusedOnce>>, at: "waiting to be typed" | "being typed", by: "offer" | "clear pass") => {
+    let image: Buffer | undefined;
+    const send = t.f.transport.send.bind(t.f.transport);
+    vi.spyOn(t.f.transport, "send").mockImplementationOnce(async (session, text, opts) => {
+      if (at === "being typed") opts?.beforeWrite?.();
+      image = t.f.db.serialize();
+      return send(session, text, opts);
+    });
+    await (by === "offer" ? t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : t.f.repo.retryPromptWakesOnClear("worker@test", "idle"));
+    const next = fixture(image!, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+    const wake = () => next.outbox.getById("wake-intent-" + t.qitemId)!;
+    expect(wake().deliveryState).toBe("sending");
+    next.repo.reconcileAbandonedWakeIntents();
+    return { next, wake };
+  };
+
+  it.each(["offer", "clear pass"] as const)("a daemon stopped before a retry typed anything leaves the notice owed as it was, and it arrives once when the draft goes (%s)", async by => {
+    const t = await refusedOnce();
+    const before = t.f.outbox.getById("wake-intent-" + t.qitemId)!;
+    const { next, wake } = await stoppedDuring(t, "waiting to be typed", by);
+    expect(wake()).toMatchObject({ deliveryState: "failed", tags: before.tags });
+    next.bodies.a = "a person's draft";
+    await next.repo.drainPendingWakeIntents(); // startup's own try meets the same draft
+    expect(wake().deliveryState).toBe("failed");
+    expect(next.submissions).toEqual([]);
+    next.bodies.a = "";
+    for (let i = 0; i < 2; i++) await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(wake().deliveryState).toBe("delivered");
+    expect(next.submissions).toHaveLength(1);
+  });
+
+  it.each(["offer", "clear pass"] as const)("a daemon stopped once a retry may have typed leaves the notice uncertain, and no retry sends it again (%s)", async by => {
+    const { next, wake } = await stoppedDuring(await refusedOnce(), "being typed", by);
+    expect(wake().deliveryState).toBe("indeterminate");
+    next.bodies.a = "";
+    await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    await next.repo.retryPromptWakesOnClear("worker@test", "idle");
+    expect(next.submissions).toEqual([]);
+  });
+
   it("two refused notices: the first refusal ends the pass, and both arrive in order when the draft goes", async () => {
     const t = await refusedOnce();
     const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
