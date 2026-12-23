@@ -2348,11 +2348,12 @@ const evidenceOnlyObservers = new WeakSet<NonNullable<SendOpts["onInputEffect"]>
  *  to the model at a turn boundary, so it can't run what is checked or done at the moment of writing (a write-time
  *  check, an input-effect callback, staged or exact text, an idle or draft rule), it can't hold a send to an original
  *  conversation, and Claude runs a slash command only from typed input. Those, and a caller that can't represent a
- *  queued message, are typed as today. */
+ *  queued message, are typed as today. A refused queue wake's retry carries such a check: the bridge keeps a wake through
+ *  a drain, but not until a restore is done. */
 function bridgeable(text: string, opts?: SendOpts): boolean {
   if (!opts) return !/^\s*\/[A-Za-z]/.test(text);
   return !opts.hookBridgeFallback && !opts.noHookBridge && !opts.expectedIdentity && !opts.deliverNowOrNotAtAll && !opts.submitOnly && !opts.dangerouslyInteract
-    && !opts.beforeWrite && (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) && !opts.postCompactTurnBoundary && !opts.readinessFromPaneOnly && !opts.preserveInput
+    && !(opts.queueWake && opts.retryAdmission) && !opts.beforeWrite && (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) && !opts.postCompactTurnBoundary && !opts.readinessFromPaneOnly && !opts.preserveInput
     && !opts.allowDraftWhileIdle && !opts.allowUnknownWhileIdle && !opts.typeWithoutChecking && opts.exactText === undefined && !opts.typedExactly
     && opts.expectedStagedText === undefined && !opts.requireFullStagedText && !opts.onStartupMismatch
     && !/^\s*\/[A-Za-z]/.test(text);
