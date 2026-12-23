@@ -173,9 +173,14 @@ request proved this with a dry run through every tier.
 ## 6. Hand it over
 
 `rig queue create --destination operator-agent@kernel --tags ship-pr,ready-to-merge --summary "Ready to merge: PR #<n>
-(<tier>)" --body-file <file>`. The body is the ship summary: link, tier, head SHA, gate verdict, review row and
-outcome, anything unresolved, and for high the Codex review row and the way back. A red gate isn't handed over:
-find the cause and fix it (fork/decisions/0006). Then close or hand back your own row.
+(<tier>)" --body-file <file>`. The body is the ship summary: link, tier, head SHA, gate verdict, anything unresolved, and:
+
+- **every tier:** the seat review's row and outcome;
+- **daemon or CLI code at any tier, and everything at high:** the Codex review's row and outcome;
+- **high:** the way back.
+
+operator-agent checks these before it merges, because the tick doesn't check them all (fork/decisions/0006). A red gate
+isn't handed over: find the cause and fix it. Then close or hand back your own row.
 
 ## 7. After the merge
 

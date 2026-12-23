@@ -10,8 +10,11 @@ workflow files are upstream's and stay as they are, so pull requests report no c
 local gate, `npm run gate` (`scripts/gate-lane.mjs`): typecheck and the full test suite, with a verdict bound to the
 commit it ran on.
 
-GitHub's API still says `enabled: true` for Actions here, and no run has appeared since 2026-10-21. The check that Actions
-is really off is that a push starts no new run.
+GitHub's API still says `enabled: true` for Actions here, which doesn't match. No run has appeared since 2026-10-21, although
+pull requests into `main` have been opened since. To check again, open a pull request into `main` or merge one, then look for
+a new run (`gh api 'repos/synscott/openrig/actions/runs?per_page=1'`). With Actions on, either would start one:
+`portability-report.yml` runs for every pull request into `main`, and `tests.yml` for every push to `main`. A push to a work
+branch shows nothing, because no workflow runs for an ordinary one.
 
 ## Decision
 

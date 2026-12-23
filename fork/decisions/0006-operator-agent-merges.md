@@ -35,10 +35,12 @@ other agent merges, and nobody asks Syn first.
 
 ## Consequences
 
-- Ready pull requests go to operator-agent@kernel as queue rows (the `ship-pr` skill, step 6). The ship loop checks only the
-  gate, and the seat review for medium and high. The row names the other reviews.
-  Before merging high risk, operator-agent checks the Codex review and the way back itself, because the ship loop no longer
-  stops there.
+- Ready pull requests go to operator-agent@kernel as queue rows (the `ship-pr` skill, step 6). The row names every review the
+  table asks for, and the way back for high risk.
+- The ship loop checks only the gate, and the seat review for medium and high. So before every merge operator-agent checks
+  the rest of the table itself, against the commit being merged: the seat review at low risk too, the Codex review for
+  daemon and CLI code at every tier and for everything at high risk, and the way back for high risk. If one is missing or
+  is for an older commit, the row goes back to the author.
 - A new commit after the gate or a review needs both again.
 - `needs-decision` rows (0004) are for main-lead.
 - `humanApprovalFor` in `.github/ship-pr.json` is empty. A high-risk pull request still stops at "park" like every other
