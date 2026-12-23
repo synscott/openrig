@@ -3874,6 +3874,36 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(t.arrived()).toHaveLength(1);
   });
 
+  // The seat's tmux session is worker@test; its place in the rig also gives it the address dev-impl@test. Its activity and
+  // its pane are known by the tmux name alone.
+  it.each(["refused notice", "held wake", "held message"] as const)("a %s addressed to the seat's second name is offered again too, and arrives once", async kind => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true, ...(kind === "refused notice" ? { draftDelivery: "refuse" as const } : {}) });
+    f.db.prepare("UPDATE nodes SET logical_id = 'dev.impl' WHERE id = 'a'").run();
+    if (kind !== "refused notice") await f.enable();
+    const registry = new SessionRegistry(f.db);
+    const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, resolveSessionAddresses: name => registry.sessionAddresses(name),
+      loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(f.outbox);
+    f.bodies.a = "a person's draft";
+    let id = "plain-message";
+    if (kind === "held message") {
+      expect(await f.transport.send("dev-impl@test", "the work", { deliveryId: id, actorSession: "pm@test", verify: true })).toMatchObject({ outcome: "retained" });
+    } else {
+      id = "wake-intent-" + (await repo.create({ sourceSession: "pm@test", destinationSession: "dev-impl@test", body: "the work" })).qitemId;
+      await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe(kind === "held wake" ? "retained" : "failed"));
+    }
+    let sweepCompleted = () => {}, now = Date.now() + 60_000;
+    attachDraftHeldReoffer({ attachSweepCompleted: listener => { sweepCompleted = listener; }, paneActivity: name => name === "worker@test" ? 1 : undefined },
+      repo, name => name === "worker@test" ? "idle" : undefined, { now: () => now });
+    f.bodies.a = ""; f.advance(60_000);
+    for (let i = 0; i < 3; i++) {
+      sweepCompleted();
+      await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe("delivered"));
+      now += 60_000;
+    }
+    expect(f.submissions).toHaveLength(1);
+  });
+
   it("a draft that stays is read twice, then only when the pane changes, and is never written to", async () => {
     const t = await refusedOnce();
     const { sweep, passes } = t.sweeper();
