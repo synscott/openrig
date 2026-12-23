@@ -247,18 +247,18 @@ test("draft post covers the work since the end of the team's last daily post; wr
   const inPress = filesUnder(pressDir);
   fs.writeFileSync(out, JSON.stringify({ ...d, title: "Two things shipped", summary: "The shop finished two things.", lines: d.lines.map((l) => ({ ...l, what: "Finished [it](mention:1)." })) }));
   await run$(process.execPath, [script, "write", "post", out, ...where], { env: rig.env });
-  const next = unpostedSince(pressDir, { team: "shop", now: Date.now(), timeZone: "UTC", records }, press);
+  const next = unpostedSince(pressDir, { team: "demo-shop", now: Date.now(), timeZone: "UTC", records }, press);
   assert.deepEqual([next.since, next.from], [Date.parse(d.daily.until), "daily"]);
-  const kept = JSON.parse(fs.readFileSync(path.join(records, "shop.json"), "utf8"));
-  assert.deepEqual([kept[0].team, kept[0].post, kept[0].until], ["shop", next.post, d.daily.until], "newest first, in the data folder");
+  const kept = JSON.parse(fs.readFileSync(path.join(records, "demo-shop.json"), "utf8"));
+  assert.deepEqual([kept[0].team, kept[0].post, kept[0].until], ["demo-shop", next.post, d.daily.until], "newest first, in the data folder");
   // The Press gained the post and nothing else: no record where Files could show it.
   assert.deepEqual(filesUnder(pressDir).filter((f) => !inPress.includes(f)), [next.post]);
   // Another agent's post (no daily mark) records nothing.
   const other = path.join(dir, "other.json");
   fs.writeFileSync(other, JSON.stringify({ kind: "post", id: "review-pack", date: d.date, team: "review-pack", author: "advisor@demo", title: "The pack", summary: "Done.", lines: [{ who: "advisor@demo", what: "Shipped it.", links: [] }] }));
   await run$(process.execPath, [script, "write", "post", other, ...where], { env: rig.env });
-  assert.deepEqual(fs.readdirSync(records), ["shop.json"]);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(records, "shop.json"), "utf8")), kept);
+  assert.deepEqual(fs.readdirSync(records).sort(), ["demo-shop.json", "shop.json"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(records, "demo-shop.json"), "utf8")), kept);
   assert.ok(!filesUnder(pressDir).some((f) => path.basename(f).startsWith(".")), "nothing hidden in the Press");
 });
 
@@ -371,6 +371,99 @@ test("unpostedWork: a team whose records can't be read is named, never quiet; th
   assert.deepEqual((await unpostedWork(fakeRun({ jobs: new Error("down") }), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC" })).couldnt, ["which teams write a daily post (their reminders)"]);
 });
 
+// ---- two rigs whose pods share a name --------------------------------------------------------------------------------------------
+/** A rig named `name` whose lead (main-lead@<name>) posts for its pod "main", in a Studio every rig in `dir` shares. Returns draft(),
+ *  which gives the draft, and write(draft, title), which finishes and writes it. */
+function mainRig(t, dir, name) {
+  const sub = path.join(dir, name), cfg = path.join(dir, "studio.json"), out = path.join(sub, "draft.json"), lead = `main-lead@${name}`;
+  fs.mkdirSync(sub);
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  const rig = rigOnDisk(sub, { whoami: { identity: { podNamespace: "main", sessionName: lead, rigName: name } }, jobs: [],
+    nodes: [{ logicalId: "main.lead", canonicalSessionName: lead }], rows: { [lead]: [row(`row-${name}`, Date.now() - H, { destinationSession: lead })] } });
+  const where = ["--studio", STUDIO_DIR, "--config", cfg, "--press-folder", path.join(dir, "press"), "--folder", path.join(dir, "editions"), "--tz", "UTC", "--spec-dir", path.join(sub, "specs")];
+  const file = async (d) => { fs.writeFileSync(out, JSON.stringify(d)); return run$(process.execPath, [script, "write", "post", out, ...where], { env: rig.env }); };
+  return { file,
+    draft: async () => { await run$(process.execPath, [script, "draft", "post", "--pod", "main", ...where, "--out", out], { env: rig.env }); return JSON.parse(fs.readFileSync(out, "utf8")); },
+    write: (d, title) => file({ ...d, title, summary: "Done.", lines: d.lines.map((l) => ({ ...l, what: "Finished [it](mention:1)." })) }) };
+}
+
+test("two rigs' teams called main each keep their own daily post, revisions and window", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), records = path.join(dir, "data", "press-daily");
+  const yard = mainRig(t, dir, "yard"), mill = mainRig(t, dir, "mill");
+  const first = await yard.draft(); await yard.write(first, "The yard's day");
+  const second = await mill.draft(); await mill.write(second, "The mill's day");
+  assert.deepEqual(second.otherPosts?.map((x) => x.author), ["main-lead@yard"], "the other team's post is another agent's, never this team's own");
+  const titles = () => Object.fromEntries(filesUnder(pressDir).map((f) => [path.basename(f), press.parsePiece(f, fs.readFileSync(path.join(pressDir, f), "utf8"), null).piece.title]));
+  assert.deepEqual(titles(), { "mill-main.md": "The mill's day", "yard-main.md": "The yard's day" });
+  // The yard corrects its post the same day: a revision of its own, over its own window.
+  const again = await yard.draft();
+  assert.equal(again.since, first.since); assert.equal(again.otherPosts?.length, 1);
+  await yard.write(again, "The yard's day, corrected");
+  assert.deepEqual(titles(), { "mill-main.md": "The mill's day", "yard-main.md": "The yard's day", "yard-main.r2.md": "The yard's day, corrected" });
+  // The next day each team's window starts where its own last post ended.
+  const next = (rig) => unpostedSince(pressDir, { team: `${rig}-main`, pod: "main", rig, now: Date.now() + H, timeZone: "UTC", records }, press).since;
+  assert.equal(next("yard"), Date.parse(again.daily.until)); assert.equal(next("mill"), Date.parse(second.daily.until));
+});
+
+test("a post from before ids named the rig is its author's rig's last post, even under another rig's newer version", { skip }, (t) => {
+  const dir = tmp(t), records = path.join(tmp(t), "press-daily"), at = (s) => Date.parse(`2030-01-${s}Z`), now = at("15T05:00:00");
+  // Both rigs' main posted as "main" on the 14th: the yard's main.md, then the mill's main.r2.md.
+  const a = post(dir, { slug: "main", author: "main-lead@yard", at: at("14T11:02:00"), daily: { since: at("13T11:00:00"), until: at("14T11:00:00") }, records });
+  const b = post(dir, { slug: "main", author: "main-lead@mill", at: at("14T12:03:00"), daily: { since: at("13T12:00:00"), until: at("14T12:00:00") }, records });
+  assert.match(b.rel, /main\.r2\.md$/);
+  const since = (rig, o = {}) => unpostedSince(dir, { team: `${rig}-main`, pod: "main", rig, seats: [`main-lead@${rig}`], now, timeZone: "UTC", records, ...o }, press);
+  assert.deepEqual(since("yard"), { since: at("14T11:00:00"), post: a.rel, from: "daily" });
+  assert.deepEqual(since("mill"), { since: at("14T12:00:00"), post: b.rel, from: "daily" });
+  assert.equal(since("dock").from, "day", "a third rig's main has posted nothing");
+  // With no records folder, by when each was written.
+  assert.deepEqual(since("yard", { records: null }), { since: at("14T11:02:00"), post: a.rel, from: "post" });
+  assert.deepEqual(since("mill", { records: null }), { since: at("14T12:03:00"), post: b.rel, from: "post" });
+  // A lead who had put the rig's name in the draft's id by hand: that post is its team's, and no other pod's in the rig.
+  const c = post(dir, { slug: "dock", author: "main-lead@dock", at: at("14T13:03:00"), daily: { since: at("13T13:00:00"), until: at("14T13:00:00") }, records });
+  assert.deepEqual(since("dock"), { since: at("14T13:00:00"), post: c.rel, from: "daily" });
+  assert.equal(since("dock", { team: "dock-docs", pod: "docs", seats: ["docs-lead@dock"] }).from, "day");
+});
+
+test("write post refuses to put a post over another team's: it says whose it is and what to change, and writes nothing", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), records = path.join(dir, "data", "press-daily"), yard = mainRig(t, dir, "yard");
+  const refused = (author) => (e) => e.code === 1 && String(e.stderr).includes(author) && /own "id"/.test(String(e.stderr));
+  // Two rigs' posts with one title on one day: the first stays the only one; its own rig may still correct it.
+  const story = (author, o = {}) => ({ title: "Release day", summary: "Done.", author, lines: [{ what: "Shipped it.", links: [] }], ...o });
+  await yard.file(story("main-lead@yard"));
+  const before = filesUnder(pressDir);
+  await assert.rejects(yard.file(story("main-lead@mill")), refused("main-lead@yard"));
+  assert.deepEqual(filesUnder(pressDir), before, "nothing was written");
+  await yard.file(story("main-lead@mill", { id: "mill-release-day" }));
+  await yard.file(story("main-lead@yard"));
+  assert.deepEqual(filesUnder(pressDir).map((f) => path.basename(f)), ["mill-release-day.md", "release-day.md", "release-day.r2.md"]);
+  // One writer posts for two teams whose names make the same id (north-dock's main, north's dock-main): the second is refused too.
+  const today = dayOf(Date.now()), until = Date.now(), daily = (pod, rig) => ({ pod, rig, since: iso(until - H), until: iso(until) });
+  const team = (pod, rig, o = {}) => story("writer@press", { id: teamIdOf({ pod, rig }), date: today, daily: daily(pod, rig), ...o });
+  await yard.file(team("main", "north-dock"));
+  await assert.rejects(yard.file(team("dock-main", "north")), refused("writer@press"));
+  const since = (pod, rig) => unpostedSince(pressDir, { team: teamIdOf({ pod, rig }), pod, rig, now: until + H, timeZone: "UTC", records }, press);
+  assert.equal(since("dock-main", "north").from, "day", "the other team's post never starts this one's window");
+  // Under an id of its own it's written, and it's still that team's last post.
+  await yard.file(team("dock-main", "north", { id: "north-docks" }));
+  assert.deepEqual([since("main", "north-dock").post, since("dock-main", "north").post], [path.join(today, "posts", "north-dock-main.md"), path.join(today, "posts", "north-docks.md")]);
+});
+
+test("the front page reads each main team from its own last post, and says when this rig's stopped posting though another rig's still does", { skip }, async (t) => {
+  const dir = tmp(t), records = path.join(tmp(t), "press-daily"), until = Date.parse("2026-12-08T06:30:00Z"), ago = (h) => until - h * H;
+  post(dir, { slug: "main", author: "main-lead@yard", at: ago(10), daily: { since: ago(30), until: ago(10) }, records });
+  post(dir, { slug: "main", author: "main-lead@mill", at: ago(2), daily: { since: ago(30), until: ago(2) }, records });
+  const work = (rig, h) => row(`row-${rig}-${h}`, ago(h), { destinationSession: `main-lead@${rig}` });
+  const fx = (jobs) => ({ whoami: { identity: { rigName: "yard", sessionName: "main-lead@yard" } }, jobs,
+    nodes: [{ logicalId: "main.lead", canonicalSessionName: "main-lead@yard" }, { logicalId: "main.lead", canonicalSessionName: "main-lead@mill" }],
+    rows: { "main-lead@yard": [work("yard", 12), work("yard", 5)], "main-lead@mill": [work("mill", 5), work("mill", 1)] } });
+  const job = (rig) => postJob("main", { jobId: rig, targetSession: `main-lead@${rig}` });
+  const read = (jobs) => unpostedWork(fakeRun(fx(jobs)), { pressDir: dir, press, from: ago(24), until, timeZone: "UTC", records });
+  const both = await read([job("yard"), job("mill")]);
+  assert.deepEqual(both.sinceLastPost.map((x) => x.lines.map((l) => l.facts.item)).sort(), [["row-mill-1"], ["row-yard-5"]]);
+  assert.deepEqual(both.couldnt, []);
+  assert.deepEqual((await read([job("mill")])).couldnt, ["main's next daily post (its reminder isn't running)"]);
+});
+
 // ---- another rig's team, here or on another machine ------------------------------------------------------------------------------
 test("draft post for another rig's team (--rig), on another machine (--host): its reads go there, the writer stays itself, its post names its rig", { skip }, async (t) => {
   const dir = tmp(t), pressDir = path.join(dir, "press"), now = Date.now();
@@ -404,7 +497,7 @@ test("draft post for another rig's team (--rig), on another machine (--host): it
   // --rig naming the writer's own rig: its own team, with its one id and window.
   await run$(process.execPath, [script, "draft", "post", "--pod", "shop", "--rig", "press", ...where, "--out", out], { env: rig.env });
   const own = JSON.parse(fs.readFileSync(out, "utf8"));
-  assert.deepEqual([own.id, own.rig], ["shop", undefined]);
+  assert.deepEqual([own.id, own.rig], ["press-shop", undefined]);
   // A machine without its rig and pod, or a rig without its pod: said, nothing drafted.
   for (const [args, why] of [[["--host", "far-vm", "--pod", "shop"], /with --host, name the team's rig and pod/], [["--rig", "yard"], /with --rig, name the team's pod/], [["--host", "bad host", "--rig", "x", "--pod", "y"], /--host takes a machine's id/]]) {
     await assert.rejects(run$(process.execPath, [script, "draft", "post", ...args, ...where, "--out", out], { env: rig.env }), (e) => why.test(String(e.stderr)) && e.code === 2);
