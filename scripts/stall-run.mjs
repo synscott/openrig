@@ -10,6 +10,7 @@
 // A failure is something to read: a limit that races its own setup, or a test that really needs a host that never stalls.
 // OPENRIG_STALL_LANES sets how many files run at once (default 5). It doesn't start beside a gate (exit 3), unless it is
 // for one to three files. Build first (AGENTS.md, "Verify").
+// Ctrl-C or a kill ends what it started. After a kill -9, look for what is left: systemctl --user list-units 'stall-*'
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -35,6 +36,21 @@ export function startsProcesses(file, seen = new Set()) {
   });
 }
 
+/** The runs in progress: scope name to its temporary folder. */
+const running = new Map();
+
+/** Stopped from outside: a frozen scope would otherwise stay frozen, with all its processes and memory. SIGKILL ends
+ *  frozen processes too, so a freeze that is still on its way changes nothing. */
+function endRuns(env, signal) {
+  const units = [...running.keys()];
+  if (units.length) {
+    spawnSync("systemctl", ["--user", "kill", "--signal=SIGKILL", ...units], { env, stdio: "ignore" });
+    spawnSync("systemctl", ["--user", "stop", ...units], { env, stdio: "ignore" });
+  }
+  for (const tmp of running.values()) rmSync(tmp, { recursive: true, force: true });
+  process.exit({ SIGHUP: 129, SIGINT: 130, SIGTERM: 143 }[signal]);
+}
+
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /** What a run inherits: no live daemon, home or tmux server, and a bus systemd can be reached through. */
@@ -45,6 +61,7 @@ function cleanEnv() {
 async function runStalled({ name, file }, out, env) {
   const unit = `stall-${process.pid}-${file.replace(/[^a-zA-Z0-9]+/g, "-").slice(-80)}`;
   const tmp = mkdtempSync("/dev/shm/openrig-stall.");
+  running.set(`${unit}.scope`, tmp);
   const log = join(out, `${file.replaceAll("/", "_")}.log`);
   writeFileSync(log, "");
   const began = Date.now();
@@ -66,6 +83,7 @@ async function runStalled({ name, file }, out, env) {
   // A test that failed can leave processes in its scope.
   await systemctl("stop");
   rmSync(tmp, { recursive: true, force: true });
+  running.delete(`${unit}.scope`);
   const output = readFileSync(log, "utf8").replace(/\x1b\[[0-9;]*m/g, "");
   const failed = [...new Set(output.split("\n").filter((line) => /^\s+×|^ FAIL .*\.test\.tsx?$/.test(line)).map((line) => line.trim()))];
   return { code, stalls, seconds: Math.round((Date.now() - began) / 1000), failed, tail: output.slice(-400) };
@@ -87,6 +105,7 @@ async function main([folder, ...rest]) {
   const env = cleanEnv();
   // What the files start has been let through with this run.
   env.OPENRIG_BESIDE_GATE = "1";
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => endRuns(env, signal));
   const total = files.length;
   let failures = 0, done = 0;
   const next = async () => {
