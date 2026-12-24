@@ -174,7 +174,7 @@ int main(int argc, char **argv) {
       expect(h.respawned).toEqual([expect.any(String)]);
       expect(await h.tmux("display-message", "-p", "-t", h.pane, "#{pane_dead}")).toBe("1");
     } finally { await h.close(); }
-  }, 15_000);
+  });
 
   it("moving the pane out of its named session preserves the unresolved-target stop without signalling it", async () => {
     let moved = false;

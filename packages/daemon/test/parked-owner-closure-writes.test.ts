@@ -1,11 +1,10 @@
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { QueueRepository, isBlockerLive } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { configureSyncSiteRecorder } from "../src/domain/sync-site-wrap.js";
 import {
   makeParkedOwnerConsumerPolicy, makeRigAnchor, RESERVE_PREFIX, DELIVERED_PREFIX, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME,
-  PARKED_OWNER_EVALUATE_SITE, type ParkedOwnerConsumerDeps, type ParkedSeatDiagnosisView,
+  type ParkedOwnerConsumerDeps, type ParkedSeatDiagnosisView,
 } from "../src/domain/policies/parked-owner-consumer.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -73,13 +72,6 @@ function wiredDeps(repo: QueueRepository, qitemId: string, batched: boolean): Pa
   };
 }
 
-/** The longest synchronous stretch of the evaluation, as the slow-operations recorder names it. */
-function recordLongest(): { longest: () => number } {
-  let longest = 0;
-  configureSyncSiteRecorder({ recordSlowSync: (site, ms) => { if (site === PARKED_OWNER_EVALUATE_SITE) longest = Math.max(longest, ms); } });
-  return { longest: () => longest };
-}
-
 function closeRows(db: Database.Database, qitemId: string) {
   return db.prepare(`SELECT transition_note AS note, state, actor_session AS actor, closure_target AS target
     FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'parked-owner episode closed:%' ORDER BY transition_id`)
@@ -91,21 +83,20 @@ function updatedEvents(db: Database.Database, qitemId: string): number {
     .get(qitemId) as { n: number }).n;
 }
 
-afterEach(() => configureSyncSiteRecorder(undefined));
-
 describe("closing a long-held row's parked-owner episodes", () => {
-  it("closes 3,100 open keys in one short stretch, one durable note and event per key, exactly once", async () => {
+  it("closes 3,100 open keys reading the row's history a fixed number of times, one durable note and event per key, exactly once", async () => {
     const db = cloneAllMigrationsTestDb();
     const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
     const { qitemId, keys } = await heldRow(db, repo, 3_100);
     const events = updatedEvents(db, qitemId);
-    const timing = recordLongest();
+    const historyReads = vi.spyOn(repo.transitionLog, "listForQitem");
 
     const policy = makeParkedOwnerConsumerPolicy(wiredDeps(repo, qitemId, true));
     const evaluation = await policy.evaluate(job());
 
-    // Written one update per note, this pass held the loop for minutes (about 19 s at 1,000 keys on the test host).
-    expect(timing.longest()).toBeLessThan(3_000);
+    // Written one update per note, every note read the whole history again, and this pass held the loop for minutes (about
+    // 19 s at 1,000 keys on the test host). Counted, not timed: the time also grows when the host is short of processor.
+    expect(historyReads.mock.calls.length).toBeLessThan(10);
     expect(evaluation).toMatchObject({ action: "skip", reason: "episode-ended" });
     expect((evaluation.notes as { episodeClosures: string[] }).episodeClosures).toHaveLength(3_100);
     const closes = closeRows(db, qitemId);

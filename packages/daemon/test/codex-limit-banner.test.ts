@@ -5,6 +5,7 @@ import {
   clearRecordedBanner,
   recordCodexLimitBanner,
 } from "../src/domain/provider/codex-limit-banner.js";
+import { cpuMs } from "./helpers/cpu-time.js";
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
@@ -247,7 +248,7 @@ describe("detectCodexLimitBanner", () => {
     expect(detectCodexLimitBanner(okReply)).toBeNull();
 
     // Must stay linear-time (no regex backtracking) on repeated meridiem tokens with an invalid suffix.
-    const started = performance.now();
+    const started = cpuMs();
     const pathological = [
       "■ You’ve hit your usage limit. Upgrade to Pro or try again at 4:14 AM",
       `${"AM ".repeat(30)}?`,
@@ -255,7 +256,7 @@ describe("detectCodexLimitBanner", () => {
       "› Ask Codex to do anything",
     ].join("\n");
     expect(detectCodexLimitBanner(pathological)).toBeNull();
-    expect(performance.now() - started).toBeLessThan(100);
+    expect(cpuMs() - started).toBeLessThan(100);
   });
 
   it("matches a wrapped banner where 'try' and 'again' split across a newline", () => {

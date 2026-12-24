@@ -69,7 +69,7 @@ if (process.argv.includes("--version")) {
     vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) =>
       key === "CLAUDE_CODE_PLUGIN_DIRS" ? declared : undefined);
     vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_session, command) => {
-      execFileSync("/bin/sh", ["-c", command], { cwd, timeout: 5000, env: { HOME: root, FIXTURE_SETTINGS: settingsOutput } });
+      execFileSync("/bin/sh", ["-c", command], { cwd, timeout: 30_000, env: { HOME: root, FIXTURE_SETTINGS: settingsOutput } });
       return { ok: true };
     });
     const launch = async () => {

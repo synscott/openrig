@@ -19,6 +19,10 @@ require=--require-hard-cap
 for name in $(env | sed -n 's/^\(OPENRIG_[A-Za-z0-9_]*\|RIGGED_[A-Za-z0-9_]*\|TMUX[A-Za-z0-9_]*\|CLAUDE_CODE_[A-Za-z0-9_]*\)=.*/\1/p'); do
   unset "$name"
 done
+# Vitest prints no test times when an agent starts it, and gate-slow-tests.mjs needs them. It knows an agent by these
+# variables, and Pi by its folder in PATH (std-env's list), which any shell here can have.
+unset CLAUDECODE CLAUDE_CODE AI_AGENT CODEX_SANDBOX CODEX_THREAD_ID CURSOR_AGENT
+PATH=$(printf %s "$PATH" | tr : '\n' | grep -v '\.pi/agent' | paste -sd: -)
 OPENRIG_GATE_VERDICT="$verdict"
 export OPENRIG_GATE_VERDICT
 # The gate takes the lane itself, and refuses when it's taken; what it runs must not be stopped by its own lock.
@@ -50,7 +54,7 @@ export TMPDIR="$tmp"
 # about 6 cores stayed free for the fleet (2026-12-22). A caller's own VITEST_MAX_WORKERS wins.
 export VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-10}"
 # In the background, because a trap waits for a foreground command to end. fd 3 gives it this script's input.
-{ "$(dirname "$0")/run-capped.sh" $require "$memory_max" npm run gate <&3 3<&- & } 3<&0
+{ "$(dirname "$0")/run-capped.sh" $require "$memory_max" node "$(dirname "$0")/gate-slow-tests.mjs" npm run gate <&3 3<&- & } 3<&0
 capped=$!
 wait "$capped"
 code=$?

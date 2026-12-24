@@ -4,7 +4,7 @@
 // dual-path ABSENCE receipts: every delivery class is carried by the SUBSYSTEM path (driver →
 // in-process wire → chat.postMessage delivery) and by nothing else — the relay modules are
 // deleted (compile-time absence) and the fetch capture proves no webhook is ever dialed.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -536,6 +536,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const w2 = makeWire();
     try {
       w2.startServices?.();
+      await vi.waitFor(() => expect(relayCalls).toHaveLength(1), { timeout: 10_000 });
       await new Promise((r) => setTimeout(r, 50));
       expect(slackCalls).toHaveLength(0);
       expect(relayCalls).toHaveLength(1);
@@ -557,6 +558,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const w3 = makeWire();
     try {
       w3.startServices?.();
+      await vi.waitFor(() => expect(relayCalls).toHaveLength(2), { timeout: 10_000 });
       await new Promise((r) => setTimeout(r, 50));
       expect(slackCalls).toHaveLength(0);
       expect(relayCalls).toHaveLength(2);
@@ -727,6 +729,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const w1 = makeWire();
     try {
       w1.startServices?.();
+      await vi.waitFor(() => expect(relayPosts).toHaveLength(1), { timeout: 10_000 });
       await new Promise((r) => setTimeout(r, 60));
       // Relay ask delivered; Slack did not post
       expect(relayPosts).toHaveLength(1);
@@ -760,6 +763,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const w2 = makeWire();
     try {
       w2.startServices?.();
+      await vi.waitFor(() => expect(slackPosts).toHaveLength(1), { timeout: 10_000 });
       await new Promise((r) => setTimeout(r, 60));
       // Only the pre-existing durable Slack decision replays and posts; the fresh Slack backlog ask was seeded and never buffered
       expect(slackPosts).toHaveLength(1);

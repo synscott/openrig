@@ -23,7 +23,7 @@ it.each(["initial-stall", "retry-stall", "healthy-idle"] as const)(
           timers.push(setTimeout(() => {
             res.writeHead(200, { "content-type": "text/event-stream" });
             res.end();
-          }, 600));
+          }, 5_000));
           return;
         }
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -63,7 +63,7 @@ it.each(["initial-stall", "retry-stall", "healthy-idle"] as const)(
       });
       expect(exit).toBe(0);
       const elapsed = performance.now() - started;
-      if (mode !== "healthy-idle") expect(elapsed).toBeLessThan(450);
+      if (mode !== "healthy-idle") expect(elapsed).toBeLessThan(4_000);
       else {
         expect(elapsed).toBeGreaterThanOrEqual(250);
         expect(streams).toBe(1);

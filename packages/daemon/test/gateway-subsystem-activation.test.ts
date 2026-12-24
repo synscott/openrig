@@ -172,6 +172,7 @@ describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem c
 
       // Post-bind startServices() starts outbound polling and delivers to the relay bridge
       wire.startServices?.();
+      await vi.waitFor(() => expect(deliveredEnvelopes).toHaveLength(1), { timeout: 10_000 });
       await new Promise((r) => setTimeout(r, 60));
       expect(deliveredEnvelopes).toHaveLength(1);
       expect(deliveredEnvelopes[0]).toMatchObject({

@@ -37,7 +37,7 @@ it("serves a person's app before the daemon starts, and reaches the daemon once 
 
   const replies = new Map<number, { result?: { isError?: boolean; content?: Array<{ text: string }>; structuredContent?: Record<string, unknown> } }>();
   let err = ""; let buffer = ""; let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 15_000);
+  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 45_000);
   child.stderr.on("data", (chunk) => { err += chunk; });
   const send = (message: unknown) => child.stdin.write(JSON.stringify(message) + "\n");
   const callPs = (id: number) => send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "rig_ps", arguments: {} } });
@@ -79,4 +79,4 @@ it("serves a person's app before the daemon starts, and reaches the daemon once 
   expect(after?.content?.[0]?.text).toBe(JSON.stringify([{ name: "demo-rig" }]));
   expect(err).toContain("Error: Daemon not running.");
   expect(err).toContain(`rig mcp serve: serving anyway. Tool calls go to the daemon at http://127.0.0.1:${port} and fail until it answers there.`);
-}, 25_000);
+});

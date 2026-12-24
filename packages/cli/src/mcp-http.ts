@@ -564,7 +564,7 @@ export type McpHttpOptions = {
   /** Resolve opaque credentials per request, instead of a grant service or token file. No fallback on failure. */
   resolver?: CallerResolver;
   /** One budget for body reading, instance lookup, resolver and seat check (default 5000 ms); with a grant service, the
-   *  same budget for reading a member grant's room. */
+   *  same budget for reading a member grant's room, while the instance lookup and the seat check each get at least 5 s. */
   resolverTimeoutMs?: number;
   /** Endpoint-owned introduction and static resources, beside Core's caller-scoped guidance. */
   instructions?: McpInstructionExtension;
@@ -658,19 +658,29 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
   // Once auth has been configured here, a missing token file is a broken configuration, not a return to local-owner
   // mode: that takes a restart with no file. A beyond-loopback listener always starts with auth.
   let authSeen = configured;
+  /** A daemon lookup's own limit where no request budget covers it. A busy daemon can take over 2 s to answer. Rounded up,
+   *  because AbortSignal.timeout takes whole milliseconds only and the configured limit may have a fraction. */
+  const lookupLimit = () => AbortSignal.timeout(Math.ceil(Math.max(resolverTimeout, 5_000)));
   // The instance a grant key must be bound to: the self id of the daemon whose seats this server acts on, read from that
   // daemon, never from a caller. Kept once known.
   let instance: string | undefined;
-  const instanceId = async (signal?: AbortSignal): Promise<string | undefined> => {
+  const instanceId = async (signal?: AbortSignal): Promise<string | Refusal> => {
     if (instance) return instance;
+    // Unknown is refused, and asked again on the next request. Another request may have learned it meanwhile.
+    const unread = (why: string) => instance ?? unavailable(why);
     try {
-      const res = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/healthz`, {
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000),
-      });
-      const self = res.ok ? ((await res.json()) as { selfHostId?: unknown }).selfHostId : undefined;
-      if (typeof self === "string" && INSTANCE_ID.test(self)) instance = self;
-    } catch { /* Unknown: refused below, and asked again on the next request. */ }
-    return instance;
+      const res = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/healthz`, { signal: signal ?? lookupLimit() });
+      if (!res.ok) return unread(`the daemon's self id lookup answered HTTP ${res.status}`);
+      const self = ((await res.json()) as { selfHostId?: unknown } | null)?.selfHostId;
+      if (typeof self === "string" && INSTANCE_ID.test(self)) return instance = self;
+    } catch (err) {
+      // Fixed words: the JSON parser's message quotes the body, which doesn't belong in the log.
+      const name = (err as Error).name;
+      return unread(name === "SyntaxError" ? "the daemon's self id lookup answered with a body that isn't JSON"
+        : name === "TimeoutError" || name === "AbortError" ? "the daemon's self id lookup got no answer in time"
+        : "the daemon's self id lookup couldn't reach the daemon");
+    }
+    return unread("this daemon reports no self id, so a credential can't be checked against this instance");
   };
   // A 401 names the realm. With OAuth discovery it also points at the metadata, and says invalid_token when a bearer
   // credential was presented and refused (RFC 6750 §3); a request with none gets no error.
@@ -723,7 +733,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
   const checkedSeat = async (caller: AuthenticatedCaller, signal?: AbortSignal): Promise<AuthenticatedCaller | Refusal> => {
     try {
       const res = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ sessionName: caller.seat, compact: "1" }).toString()}`,
-        { signal: signal ?? AbortSignal.timeout(5_000) });
+        { signal: signal ?? lookupLimit() });
       if (signal?.aborted) return unavailable("the caller seat check was cancelled");
       if (res.status === 404) {
         // whoami knows a seat by its sessions, and a seat created without a launch has none yet: it's then this daemon's
@@ -743,7 +753,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     if (!key) return unauthenticated(NO_BEARER);
     if (!GRANT_KEY.test(key)) return unauthenticated(NOT_VALID_HERE);
     const self = await instanceId();
-    if (!self) return unavailable("this daemon reports no self id, so a grant key can't be checked against this instance");
+    if (typeof self !== "string") return self;
     const caller = await grantServiceCaller(service!, serviceUrl!, key, self);
     if (!("seat" in caller)) return caller;
     if (!caller.member) return checkedSeat(caller);
@@ -851,8 +861,8 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
           await readRequestBody(resolution.signal);
           if (resolution.signal.aborted) return cancelled();
           const self = await instanceId(resolution.signal);
-          if (!self) return unavailable("this daemon reports no instance id for caller resolution");
           if (resolution.signal.aborted) return cancelled();
+          if (typeof self !== "string") return self;
           const messages = Array.isArray(body) ? body : [body];
           const methods = messages.flatMap(message => message && typeof message === "object" && typeof message.method === "string" ? [message.method] : []);
           const value = await resolver({ bearer: key, instance: self, methods, signal: resolution.signal });

@@ -147,5 +147,5 @@ describe("MCP 2026-07-28 clients on the daemon's queue routes", () => {
     const asImpl = await connected(implClient, spawnAs(IMPL));
     expect([deskClient.getProtocolEra(), implClient.getProtocolEra()]).toEqual(["modern", "modern"]);
     await createAndClaim(asDesk, asImpl);
-  }, 30_000);
+  });
 });

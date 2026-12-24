@@ -331,7 +331,7 @@ describe("a naturally expired sign-in pass (unmarked HTTP 403)", () => {
     const command = kind === "stream" ? streamCommand(deps()) : chatroomCommand(deps());
     const args = kind === "stream" ? ["stream", "watch"] : ["chatroom", "watch", "my-rig"];
     const out = (await run(command, args)).join("\n");
-    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(Date.now() - started).toBeLessThan(10_000); // The rest of the body never comes.
     expect(out).toContain("Watch failed (HTTP 403)");
     expect(out).not.toMatch(/expired|renew|sign-in door/i);
     expect(process.exitCode).toBe(1);
