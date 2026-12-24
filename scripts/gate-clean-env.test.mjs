@@ -21,7 +21,7 @@ function gateWithoutScopes(t, env, then = "") {
   const run = (more = {}) => spawnSync(script, [], {
     encoding: "utf8",
     timeout: 60_000,
-    env: { ...rest, PATH: `${dir}:${process.env.PATH}`, XDG_RUNTIME_DIR: "/nonexistent", OPENRIG_GATE_TMP_ROOT: tmpRoot, ...env, ...more },
+    env: { ...rest, PATH: `${dir}:/somewhere/.pi/agent/bin:${process.env.PATH}`, XDG_RUNTIME_DIR: "/nonexistent", OPENRIG_GATE_TMP_ROOT: tmpRoot, ...env, ...more },
   });
   return { run, tmpRoot };
 }
@@ -54,6 +54,14 @@ test("the gate runs 10 Vitest workers, or the number its caller sets", (t) => {
   const { run } = gateWithoutScopes(t, { ...soft, VITEST_MAX_WORKERS: "" }, 'echo "workers: $VITEST_MAX_WORKERS"');
   assert.match(run().stdout, /^workers: 10$/m);
   assert.match(run({ VITEST_MAX_WORKERS: "4" }).stdout, /^workers: 4$/m);
+});
+
+test("Vitest doesn't take the gate for an agent's run, which would print no test times", (t) => {
+  // std-env is what Vitest asks.
+  const ask = `node --input-type=module -e 'import { isAgent } from "std-env"; console.log("agent: " + isAgent)'`;
+  const agent = { CLAUDECODE: "1", CLAUDE_CODE: "1", AI_AGENT: "claude-code", CODEX_SANDBOX: "x", CODEX_THREAD_ID: "x", CURSOR_AGENT: "1" };
+  const r = gateWithoutScopes(t, { ...soft, ...agent }, ask).run();
+  assert.match(r.stdout, /^agent: false$/m, r.stdout + r.stderr);
 });
 
 test("a gate removes the folder that a killed gate left", (t) => {

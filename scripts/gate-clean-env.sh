@@ -19,8 +19,10 @@ require=--require-hard-cap
 for name in $(env | sed -n 's/^\(OPENRIG_[A-Za-z0-9_]*\|RIGGED_[A-Za-z0-9_]*\|TMUX[A-Za-z0-9_]*\|CLAUDE_CODE_[A-Za-z0-9_]*\)=.*/\1/p'); do
   unset "$name"
 done
-# Vitest prints no times when an agent starts it. Without these it does, and gate-slow-tests.mjs lists the slow tests.
-unset CLAUDECODE CLAUDE_CODE AI_AGENT CODEX_SANDBOX CODEX_THREAD_ID
+# Vitest prints no test times when an agent starts it, and gate-slow-tests.mjs needs them. It knows an agent by these
+# variables, and Pi by its folder in PATH (std-env's list), which any shell here can have.
+unset CLAUDECODE CLAUDE_CODE AI_AGENT CODEX_SANDBOX CODEX_THREAD_ID CURSOR_AGENT
+PATH=$(printf %s "$PATH" | tr : '\n' | grep -v '\.pi/agent' | paste -sd: -)
 OPENRIG_GATE_VERDICT="$verdict"
 export OPENRIG_GATE_VERDICT
 # The gate takes the lane itself, and refuses when it's taken; what it runs must not be stopped by its own lock.
