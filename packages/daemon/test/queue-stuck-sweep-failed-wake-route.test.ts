@@ -29,6 +29,12 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
     if (running) db.prepare("INSERT INTO sessions (id,node_id,session_name,status) VALUES (?,?,?,?)").run(`session-${++seq}`, node.id, session, "running");
     return { rig, node, session };
   }
+  /** A running seat with its terminal, the only kind whose input box can hold a draft. */
+  function seatAtTerminal(rigName: string, logicalId: string, session: string) {
+    const made = seat(rigName, logicalId, session);
+    db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES (?,?,'tmux',?,'%1')").run(`bind-${session}`, made.node.id, session);
+    return made;
+  }
   async function sweep(overrides: Record<string, unknown> = {}) {
     return runStuckSweep({ db, queueRepo: queue, status: createStuckSweepStatus(), unclaimedAgeMinutes: 60, log: () => {},
       isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null, ...overrides });
@@ -60,7 +66,7 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
   });
 
   it("a wake refused for a draft is no finding while it's still being offered; after the unclaimed age, the finding names the draft", async () => {
-    seat("front", "door.root", "root@front");
+    seatAtTerminal("front", "door.root", "root@front");
     const row = await failedWake("root@front", undefined, DRAFT);
     const start = Date.parse(row.tsCreated);
     for (const minutes of [0, 30, 59]) await sweep({ now: new Date(start + minutes * 60_000) });
@@ -79,7 +85,7 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
   });
 
   it("the age runs from when the row became actionable again, not from its creation", async () => {
-    seat("front", "door.root", "root@front");
+    seatAtTerminal("front", "door.root", "root@front");
     const row = await failedWake("root@front", undefined, DRAFT);
     const hoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
     db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(hoursAgo, row.qitemId);
@@ -92,7 +98,7 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
   });
 
   it("a draft refusal at a seat that has stopped is a finding at once: nothing offers it again", async () => {
-    seat("front", "door.root", "root@front");
+    seatAtTerminal("front", "door.root", "root@front");
     const row = await failedWake("root@front", undefined, DRAFT);
     await sweep({ sessionConfirmedMissing: (session: string) => session === "root@front" });
     expect(findingsFor(row)).toHaveLength(1);

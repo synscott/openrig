@@ -46,6 +46,7 @@ beforeEach(() => {
     writeFile: (file, content) => { files.set(file, content); },
     removeFile: (file) => { files.delete(file); },
     exists: (file) => files.has(file),
+    pathKind: (file) => files.has(file) ? "file" : "missing",
     mkdirp: vi.fn(),
     openForAppend: () => 3,
     isProcessAlive: () => running,
