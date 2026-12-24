@@ -1295,7 +1295,9 @@ describe("RestoreOrchestrator", () => {
       const { original } = freshLaunchWithoutItsSnapshot();
       const claude = mockClaudeResume();
       const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker", { requireCurrentOccupant: true });
-      expect(result.launched?.[0]?.status).toBe("awaiting-decision");
+      const held = result.launched?.[0];
+      expect(held).toMatchObject({ status: "awaiting-decision", resumeCommand: expect.stringMatching(/^rig launch '.+' 'worker'$/) });
+      expect(held?.error).toContain(held?.resumeCommand);
       expect(claude.resume).not.toHaveBeenCalled();
     });
 
