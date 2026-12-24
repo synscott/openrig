@@ -429,6 +429,13 @@ function canonicalSeat(logicalId: string, rigName: string): string | null {
   return dot > 0 && dot < logicalId.length - 1 ? `${logicalId.slice(0, dot)}-${logicalId.slice(dot + 1)}@${rigName}` : null;
 }
 
+/** Why a daemon read failed, for the log. Fixed words: the JSON parser's message quotes the body, which doesn't belong there. */
+function readFailure(err: unknown): string {
+  const name = (err as Error).name;
+  return name === "SyntaxError" ? "answered with a body that isn't JSON"
+    : name === "TimeoutError" || name === "AbortError" ? "got no answer in time" : "couldn't reach the daemon";
+}
+
 /** Whether a seat whoami doesn't know is one of this daemon's nodes: a seat created without a launch (rig import
  *  --materialize-only) has no session yet. The rig resolves by name as rig commands resolve one (resolveRigHandle: only
  *  active rigs, and two active rigs of that name are ambiguous), and the seat must be exactly one of its nodes' names.
@@ -478,7 +485,7 @@ async function memberRoom(daemonUrl: string, member: MemberGrant, signal: AbortS
     if (!res.ok) return unavailable(`the network bindings answered HTTP ${res.status}`);
     ({ bindings: listed } = (await res.json()) as { bindings?: unknown });
   } catch (err) {
-    return unavailable(`the network bindings couldn't be read: ${(err as Error).message}`);
+    return unavailable(`the network bindings read ${readFailure(err)}`);
   }
   if (!Array.isArray(listed)) return unavailable("the network bindings answered without a list");
   const text = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
@@ -513,7 +520,7 @@ async function memberRoom(daemonUrl: string, member: MemberGrant, signal: AbortS
       return { sessionName, senderAddress: typeof senderAddress === "string" && senderAddress !== "" ? senderAddress : null,
         rigName: typeof rigName === "string" && rigName !== "" ? rigName : null };
     } catch (err) {
-      return unavailable(`the seat of node ${nodeId} couldn't be read: ${(err as Error).message}`);
+      return unavailable(`the seat read of node ${nodeId} ${readFailure(err)}`);
     }
   };
   const seats = new Set<string>();
@@ -675,11 +682,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       const self = daemonSelfIdOf(await res.json());
       if (self && INSTANCE_ID.test(self)) return instance = self;
     } catch (err) {
-      // Fixed words: the JSON parser's message quotes the body, which doesn't belong in the log.
-      const name = (err as Error).name;
-      return unread(name === "SyntaxError" ? "the daemon's self id lookup answered with a body that isn't JSON"
-        : name === "TimeoutError" || name === "AbortError" ? "the daemon's self id lookup got no answer in time"
-        : "the daemon's self id lookup couldn't reach the daemon");
+      return unread(`the daemon's self id lookup ${readFailure(err)}`);
     }
     return unread("this daemon reports no self id, so a credential can't be checked against this instance");
   };
