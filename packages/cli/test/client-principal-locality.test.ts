@@ -25,7 +25,7 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
     vi.stubEnv("OPENRIG_URL", opts.direct ? BASE : "");
     const sent: Array<Record<string, string>> = [];
     const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-      if (String(url).endsWith("/healthz")) return Response.json({ ok: true, ...(opts.endpointId ? { selfHostId: opts.endpointId } : {}) });
+      if (String(url).endsWith("/healthz")) return Response.json({ status: "ok", ...(opts.endpointId ? { selfHostId: opts.endpointId } : {}) });
       sent.push({ ...(init?.headers as Record<string, string>) });
       return Response.json([]);
     }) as typeof fetch;
@@ -70,7 +70,7 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
     let healthz: () => Response | Promise<Response>;
     let sent: Array<{ method: string; headers: Record<string, string> }>;
     let client: DaemonClient;
-    const answer = (selfHostId?: string) => Response.json({ ok: true, ...(selfHostId ? { selfHostId } : {}) });
+    const answer = (selfHostId?: string) => Response.json({ status: "ok", ...(selfHostId ? { selfHostId } : {}) });
     beforeEach(() => {
       vi.useFakeTimers();
       vi.spyOn(Math, "random").mockReturnValue(0.5); // the retry wait's jitter
@@ -164,7 +164,7 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
     });
 
     // JSON that is no health answer, or an id no host can have: it shows neither this host's daemon nor another one.
-    const unusable = [null, 7, "this-host", [], { selfHostId: null }, { selfHostId: 7 }, { selfHostId: "" }, { selfHostId: "../other" }];
+    const unusable = [null, 7, "this-host", [], { selfHostId: null }, { selfHostId: 7 }, { selfHostId: "" }, { selfHostId: "../other" }, {}, { error: "busy" }, { ok: true }];
     it.each(unusable.flatMap((body) => ["", BASE].map((url) => ({ body, url }))))("a write is refused, unsent, after an unusable answer, and the next one asks again ($body, $url)", async ({ body, url }) => {
       vi.stubEnv("OPENRIG_URL", url);
       healthz = () => Response.json(body);
@@ -208,6 +208,13 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
       vi.spyOn(console, "error").mockImplementation(() => {});
       client.originSelfHostId = undefined;
       client.remoteTarget = true;
+      await client.post("/api/queue/create", {});
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([undefined]);
+    });
+
+    it.each([["no direct endpoint", ""], ["a direct endpoint", BASE]])("a write goes ahead without the grant when an older daemon's health answer names no id (%s)", async (_name, url) => {
+      vi.stubEnv("OPENRIG_URL", url);
+      healthz = () => Response.json({ status: "ok" });
       await client.post("/api/queue/create", {});
       expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([undefined]);
     });
