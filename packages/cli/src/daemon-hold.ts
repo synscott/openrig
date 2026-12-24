@@ -35,15 +35,15 @@ export const sameHold = (a: DaemonHold | undefined, b: DaemonHold | undefined): 
   !!a === !!b && a?.since === b?.since && a?.by === b?.by && a?.mark === b?.mark;
 
 /** A hold that is already there keeps since when and by whom, under a new mark: a command that read it before can't end it
- *  for this stop too. Returns whether this call placed the first one. */
-export function placeHold(deps: HoldFiles, by: string | undefined): boolean {
+ *  for this stop too. */
+export function placeHold(deps: HoldFiles, by: string | undefined): void {
   const there = readHold(deps);
   const { since, by: holder } = there?.since === undefined ? { since: new Date().toISOString(), by } : there;
   deps.writeFile(holdFile(deps), JSON.stringify({ schema: SCHEMA, since, ...(holder ? { by: holder } : {}), mark: randomUUID() }) + "\n");
-  return there === undefined;
 }
 
-/** Ends `known`, the hold its caller read before it acted. One placed since is another maintenance's and stays. */
+/** Ends `known`, the hold a start read before it acted. One placed since is another maintenance's and stays. Only a start ends
+ *  a hold, as the launch lock's owner, so that no stop for maintenance places one between the comparison and the removal. */
 export function clearHold(deps: HoldFiles, known: DaemonHold | undefined): void {
   if (known && sameHold(readHold(deps), known)) deps.removeFile(holdFile(deps));
 }

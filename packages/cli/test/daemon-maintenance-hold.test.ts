@@ -115,13 +115,27 @@ it("a start that fails leaves the hold", async () => {
   expect(deps.spawn).toHaveBeenCalledOnce();
 });
 
-it("a stop for maintenance that couldn't stop the daemon leaves no hold", async () => {
+it.each([
+  ["rig daemon start outside a seat", ["daemon", "start"], undefined],
+  ["a seat's rig daemon start --end-maintenance", ["daemon", "start", "--end-maintenance"], SEAT],
+])("a stop for maintenance that couldn't stop the daemon leaves its hold, which %s ends while the daemon runs", async (_name, args, seat) => {
   deps.processLiveness = () => "unknown";
-  expect(await rig(["daemon", "stop", "--maintenance"])).toMatch(/no signal sent.*No maintenance hold is left/s);
+  expect(await rig(["daemon", "stop", "--maintenance"])).toMatch(/no signal sent.*The maintenance hold stays.*rig daemon start/s);
   delete deps.processLiveness;
+  expect(readHold(deps)).toBeDefined();
+  expect(await rig(args, { seat })).toMatch(/already running.*The maintenance hold is ended/s);
+  expect(readHold(deps)).toBeUndefined();
   running = false; // it goes down later, for another reason
   await rig(["up", "some-rig"], { seat: SEAT });
   expect(deps.spawn).toHaveBeenCalledOnce();
+});
+
+it("a seat's plain rig daemon start beside a running daemon doesn't end the hold a failed stop left", async () => {
+  deps.processLiveness = () => "unknown";
+  await rig(["daemon", "stop", "--maintenance"]);
+  delete deps.processLiveness;
+  await rig(["daemon", "start"], { seat: SEAT });
+  expect(readHold(deps)).toBeDefined();
 });
 
 it("a repeated stop for maintenance that fails keeps the first one's hold", async () => {
@@ -132,13 +146,16 @@ it("a repeated stop for maintenance that fails keeps the first one's hold", asyn
   expect(deps.spawn).not.toHaveBeenCalled();
 });
 
-it("an ordinary stop ends a hold that a daemon started without ending", async () => {
+it("an ordinary stop leaves a hold that a daemon started without ending, and says what ends it", async () => {
   await rig(["daemon", "stop", "--maintenance"]);
   running = true; // an older build started it
   deps.writeFile(STATE_FILE, JSON.stringify({ pid: PID, port: 7433, host: "127.0.0.1", db: "fixture.sqlite", startedAt: "2026-01-01T00:00:00Z" }));
-  await rig(["daemon", "stop"]);
+  expect(await rig(["daemon", "stop"])).toMatch(/Daemon stopped.*stopped for maintenance since.*rig daemon start/s);
   await rig(["up", "some-rig"], { seat: SEAT });
+  expect(deps.spawn).not.toHaveBeenCalled();
+  await rig(["daemon", "start"]);
   expect(deps.spawn).toHaveBeenCalledOnce();
+  expect(readHold(deps)).toBeUndefined();
 });
 
 const HOLD_FILE = path.join(path.dirname(STATE_FILE), "daemon-hold.json");
@@ -250,3 +267,20 @@ it.each([["an ordinary stop", ["daemon", "stop"]], ["a failed stop for maintenan
     await rig(args);
     expect(readHold(deps)).toBeDefined();
   });
+
+it("of two stops for maintenance at once, the one that fails leaves the other's hold", async () => {
+  realLock();
+  const answer = vi.mocked(deps.fetch).getMockImplementation()!;
+  let second: Promise<unknown> | undefined;
+  // The first has placed its hold and asks the daemon; the second places its own, then the first fails.
+  vi.mocked(deps.fetch).mockImplementationOnce(async () => {
+    second = stopDaemonForMaintenance(deps, "other@rig");
+    throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+  });
+  vi.mocked(deps.fetch).mockImplementation(async (...args) => answer(...args));
+  await expect(stopDaemonForMaintenance(deps, SEAT)).rejects.toThrow(/The maintenance hold stays/);
+  expect(await second).toBe("stopped");
+  expect(running).toBe(false);
+  await rig(["up", "some-rig"], { seat: SEAT });
+  expect(deps.spawn).not.toHaveBeenCalled();
+});

@@ -1084,6 +1084,9 @@ seat starts it again, with that seat's environment. While it's held, those comma
 refuse, and every command that needs the daemon says since when and by whom it was
 stopped. `rig daemon start` ends the hold once the daemon runs; from a seat it also
 needs `--end-maintenance`, so a seat that only wants its command to work doesn't end it.
+Nothing else ends it: it stays when the stop fails and after an ordinary `rig daemon stop`.
+If you give up the maintenance while the daemon still runs, the same `rig daemon start`
+ends the hold and says that the daemon is already running.
 
 ## Incomplete setup and restart
 

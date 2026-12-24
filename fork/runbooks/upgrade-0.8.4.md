@@ -78,8 +78,8 @@ Never use `rig down`: it stops the seats.
    started again. Then `rig daemon stop`. Go on only if it prints `Daemon stopped` and nothing listens on 7433 (`ss -ltn`).
    If the running build has `--maintenance` (`rig daemon stop --help` shows it), stop with `rig daemon stop --maintenance`.
    `rig up` and `rig start` then say that the daemon is stopped for maintenance instead of starting it. The switch in step 3
-   ends that hold. Any other start from a seat needs `--end-maintenance`. If the stop fails, it says whether the
-   hold is left; repeat it.
+   ends that hold. Any other start from a seat needs `--end-maintenance`. If the stop fails,
+   the hold stays: repeat the stop, or end the hold with `rig daemon start`, also while the daemon still runs.
 2. Back up **after** the stop, so nothing written is missing from it, then test the backup:
 
    ```
