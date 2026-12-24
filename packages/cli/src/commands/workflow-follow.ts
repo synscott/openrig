@@ -192,7 +192,7 @@ export async function followInstance(
   instanceId: string,
   opts: FollowOptions,
 ): Promise<number> {
-  if (!opts.io) endWhenStdoutCloses();
+  if (!opts.io) endWhenStdoutCloses(130);
   const io = opts.io ?? realFollowIo(daemonFetch(client.baseUrl));
   const maxReconnects = opts.maxReconnects ?? 3;
   const pollIntervalMs = opts.pollIntervalMs ?? 3000;

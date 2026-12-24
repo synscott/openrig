@@ -24,7 +24,9 @@ async function run(argv: string[], answers: Array<{ status: number; data: unknow
       const answer = answers[sent.length - 1];
       if (!answer) throw new Error(`unexpected request ${path}`);
       if (answer instanceof Error) throw answer;
-      return answer;
+      // The daemon's answer to a parked create names what the row waits for.
+      const data = answer.data as Row;
+      return data.state === "blocked" && !("blockedOn" in data) ? { ...answer, data: { ...data, blockedOn: body.blockedOn } } : answer;
     }),
   };
   const program = createProgram({ queueDeps: { lifecycleDeps: {}, clientFactory: () => client } as unknown as QueueDeps });
@@ -126,6 +128,21 @@ describe("asking to be woken when handed-out work is finished", () => {
     expect(logs.join("\n")).toContain("waits for external:other-gate instead");
     expect(logs.join("\n")).not.toContain("You'll be woken once");
     expect(process.exitCode).toBe(1);
+  });
+
+  it("wake-me promises nothing when its waiting row only waits for a time by now", async () => {
+    await run(["wake-me", WORK], [{ status: 201, data: row({ state: "blocked", blockedOn: null }) }]);
+    expect(logs.join("\n")).toContain("is parked, but not on that work");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    ["create", create("--host", "other", "--wake-me"), row()],
+    ["handoff", ["handoff", WORK, "--to", "next@r", "--host", "other", "--summary", "s", "--wake-me"], { closed: row({ state: "handed-off" }), created: row() }],
+  ])("%s --wake-me for another machine makes no waiting row on a row here with the same id", async (_verb, args, data) => {
+    await run(args, [{ status: 201, data }, { status: 201, data: row({ state: "blocked" }) }]);
+    expect(sent).toHaveLength(1);
+    expect(errors.join("\n")).toContain("is saved, but no wake is arranged for it: only work on this machine can wake you");
   });
 
   it("wake-me on handed-on work points to the row it went on in", async () => {

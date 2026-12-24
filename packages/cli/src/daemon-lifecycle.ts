@@ -360,6 +360,8 @@ export interface StartOptions {
   readinessWaitSeconds?: number;
   /** This start may end a maintenance hold. Without it, one refuses the start: every automatic start is without it. */
   endsHold?: boolean;
+  /** The hold the command saw before its own checks, when it made any: one placed during them is not this start's to end. */
+  holdSeen?: { hold: DaemonHold | undefined };
 }
 
 export interface LifecycleDeps {
@@ -968,7 +970,7 @@ async function awaitOwnedReadiness(input: {
 
 export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
   if (!deps.acquireStartLock) throw new Error("Daemon startup requires a local launch reservation");
-  const hold = readHold(deps);
+  const hold = opts.holdSeen ? opts.holdSeen.hold : readHold(deps);
   if (hold && !opts.endsHold) throw heldError(hold);
   return startReservedDaemon(opts, deps, hold);
 }
@@ -976,6 +978,10 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
 /** Something answers where the recorded daemon listened and its PID lives, so nothing is started. */
 class DaemonAlreadyRunningError extends Error {
   constructor(readonly state: DaemonState) { super(`Daemon already running (pid ${state.pid} on port ${state.port})`); }
+}
+
+function warnHoldNotEnded(error: unknown): void {
+  console.error(`Warning: the daemon runs, but the maintenance hold wasn't ended: ${error instanceof Error ? error.message : String(error)} Run the same start again to end it.`);
 }
 
 function heldError(hold: DaemonHold): Error {
@@ -992,9 +998,7 @@ async function startReservedDaemon(opts: StartOptions, deps: LifecycleDeps, know
       try {
         const owner = deps.acquireStartLock!();
         try { clearHold(deps, known); } finally { owner.release(); }
-      } catch (error) {
-        console.error(`Warning: the daemon runs, but the maintenance hold wasn't ended: ${error instanceof Error ? error.message : String(error)} Run the same start again to end it.`);
-      }
+      } catch (error) { warnHoldNotEnded(error); }
     }
     return finish;
   }
@@ -1012,7 +1016,7 @@ async function startReservedDaemon(opts: StartOptions, deps: LifecycleDeps, know
     const now = readHold(deps);
     if (now && !sameHold(now, known)) throw heldError(now);
     const started = await startOwnedDaemon(opts, deps, lock);
-    clearHold(deps, known);
+    try { clearHold(deps, known); } catch (error) { warnHoldNotEnded(error); }
     return started;
   } catch (error) {
     preserve = error instanceof StartupChildPendingError;
@@ -1024,7 +1028,9 @@ async function startReservedDaemon(opts: StartOptions, deps: LifecycleDeps, know
       if (shown !== true) {
         throw new Error(`Something answers at ${check}, but it isn't shown to be this home's daemon: ${shown ?? `the answer doesn't name PID ${state.pid}`}. Nothing was started, and the maintenance hold stays.`);
       }
-      clearHold(deps, known);
+      try { clearHold(deps, known); } catch (failure) {
+        throw new Error(`${error.message}. The maintenance hold stays: ${(failure as Error).message}`, { cause: failure });
+      }
       throw new Error(`${error.message}. The maintenance hold is ended.`);
     }
     throw error;
@@ -1889,14 +1895,17 @@ async function placeHoldBetweenStarts(deps: LifecycleDeps, by: string | undefine
  *  first, so there is no moment without it. It stays when the stop fails: only a start ends a hold. */
 export async function stopDaemonForMaintenance(deps: LifecycleDeps, by: string | undefined): Promise<"stopped" | "no-target"> {
   await placeHoldBetweenStarts(deps, by);
+  let outcome: "stopped" | "no-target";
   try {
-    const outcome = await stopDaemon(deps);
+    outcome = await stopDaemon(deps);
     const child = pendingStartChild(deps);
     if (child !== undefined) throw new Error(`No daemon answers yet, but the child of an earlier start (PID ${child}) still runs and may; it wasn't stopped.`);
-    return outcome;
   } catch (error) {
     throw new Error(`${error instanceof Error ? error.message : String(error)} The maintenance hold stays, so no rig up starts the daemon: repeat the stop, or end the hold with 'rig daemon start' (from a seat: 'rig daemon start --end-maintenance'), also while the daemon still runs.`, { cause: error });
   }
+  // A person's start beside the daemon that was still running may have ended the hold meanwhile.
+  if (!readHold(deps)) throw new Error("The stop went through, but a start ended the maintenance hold meanwhile, so rig up may start the daemon again. Repeat the stop to place the hold.");
+  return outcome;
 }
 
 /** RULING 1ae863d2 — positive-down evidence classifier (lockstep with the daemon's

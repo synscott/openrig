@@ -426,7 +426,7 @@ describe("rig stream CLI", () => {
     await vi.waitFor(() => expect(deps.fetchImpl).toHaveBeenCalled());
     try {
       process.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
-      expect(exit).toHaveBeenCalledWith(0);
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
     } finally {
       exit.mockRestore();
       feed.close();

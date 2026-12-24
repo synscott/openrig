@@ -1611,7 +1611,8 @@ async function wakeMeWhenFinished(client: DaemonClient, asker: string, qitemId: 
     });
     if (res.status < 400 && res.data?.state === "blocked") {
       const waitsFor = res.data.blockedOn;
-      if (typeof waitsFor === "string" && waitsFor !== qitemId) {
+      if (waitsFor !== qitemId) {
+        if (typeof waitsFor !== "string") return outcome(false, `No wake is confirmed for ${qitemId}: your waiting row ${waitingRow} is parked, but not on that work. Park a row of your own on it: rig queue block <your row> --on ${id}`);
         return outcome(false, `No new wake is arranged for ${qitemId}: your waiting row ${waitingRow} waits for ${waitsFor} instead. If that's the row the work was handed on to, it wakes you when that one is finished. `
           + `If not, park a row of your own on the work: rig queue block <your row> --on ${id}`);
       }
@@ -1634,9 +1635,11 @@ async function wakeMeWhenFinished(client: DaemonClient, asker: string, qitemId: 
 }
 
 /** The line after a create or handoff that asked for the wake. The work itself is saved either way. */
-async function wakeMeLine(client: DaemonClient, asker: string, created: unknown): Promise<string> {
+async function wakeMeLine(client: DaemonClient, asker: string, created: unknown, onHost = false): Promise<string> {
   const qitemId = (created as { qitemId?: unknown } | null)?.qitemId;
   if (typeof qitemId !== "string") return "Warning: --wake-me did nothing: the answer names no row to wait for.";
+  // A row here can have the same id, and its end says nothing about the work over there.
+  if (onHost) return `Warning: ${qitemId} is saved, but no wake is arranged for it: only work on this machine can wake you. If you need its outcome, ask its seat to send it back.`;
   const wake = await wakeMeWhenFinished(client, asker, qitemId);
   return wake.arranged ? wake.message : `Warning: ${qitemId} is saved, but no wake is confirmed for it. ${wake.message}`;
 }
@@ -2300,7 +2303,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           // After the receipt: a slow or failed second request must not hold back the saved row's own answer.
           const afterReceipt = async (lines: string[]) => {
             await printAfterReceipt(lines);
-            const wake = status >= 400 ? null : opts.wakeMe && managedSource ? await wakeMeLine(client, managedSource, created)
+            const wake = status >= 400 ? null : opts.wakeMe && managedSource ? await wakeMeLine(client, managedSource, created, remoteHostOf(hostResolved.hostId) !== undefined)
               : notWokenLine(managedSource, created, remoteHostOf(hostResolved.hostId) !== undefined);
             if (wake) console.error(wake);
           };
@@ -2959,7 +2962,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         await printQueueItemResult(client, qitemId, opts.json ?? false, output, res.status, writeReceipt(opts.full, {
           verb: "handoff", nudgeSuppressed: opts.nudge === false, remoteHost: remoteHostOf(hostResolved.hostId),
         }));
-        if (opts.wakeMe && res.status < 400) await printAfterReceipt([await wakeMeLine(client, seat, (res.data as { created?: unknown } | null)?.created)]);
+        if (opts.wakeMe && res.status < 400) await printAfterReceipt([await wakeMeLine(client, seat, (res.data as { created?: unknown } | null)?.created, remoteHostOf(hostResolved.hostId) !== undefined)]);
         if (isIndeterminateRemoteWrite(res.status, res.data)) console.error(handoffRecoveryHint(qitemId, hostResolved.hostId));
       });
     });

@@ -9,7 +9,8 @@ import { startCommand } from "../src/commands/start.js";
 import { upCommand } from "../src/commands/up.js";
 import { STATE_FILE, getDaemonStatus, startDaemon, statusGuardMessage, stopDaemonForMaintenance, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
-vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
+const preflight = vi.hoisted(() => ({ during: async () => {} }));
+vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => { await preflight.during(); return { ready: true, checks: [] }; }; }, quietPreflightExec: async () => "" }));
 vi.mock("../src/person-registration-offer.js", () => ({ personRegistrationOffer: async () => [] }));
 
 const SEAT = "dev-build@workshop";
@@ -54,7 +55,7 @@ beforeEach(() => {
     sleep: async () => {},
   };
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); process.exitCode = undefined; });
+afterEach(() => { preflight.during = async () => {}; vi.restoreAllMocks(); vi.unstubAllEnvs(); process.exitCode = undefined; });
 
 /** Runs one command as a seat, or outside any with `seat: undefined`, and gives what it printed. */
 async function rig(args: string[], { seat }: { seat?: string } = {}): Promise<string> {
@@ -279,6 +280,35 @@ it("a start that may end a hold doesn't end it for a stop for maintenance that c
   expect(deps.spawn).not.toHaveBeenCalled();
   expect((await getDaemonStatus(deps)).hold).toMatchObject({ by: "operator-agent@kernel" });
 });
+
+it("a person's rig daemon start leaves a hold placed while it still checked the machine", async () => {
+  realLock();
+  await rig(["daemon", "stop"]);
+  preflight.during = async () => { await stopDaemonForMaintenance(deps, SEAT); };
+  expect(await rig(["daemon", "start"])).toMatch(/stopped for maintenance since .*It wasn't started/);
+  expect(deps.spawn).not.toHaveBeenCalled();
+  expect(readHold(deps)).toMatchObject({ by: SEAT });
+});
+
+it("a stop for maintenance whose hold a start ended meanwhile doesn't say the daemon is held", async () => {
+  const kill = vi.mocked(deps.kill).getMockImplementation()!;
+  vi.mocked(deps.kill).mockImplementation((...signal) => { deps.removeFile(HOLD_FILE); return kill(...signal); });
+  const said = await rig(["daemon", "stop", "--maintenance"]);
+  expect(said).toContain("a start ended the maintenance hold meanwhile");
+  expect(said).not.toContain("Held for maintenance");
+  expect(process.exitCode).toBe(1);
+});
+
+it.each([["starts the daemon", false, "the daemon runs, but the maintenance hold wasn't ended"], ["finds it running", true, "The maintenance hold stays"]])(
+  "a start that %s says so when the hold can't be removed", async (_name, beside, words) => {
+    if (beside) placeHold(deps, SEAT); else await rig(["daemon", "stop", "--maintenance"]);
+    const remove = deps.removeFile;
+    deps.removeFile = (file) => { if (file !== HOLD_FILE) remove(file); };
+    const said = await rig(["daemon", "start"]);
+    expect(said).toContain(words);
+    expect(said).not.toContain("The maintenance hold is ended");
+    expect(running).toBe(true);
+  });
 
 it.each([["an ordinary stop", ["daemon", "stop"]], ["a failed stop for maintenance", ["daemon", "stop", "--maintenance"]]])(
   "%s leaves the hold another stop for maintenance has confirmed meanwhile", async (_name, args) => {

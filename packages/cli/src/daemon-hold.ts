@@ -43,9 +43,11 @@ export function placeHold(deps: HoldFiles, by: string | undefined): void {
 }
 
 /** Ends `known`, the hold a start read before it acted. One placed since is another maintenance's and stays. Only a start ends
- *  a hold, as the launch lock's owner, so that no stop for maintenance places one between the comparison and the removal. */
+ *  a hold, as the launch lock's owner, so that no stop for maintenance places one between the comparison and the removal. Throws when its file can't be removed. */
 export function clearHold(deps: HoldFiles, known: DaemonHold | undefined): void {
-  if (known && sameHold(readHold(deps), known)) deps.removeFile(holdFile(deps));
+  if (!known || !sameHold(readHold(deps), known)) return;
+  deps.removeFile(holdFile(deps));
+  if (readHold(deps)) throw new Error(`${holdFile(deps)} couldn't be removed.`);
 }
 
 /** What every command says while the hold is there: the fact, and what to do instead of starting the daemon. */

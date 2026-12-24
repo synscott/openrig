@@ -255,6 +255,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             return;
           }
         }
+        const holdSeen = { hold: readHold(getDeps()) };
         // The marker belongs to this one re-exec, never the daemon or its seats.
         delete process.env.OPENRIG_DAEMON_BREAKAWAY;
         const { ConfigStore } = await import("../config-store.js");
@@ -333,6 +334,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             readinessWaitSeconds: config.daemon.startReadinessWaitSeconds,
             // A person's start ends a hold. A seat has to say so: any seat may run this only because its command failed.
             endsHold: opts.endMaintenance === true || callingSeat() === undefined,
+            holdSeen,
           },
           getDeps(),
         );
