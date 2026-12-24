@@ -30,7 +30,8 @@ const stoppedWithRig = (db: Database.Database, nodeId: string): boolean => lastS
 /** The session whose conversation the seat's last relaunch set out to resume, when that relaunch was cut off or failed
  *  before its own session had a conversation (the daemon or the computer stopped, or a step before the agent's start
  *  failed): still the seat's latest conversation, although its row reads superseded or a newer, empty one exists.
- *  Null once a later session recorded an id or reached ready, and after a deliberate fresh launch, handover or adoption.
+ *  A newer session that still stands and holds an id goes first. Null once the relaunch's own session, or a later one,
+ *  recorded an id or reached ready, and after a deliberate fresh launch, handover or adoption.
  *  An undone relaunch records again what this named before it. */
 export function interruptedStartSession(db: Database.Database, nodeId: string): string | null {
   const event = db.prepare(`SELECT payload FROM events
@@ -49,9 +50,11 @@ export function interruptedStartSession(db: Database.Database, nodeId: string): 
     if (!cleared.resuming || tenure?.kind !== "initial"
       || later.some(row => row.origin !== "launched" || row.token?.trim() || row.startup === "ready" || row.completedAt)) return null;
   }
-  // An id recorded since on a newer session, a person's correction included, makes that one the latest.
-  if (db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND id > ? AND status <> 'superseded' AND trim(coalesce(resume_token, '')) <> '' LIMIT 1")
-    .get(nodeId, cleared.sessionId)) return null;
+  // A newer session that still stands and holds an id is the latest: one a rig down had ended before somebody launched an
+  // older conversation, or the empty one after a person recorded its id.
+  const newer = db.prepare("SELECT id FROM sessions WHERE node_id = ? AND id > ? AND status <> 'superseded' AND trim(coalesce(resume_token, '')) <> '' ORDER BY id DESC LIMIT 1")
+    .get(nodeId, cleared.sessionId) as { id: string } | undefined;
+  if (newer) return newer.id;
   return cleared.resuming || setAside.status === "superseded" ? cleared.sessionId : null;
 }
 
