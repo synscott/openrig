@@ -219,6 +219,23 @@ describe("transport routes", () => {
     expect(rows[0]!["delivered_at"]).toEqual(expect.any(String));
   });
 
+  it.each([
+    ["text left in the input without Enter", { sent: true, inputPhase: "written", reason: "screen_unread_before_enter" }, ["indeterminate"]],
+    ["a refusal before anything was typed", { sent: false, inputPhase: "not_reached", reason: "target_needs_input" }, []],
+  ] as const)("A3 — a DERIVED send that failed is recorded only when its text went in: %s", async (_what, failure, states) => {
+    seedRig();
+    const app = sendApp();
+    const send = vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: false, sessionName: "dev-impl@my-rig", outcome: "failed", ...failure });
+    const res = await app.request("/api/transport/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ session: "dev-impl@my-rig", text: "hello" }),
+    });
+    send.mockRestore();
+    expect(res.status).toBe(409);
+    expect(outboxRows().map(row => row["delivery_state"])).toEqual(states);
+  });
+
   it("an urgent send names who marked it, from the sender's identity, never the body; a send to the sender's own seat says so", async () => {
     seedRig();
     const res = await sendApp().request("/api/transport/send", {

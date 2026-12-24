@@ -74,7 +74,7 @@ Look each value up; don't copy it from an earlier install.
 Never use `rig down`: it stops the seats.
 
 1. Let a running handover finish first. If the daemon stops during one, only a Claude successor whose launch gave its
-   identity can be adopted afterwards (`rig seat handover <seat> --recover`); a Codex or other successor has to be
+   identity can be adopted afterwards (`rig seat handover <seat> --recover --reason "<why>"`); a Codex or other successor has to be
    started again. Then `rig daemon stop`. Go on only if it prints `Daemon stopped` and nothing listens on 7433 (`ss -ltn`).
 2. Back up **after** the stop, so nothing written is missing from it, then test the backup:
 

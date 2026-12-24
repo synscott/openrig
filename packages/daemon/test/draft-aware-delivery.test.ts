@@ -3867,6 +3867,17 @@ describe("draft-held queue wake offers: the terminal's quiet window, a paused of
     expect(announced()).toEqual(ids);
   });
 
+  it("leaves a folded wake folded while another wake of its row is on its way", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    const [folded, newest] = [await heldWake(f), await heldWake(f)];
+    f.outbox.record({ outboxId: "wake-intent-blocker-1", senderSession: "sender@test", destinationSession: "worker@test", body: "unparked", auditPointer: folded });
+    expect(f.outbox.claimForDelivery("wake-intent-blocker-1")).toBe(true);
+    f.bodies.a = "";
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");
+    expect(f.submissions.filter(s => s.includes(folded!))).toEqual([]);
+    expect(f.submissions.filter(s => s.includes(newest!))).toHaveLength(1);
+  });
+
   it("leaves a held wake that someone retired by hand retired", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
     const id = await heldWake(f);

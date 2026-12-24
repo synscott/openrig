@@ -10,6 +10,7 @@ import { createDaemon } from "../src/startup.js";
 import type { AppDeps } from "../src/server.js";
 import type { CmuxTransportFactory } from "../src/terminal/cmux-transport.js";
 import type { ExecFn } from "../src/domain/tmux-adapter.js";
+import type { SendOpts } from "../src/domain/session-transport.js";
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 
 let db: Database.Database;
@@ -33,7 +34,8 @@ beforeAll(async () => {
   const result = await createDaemon({ cmuxFactory, tmuxExec, dbPath: process.env.OPENRIG_DB! });
   db = result.db;
   deps = result.deps;
-  vi.spyOn(deps.sessionTransport, "send").mockImplementation(async (session: string, text: string) => {
+  vi.spyOn(deps.sessionTransport, "send").mockImplementation(async (session: string, text: string, opts?: SendOpts) => {
+    opts?.beforeOwnText?.(); // as the transport does right before it types
     sends.push({ session, text });
     return { sessionName: session, ...(await reply()) } as never;
   });

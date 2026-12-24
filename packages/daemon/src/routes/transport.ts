@@ -305,6 +305,25 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (self) Object.assign(result, { fromDestinationSeat: true });
     if (result.outcome === "retained") return c.json(result);
 
+    // `delivered` false: the text went in, but nothing confirms that the seat took it.
+    const recordSend = (delivered: boolean) => {
+      if (!derivedActor || body.submitOnly || result.outboxIds?.length) return; // Deferred sends already own their original outbox rows.
+      const outbox = c.get("outboxHandler" as never) as OutboxHandler | undefined;
+      if (!outbox) return;
+      try {
+        const entry = outbox.record({
+          senderSession: derivedActor,
+          destinationSession: body.session!,
+          body: result.envelopeOmitted && exactText !== undefined ? exactText : text,
+          ...sendIdentity,
+        });
+        if (delivered) outbox.markDelivered(entry.outboxId);
+        else outbox.markIndeterminate(entry.outboxId);
+      } catch (err) {
+        console.warn(`[transport/send] outbox auto-record failed (the text already went in): ${(err as Error).message}`);
+      }
+    };
+
     if (!result.ok) {
       const statusMap: Record<string, number> = {
         expected_identity_mismatch: 409,
@@ -357,6 +376,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         Object.assign(result, { runtimeSwitch: moved,
           error: `${result.error ?? "The seat changed while this send waited."} ${target} moved to ${moved.to} (runtime switch ${moved.id}) while this send waited, so nothing was typed. Send it again to reach its new occupant.` });
       }
+      // The text went into the seat's input, but not for certain any further: not delivered, and not lost either.
+      if (result.sent === true && result.inputPhase === "written") recordSend(false);
       return c.json(result, status);
     }
 
@@ -369,24 +390,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // never the relay). A null-actor send has no derived sender to attribute (no fabricated row). The
     // send is already committed, so a rare audit-write failure is LOGGED, never a false-negative on a
     // delivered send.
-    if (derivedActor && !body.submitOnly && !result.outboxIds?.length) { // Deferred sends already own their original outbox rows.
-      const outbox = c.get("outboxHandler" as never) as OutboxHandler | undefined;
-      if (outbox) {
-        try {
-          const entry = outbox.record({
-            senderSession: derivedActor,
-            destinationSession: body.session,
-            body: result.envelopeOmitted && exactText !== undefined ? exactText : text,
-            ...sendIdentity,
-          });
-          // As broadcast does: a send that couldn't confirm the seat took the message isn't recorded as delivered.
-          if (result.outcome === "rendered-unconfirmed") outbox.markIndeterminate(entry.outboxId);
-          else outbox.markDelivered(entry.outboxId);
-        } catch (err) {
-          console.warn(`[transport/send] outbox auto-record failed (send already delivered): ${(err as Error).message}`);
-        }
-      }
-    }
+    // As broadcast does: a send that couldn't confirm the seat took the message isn't recorded as delivered.
+    recordSend(result.outcome !== "rendered-unconfirmed");
 
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed delivery tells the sender, on the
     // success payload the CLI renderers surface, that the recipient cannot know who sent it.
