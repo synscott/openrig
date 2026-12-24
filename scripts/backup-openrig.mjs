@@ -25,7 +25,7 @@ export const EXCLUDED = ["openrig.sqlite", "openrig.sqlite-wal", "openrig.sqlite
  * --include-secrets, because the target may be a disk other accounts can read. A folder anywhere with one of these
  * names is left out whole, even when it isn't a credential: losing it from a backup is the safe mistake.
  */
-export const SECRET_PATHS = ["secrets", "private", "authority", "activity-hook-token", "activity-endpoint.json"];
+export const SECRET_PATHS = ["secrets", "network-secrets", "private", "authority", "activity-hook-token", "activity-endpoint.json"];
 /** Raw terminal logs: anything pasted into a seat's terminal is in them. Left out unless --include-transcripts. */
 export const TRANSCRIPT_PATHS = ["transcripts"];
 /** Credential files anywhere in the home (for example a2a/bearer.token), matched by name. Also left out by default. */

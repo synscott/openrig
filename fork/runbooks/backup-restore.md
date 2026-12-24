@@ -55,7 +55,7 @@ node scripts/backup-openrig.mjs --target <target>
   integrity-checked. A copy in several steps starts over at every write in between, and on a busy daemon never finishes.
 - Writes `<target>/openrig-<UTC stamp>/`: `openrig.sqlite`, `files.tar.gz` and `manifest.json` (sizes and SHA-256s).
   It never overwrites an existing backup folder.
-- Leaves out old backups, logs and runtime sockets, and **credentials** at any depth (`secrets/`, `private/`,
+- Leaves out old backups, logs and runtime sockets, and **credentials** at any depth (`secrets/`, `network-secrets/`, `private/`,
   `authority/`, `activity-hook-token`, `activity-endpoint.json`, and `*.token`, `*.key`, `*.pem`, `*token.json` files,
   such as `a2a/bearer.token` or a nested home's `workspace/<instance>/secrets/`): the target is a Windows folder
   outside WSL's permissions. A folder with one of those names is left out whole even when it holds no credential. `--include-secrets` keeps them:

@@ -27,6 +27,9 @@ function fixture(t, applied = []) {
   writeFileSync(join(home, "activity-endpoint.json"), '{"url":"http://127.0.0.1:1","token":"synthetic-activity-token"}\n');
   writeFileSync(join(home, "activity-hook-token"), "synthetic-hook-token\n");
   for (const dir of ["private", "authority"]) { mkdirSync(join(home, dir)); writeFileSync(join(home, dir, "x"), "synthetic\n"); }
+  // Network keys and seat credentials: ordinary file names inside a credential folder.
+  mkdirSync(join(home, "network-secrets", "neti-1"), { recursive: true });
+  writeFileSync(join(home, "network-secrets", "neti-1", "key.json"), "{}\n");
   writeFileSync(join(home, "topology", "tls.key"), "synthetic\n");
   writeFileSync(join(home, "topology", "cert.pem"), "synthetic\n");
   // A nested OpenRig home (for example a test instance under workspace/) has its own credentials.
@@ -69,7 +72,7 @@ test("a backup holds the database and files, leaves out credentials and old back
   const entries = list(join(folder, "files.tar.gz"));
   assert.match(entries, /topology\/LEARNED\.md/);
   assert.deepEqual(credentialEntries(entries.split("\n").filter(Boolean)), []);
-  for (const credential of ["secrets", "bearer.token", "activity-endpoint.json", "activity-hook-token", "private", "authority", "tls.key", "cert.pem"]) {
+  for (const credential of ["secrets", "bearer.token", "activity-endpoint.json", "activity-hook-token", "private", "authority", "network-secrets", "tls.key", "cert.pem"]) {
     assert.ok(!entries.includes(credential), credential);
   }
   assert.doesNotMatch(entries, /transcripts/);
@@ -93,10 +96,10 @@ test("--include-transcripts keeps the terminal logs, and still no credentials", 
 
 test("the credential check names entries under credential paths or with credential names, and nothing else", () => {
   assert.deepEqual(credentialEntries(["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
-    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s",
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json",
     "./topology/LEARNED.md", "./a2a/.venv/lib/token.py", "./workspace/author-suite.log", "./shared-docs/src/activity-endpoint.ts"]),
   ["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
-    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s"]);
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json"]);
 });
 
 test("--include-secrets keeps the credential paths", async (t) => {
