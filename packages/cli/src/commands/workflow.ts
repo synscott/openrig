@@ -949,7 +949,7 @@ Examples:
         }
         if (!opts.json) console.log(`● instance ${instanceId} created${scopeNotApplied(res.data) ? " UNSCOPED (scope not applied, see advisory above)" : ""} — following`);
         const code = await followInstance(client, instanceId, { json: opts.json ?? false });
-        process.exitCode = code;
+        if (code !== 0) process.exitCode = code;
       });
     });
 
@@ -972,7 +972,7 @@ Examples:
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const code = await followInstance(client, instanceId, { json: opts.json ?? false });
-        process.exitCode = code;
+        if (code !== 0) process.exitCode = code;
       });
     });
 

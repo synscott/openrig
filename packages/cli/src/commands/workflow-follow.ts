@@ -290,6 +290,7 @@ export async function followInstance(
       }
     }
   } finally {
+    if (!opts.io) endWhenStdoutCloses(); // the outcome is known, and the caller sets its code
     // Kill the SSE socket so the process exits promptly on outcome
     // (the walk-caught hang: an un-aborted keep-alive held the event
     // loop open for minutes after workflow.completed).
