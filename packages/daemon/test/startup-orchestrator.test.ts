@@ -175,6 +175,18 @@ describe("StartupOrchestrator", () => {
     };
   }
 
+  it.each([[false, true], [true, undefined]] as const)("a failure before the launch says no agent was started, unless one was already up (%s)", async (skipHarnessLaunch, noAgentStarted) => {
+    const seed = seedSession();
+    const adapter = mockAdapter({ project: async () => { throw new Error("no space left"); } });
+    const result = await createOrchestrator().startNode(makeInput(seed, { adapter, skipHarnessLaunch }));
+    expect(result.ok).toBe(false);
+    const failure = getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId);
+    expect(failure).toMatchObject({ stage: "projection" });
+    expect(failure?.noAgentStarted).toBe(noAgentStarted);
+    const pending = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_pending'").get() as { payload: string };
+    expect(JSON.parse(pending.payload).noAgentStarted).toBe(noAgentStarted);
+  });
+
   it.each(["ready", "marker-scrolled-out", "marker-unavailable", "process-only", "different-id", "rejected", "earlier-rejection", "generation-changed"] as const)(
     "records what a later Claude start proves about a zero-turn fork (%s)", async outcome => {
       const earlier = seedSession();

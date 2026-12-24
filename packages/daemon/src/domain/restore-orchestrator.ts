@@ -2601,7 +2601,7 @@ export class RestoreOrchestrator {
    *  is the session's own: a seat recreated since the snapshot is launched under its live node. */
   private markHarnessNotStarted(rigId: string, nodeId: string, sessionId: string, error: string): void {
     this.sessionRegistry.updateStartupStatus(sessionId, "attention_required");
-    this.eventBus.emit({ type: "node.startup_failed", rigId, nodeId, error, sessionId, stage: "harness_not_started" });
+    this.eventBus.emit({ type: "node.startup_failed", rigId, nodeId, error, sessionId, stage: "harness_not_started", noAgentStarted: true });
   }
 
   /** tmux starts a terminal whose folder is missing in a fallback folder of its own (its server's HOME), which the launch's

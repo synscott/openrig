@@ -7,7 +7,7 @@ import { classifyColdStartStop } from "./seat-cold-start.js";
 import { shellWord } from "../adapters/shell-quote.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
-import type { RigEvent, RigWithRelations, Session, Snapshot, SnapshotData, StartupFailureStage } from "./types.js";
+import type { RigEvent, RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
 
 export interface CurrentStateRehydrateEligibility {
   ok: boolean;
@@ -27,22 +27,17 @@ function lastStopOf(db: Database.Database, nodeId: string): "rig" | "seat" | nul
 }
 const stoppedWithRig = (db: Database.Database, nodeId: string): boolean => lastStopOf(db, nodeId) === "rig";
 
-/** Startup steps that end before any agent is started. A failure at `harness_launch` or later isn't one: an agent may be
- *  in the pane, the seat's own or another. */
-const BEFORE_AGENT_START: ReadonlySet<string> = new Set<StartupFailureStage>(
-  ["harness_not_started", "permission_selection", "proof_selection", "projection", "pre_launch_files", "persistence"]);
-
-/** Whether the records show that the session a relaunch registered never got a conversation of its own: its startup was cut
- *  off while pending, or failed before any agent was started. A missing id alone shows nothing: an agent OpenRig couldn't
- *  identify can work for hours, and may have moved to another conversation. A daemon that starts again beside a live
- *  terminal marks a pending startup as needing attention (markInterruptedStartups), so that agent counts as unknown too. */
-function neverHadConversation(db: Database.Database, nodeId: string, sessionId: string, startup: string, clearedSeq: number): boolean {
-  const event = db.prepare(`SELECT payload FROM events WHERE node_id = ? AND seq > ?
-    AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq DESC LIMIT 1`).get(nodeId, clearedSeq) as { payload: string } | undefined;
-  if (!event) return false;
-  const last = JSON.parse(event.payload) as RigEvent;
-  if (startup === "pending") return last.type === "node.startup_pending";
-  return last.type === "node.startup_failed" && last.sessionId === sessionId && !!last.stage && BEFORE_AGENT_START.has(last.stage);
+/** Whether the records show that the session a relaunch registered never got a conversation of its own: its start was cut off
+ *  while pending or failed, and every startup event since says no agent had been started by then (`noAgentStarted`). A
+ *  missing id alone shows nothing: an agent OpenRig couldn't identify can work for hours, and may have moved to another
+ *  conversation. A start beside an agent that is already up doesn't say it, nor does the failure a new daemon records for
+ *  a start cut off beside a live terminal (markInterruptedStartups), so those agents count as unknown too. */
+function neverHadConversation(db: Database.Database, nodeId: string, startup: string, clearedSeq: number): boolean {
+  const events = (db.prepare(`SELECT payload FROM events WHERE node_id = ? AND seq > ?
+    AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq`).all(nodeId, clearedSeq) as { payload: string }[])
+    .map(row => JSON.parse(row.payload) as RigEvent);
+  return events.at(-1)?.type === (startup === "pending" ? "node.startup_pending" : "node.startup_failed")
+    && events.every(event => "noAgentStarted" in event && event.noAgentStarted === true);
 }
 
 /** The session whose conversation the seat's last relaunch set out to resume, when the records show that this relaunch ended
@@ -59,15 +54,15 @@ export function interruptedStartSession(db: Database.Database, nodeId: string): 
   if (!cleared.sessionId) return null;
   const setAside = db.prepare("SELECT status FROM sessions WHERE id = ? AND node_id = ?").get(cleared.sessionId, nodeId) as { status: string } | undefined;
   if (!setAside) return null;
-  const later = db.prepare(`SELECT id, status, origin, resume_token AS token, startup_status AS startup, startup_completed_at AS completedAt
+  const later = db.prepare(`SELECT status, origin, resume_token AS token, startup_status AS startup, startup_completed_at AS completedAt
     FROM sessions WHERE node_id = ? AND id > ?`).all(nodeId, cleared.newestSessionId ?? "") as Array<{
-      id: string; status: string; origin: string; token: string | null; startup: string; completedAt: string | null }>;
+      status: string; origin: string; token: string | null; startup: string; completedAt: string | null }>;
   if (later.length > 0) {
     // A restore registers its session as an initial occupant; a fresh launch or handover leaves the earlier conversation.
     const tenure = db.prepare("SELECT kind FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1").get(nodeId) as { kind: string } | undefined;
     const [row, ...more] = later;
     if (!cleared.resuming || tenure?.kind !== "initial" || !row || more.length > 0 || row.origin !== "launched" || row.token?.trim() || row.completedAt
-      || !neverHadConversation(db, nodeId, row.id, row.startup, event.seq)) return null;
+      || !neverHadConversation(db, nodeId, row.startup, event.seq)) return null;
   }
   // A newer session that still stands and holds an id is the latest: one a rig down had ended before somebody launched an
   // older conversation, or the empty one after a person recorded its id.
