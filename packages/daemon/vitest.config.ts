@@ -33,7 +33,9 @@ export default defineConfig({
     // exceeding vitest's 5s default and flaking on TIMEOUT (not on any assertion).
     // A generous ceiling makes these deterministic; fast tests still finish in ms,
     // so the only cost is a slower surfacing of a genuine hang.
-    testTimeout: 20000,
+    // 60 s, not 20: when the host is short of processor for a few minutes, tests that load the whole daemon run past
+    // 20 s (gate of 2026-12-24). A gate run by scripts/gate-clean-env.sh lists every test over 20 s.
+    testTimeout: 60000,
     hookTimeout: 20000,
     // The macOS CI job (CI=true on darwin) also records its CPU, Vitest worker settings and the files its workers held
     // at once. Observation only: the reporters before it are the ones Vitest 5.1.2 picks when none are configured.
