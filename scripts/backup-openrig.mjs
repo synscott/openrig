@@ -25,11 +25,12 @@ export const EXCLUDED = ["openrig.sqlite", "openrig.sqlite-wal", "openrig.sqlite
  * --include-secrets, because the target may be a disk other accounts can read. A folder anywhere with one of these
  * names is left out whole, even when it isn't a credential: losing it from a backup is the safe mistake.
  */
-export const SECRET_PATHS = ["secrets", "private", "authority", "activity-hook-token", "activity-endpoint.json"];
+export const SECRET_PATHS = ["secrets", "network-secrets", "environment-secrets", "terminal-token", "auth.json", "private", "authority", "activity-hook-token", "activity-endpoint.json"];
 /** Raw terminal logs: anything pasted into a seat's terminal is in them. Left out unless --include-transcripts. */
 export const TRANSCRIPT_PATHS = ["transcripts"];
 /** Credential files anywhere in the home (for example a2a/bearer.token), matched by name. Also left out by default. */
-export const SECRET_PATTERNS = ["*.token", "*.key", "*.pem", "*token.json"];
+// agent.db (with its -wal and -shm) is where an OMP seat keeps its login.
+export const SECRET_PATTERNS = ["*.token", "*.key", "*.pem", "*token.json", "agent.db*"];
 
 export function sha256(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
