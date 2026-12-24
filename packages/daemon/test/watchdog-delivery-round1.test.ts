@@ -361,7 +361,7 @@ it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
 
 it.each([[false, "may have typed"], [true, "may have typed"], [false, "was an older version"], [true, "was an older version"]] as const)(
   "a claimed wake stays uncertain and isn't sent again when the stopped daemon could have sent it (digest=%s, it %s)", async (digest, why) => {
-  const { next, send, rows, states } = await stoppedDuringSend(digest, false, opts => { if (why === "may have typed") opts!.beforeWrite!(); });
+  const { next, send, rows, states } = await stoppedDuringSend(digest, false, opts => { if (why === "may have typed") opts!.beforeOwnText!(); });
   // An older version's claim carries no mark either way.
   if (why === "was an older version") next.db.prepare("UPDATE outbox_entries SET guard_delivery=json_remove(guard_delivery,'$.watchdog.unsent')").run();
   reconcileAbandonedWatchdogClaims(next.outbox);

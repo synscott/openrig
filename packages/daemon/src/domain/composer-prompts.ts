@@ -216,9 +216,15 @@ export function composerPasteUncertainty(input: ComposerInput, text: string): "c
  * in the original composer. A later lease cannot acquire ownership from a label.
  */
 export function ownCollapsedPaste(input: ComposerInput, expected: string): string | null {
-  if (input.collapsedPaste && input.cursorAtEnd && input.pasteMatchesExpected && !foreignCountlessLabel(input.collapsedPaste, expected)) return input.collapsedPaste;
+  if (collapsedPasteShowsText(input, expected)) return input.collapsedPaste!;
   const match = input.collapsedPaste && input.cursorAtEnd ? COMPOSER_COLLAPSED_PASTE_PATTERN.exec(input.collapsedPaste) : null;
   return match && Number(match[1] ?? 0) === expected.split("\n").length - 1 ? input.collapsedPaste : null;
+}
+
+/** Whether the collapsed paste is ours by the text drawn beside its label. One that `ownCollapsedPaste` recognizes without
+ * this fits only by its line count, which a person's own paste can share. */
+export function collapsedPasteShowsText(input: ComposerInput, expected: string): boolean {
+  return !!input.collapsedPaste && input.cursorAtEnd && !!input.pasteMatchesExpected && !foreignCountlessLabel(input.collapsedPaste, expected);
 }
 
 /** A label without a line count (`[Pasted text #K]`) beside other text is a person's single-line paste: ours collapses

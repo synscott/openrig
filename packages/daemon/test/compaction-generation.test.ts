@@ -58,6 +58,7 @@ function fixture(kind: "legacy" | "fresh" | "adopt" = "legacy", primaryMiss = fa
     hasSession: vi.fn(async () => true),
     listPanes: vi.fn(async () => [{ id: "%1" }]),
     getPaneCommand: vi.fn(async () => "claude"),
+    capturePaneContent: vi.fn(async () => "❯ "), // a readable screen with no prompt
     setSessionOption: vi.fn(async () => ({ ok: true })),
     sendText: vi.fn(async (_: string, text: string) => { writes.push(text); return { ok: true }; }),
     sendKeys: vi.fn(async (_: string, k: string[]) => { keys.push(k); return { ok: true }; }),

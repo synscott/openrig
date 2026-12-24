@@ -17,6 +17,8 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
+import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { reconcileAbandonedWatchdogClaims } from "../src/domain/watchdog-delivery-receipts.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { DeliveryGuardError, SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
@@ -2693,6 +2695,23 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
     expect(f.submissions).toEqual([text]);
   });
 
+  // Between our paste and the guard's first look at it, a person clears it, pastes two lines of their own and closes the
+  // terminal. The label's line count fits ours; only tmux's session time says someone was there.
+  it.each([["was used and left", () => `${Math.floor(Date.now() / 1000)}\n`], ["can't say when it was used", () => "\n"]])(
+    "never takes a person's paste of the same line count for its own, at the first read or later, when the terminal %s", async (_case, sessionActivity) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = "header\nour reminder", theirs = "their first line\ntheir second line";
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => {
+        if (f.bodies.a === text) { f.bodies.a = theirs; f.hooks.sessionActivity = sessionActivity; }
+        return frame(f.bodies.a === theirs ? "[Pasted text #2 +1 line]" : f.bodies.a ?? "");
+      });
+      expect(await f.send("replaced", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+      expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ sent: false, reason: "draft_input_busy" });
+      expect(f.submissions).toEqual([]);
+      expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
+      expect(f.bodies.a).toBe(theirs);
+    });
+
   it("submits its own single-line paste collapsed to [Pasted text #1], with no line count", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = `reminder: ${"x".repeat(1190)}`;
@@ -2915,6 +2934,26 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
 // A plain message held only for a draft in the input goes once the input is clear,
 // through the same guarded delivery, each message with its own outcome and in order. Only messages first held under this
 // behaviour qualify: older held messages, hold-mode messages and system senders' messages stay as they were.
+describe("a watchdog wake whose daemon stops during its send, through the real adapter", () => {
+  it.each([["loading the text", "pending"], ["reading the input box before the paste", "pending"], ["pasting", "indeterminate"]] as const)(
+    "stopped while %s, the wake reads %s to the next daemon", async (moment, state) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      let image: Buffer | undefined, loaded = false;
+      const at = (now: typeof moment) => { if (now === moment) image ??= f.db.serialize(); };
+      f.hooks.load = () => { at("loading the text"); loaded = true; };
+      const snapshot = vi.mocked(f.tmux.captureComposerSnapshot).getMockImplementation()!;
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async (...args) => { if (loaded) at("reading the input box before the paste"); return snapshot(...args); });
+      f.hooks.paste = () => { loaded = false; at("pasting"); };
+      const deliver = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox, now: () => new Date(), retryIntervalSeconds: 300, retryCap: 3 });
+      await deliver({ targetSession: "worker@test", message: "Check work" }, { jobId: "job", policy: "periodic-reminder", occurrenceId: "one" });
+      expect(f.submissions).toHaveLength(1);
+      const next = fixture(image!, { runtime: "claude-code" });
+      expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe("sending");
+      reconcileAbandonedWatchdogClaims(next.outbox);
+      expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe(state);
+    });
+});
+
 describe("plain messages held for a draft", () => {
   const held = (f: ReturnType<typeof fixture>, sender = "pm@test") => f.db.prepare(
     "SELECT outbox_id, delivery_state, tags FROM outbox_entries WHERE sender_session = ? ORDER BY ts_dispatched, rowid",

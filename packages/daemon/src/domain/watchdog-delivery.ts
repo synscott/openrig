@@ -213,7 +213,7 @@ export function makeWatchdogDeliver(deps: {
       // the paste, so text already in a seat's composer is submitted there and accounted to it.
       let inputPasted = false;
       const parkedOwnerGuard = source.policy === PARKED_OWNER_POLICY_NAME && (deps.hasPendingPostCompactStage || deps.isTerminalSeat);
-      const beforeWrite = refreshTarget || parkedOwnerGuard || request.beforeOutput ? () => {
+      const beforeWrite = refreshTarget || parkedOwnerGuard ? () => {
         // Its own code: the `draft_` prefix makes the transport report no input, and, unlike `draft_input_changed`, the
         // seat's draft-aware delivery doesn't keep the refused send as a message held for the old seat.
         if (!inputPasted && recipientCurrent() !== true) {
@@ -223,12 +223,13 @@ export function makeWatchdogDeliver(deps: {
           checkTerminal();
           if (deps.hasPendingPostCompactStage?.(targetSession)) throw new DeliveryGuardError("managed_compaction_pending", PARKED_OWNER_COMPACTION_PENDING);
         }
-        request.beforeOutput?.();
       } : undefined;
       const result = await deps.sessionTransport.send(targetSession, payload,
         // Typed, never queued for a seat's hook bridge: the watchdog's receipts and accounting read only a typed outcome,
         // so a queued reminder would read delivered before anything took it (#3270).
         { actorSession: "watchdog@system", openrigNotice: true, auditPointer: source.jobId, noHookBridge: true, notificationCurrent,
+          // Not beforeWrite: that also runs before the text is loaded and the input box is read, when nothing is typed yet.
+          ...(request.beforeOutput ? { beforeOwnText: request.beforeOutput } : {}),
           ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
       if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
         return recipientChanged ? recipientMoved() : unresolved();

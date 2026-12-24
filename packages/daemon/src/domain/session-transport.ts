@@ -83,8 +83,13 @@ export const SEND_READINESS_FRESHNESS_MS = 15_000;
 // transport.verify_input_box: each extra input-box read gives up after this long and reads `unavailable`. A deadline
 // budget, not a guarantee: the pre-Enter read comes after the existing 200 ms wait and can add about this much before
 // Enter, and the post-Enter process read about this much before the reply. A read that misses it leaves the send
-// unconfirmed, and Enter is still sent once.
+// unconfirmed; whether Enter goes is the prompt check's (PRE_ENTER_READ_LIMIT_MS).
 const INPUT_BOX_READ_DEADLINE_MS = 500;
+
+// The look for a prompt just before Enter: a late or failed read gets this long in all, with a short wait between tries,
+// before Enter is withheld. A slow read is waited for, not started again: on a busy machine a new one is as slow.
+const PRE_ENTER_READ_LIMIT_MS = 3_000;
+const PRE_ENTER_READ_RETRY_MS = 200;
 
 // #14: a typed message to a Claude seat counts as taken on Claude's own UserPromptSubmit report, as a fresh seat's
 // startup prompt does (#4096). On Claude Code 2.1.330 the report came about 0.15 s after the send, both for an idle seat
@@ -244,6 +249,8 @@ export interface PaneActivityClassification {
 
 /** A prompt opened on the seat's screen after the paste, so Enter would have answered it. */
 const PROMPT_OPENED_BEFORE_ENTER = "prompt_opened_before_enter";
+/** The seat's screen couldn't be read after the paste, so an Enter could have answered a prompt nobody saw. */
+const SCREEN_UNREAD_BEFORE_ENTER = "screen_unread_before_enter";
 
 /** Refusal codes from the checks that run before Enter reaches the adapter (the seat's input guard, the expected
  *  conversation and managed compaction): a written send that stopped with one left its text without Enter. */
@@ -255,9 +262,19 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
   return { wireSha256: createHash("sha256").update(bytes).digest("hex"), wireBytes: bytes.length, writtenAt: wire.at };
 }
 
+/** A captured screen, or null when nothing was read or it's blank (a full redraw): neither shows whether a prompt is there. */
+function shownScreen(screen: string | null | undefined): string | null {
+  return screen?.trim() ? screen : null;
+}
+
+/** One plain line per message left in a seat's input without its Enter, so the log can be counted by seat and reason. */
+function logEnterWithheld(sessionName: string, reason: string): void {
+  console.warn(`[transport] Enter withheld for ${sessionName}: ${reason}; the pasted message may still be in its input box`);
+}
+
 function enterWithheld(reason: string | undefined): boolean {
   return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
-    || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === PROMPT_OPENED_BEFORE_ENTER);
+    || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === PROMPT_OPENED_BEFORE_ENTER || reason === SCREEN_UNREAD_BEFORE_ENTER);
 }
 
 /** What a send's own result shows reached the seat's input. A send that succeeded without being retained issued the text
@@ -4886,19 +4903,27 @@ export class SessionTransport {
       }
 
       // The readiness check ran before the paste, and a busy seat can open a prompt since. With the typing guard's input check
-      // on, the guard reads the box itself before this Enter. A screen that can't be read keeps the Enter, as before. Like the
-      // readiness check, it reads dialogs only where the program is declared to have a reader for them.
+      // on, the guard reads the box itself before this Enter. A screen that still can't be read after a few tries gets no
+      // Enter either: a prompt may be there. Like the readiness check, it reads dialogs only where the program is declared to
+      // have a reader for them.
       if (boxRuntime && !promptOverride && declaredCapabilities("typed", boxRuntime).observe.dialog === "supported"
         && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName)) {
-        // The setting's read above, also one that failed, isn't repeated: a second one could hold Enter for another 500 ms.
-        const screen = boxBefore ? boxBefore.pane
-          : await this.readWithinDeadline("session_transport.pre_submit_capture", () => this.tmuxAdapter.capturePaneContent(readTarget, 50));
+        // A restore after a compaction goes out over a pane that stayed unreadable for two polls (#2818): its caller already
+        // waited and accepted that, so only a prompt that is seen stops it.
+        const unreadAccepted = opts?.allowUnknownWhileIdle === true;
+        // The setting's read above serves this too; only one that failed is made again, in what is left of the limit.
+        const screen = shownScreen(boxBefore?.pane)
+          ?? await this.screenBeforeEnter(readTarget, (unreadAccepted ? INPUT_BOX_READ_DEADLINE_MS : PRE_ENTER_READ_LIMIT_MS) - (boxBefore ? INPUT_BOX_READ_DEADLINE_MS : 0));
+        if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
         const prompt = screen ? promptInPlaceOfInput(screen, boxRuntime) : null;
-        if (prompt) {
+        if (prompt || (screen === null && !unreadAccepted)) {
+          const why = prompt ? "a prompt opened before Enter" : "the screen couldn't be read before Enter";
+          logEnterWithheld(sessionName, prompt ? PROMPT_OPENED_BEFORE_ENTER : SCREEN_UNREAD_BEFORE_ENTER);
           if (!opts?.preserveInput && !opts?.typedExactly && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll && sessionMeta.nodeId)
-            this.noteOwnLeftover(sessionMeta.nodeId, text, pastedAt, { state: "unconfirmed", retries: 0, staged: true, reason: "a prompt opened before Enter" }, boxRuntime);
-          return observe({ ok: false, sessionName, sent: true, inputPhase: "written", reason: PROMPT_OPENED_BEFORE_ENTER, outcome: "failed", ...(waitMode ? waitEvidence : {}),
-            error: `Text was pasted into '${sessionName}', but a prompt opened there before Enter (${prompt}), so Enter was not sent. The message may still be in the input box once the prompt is answered; look at the seat before sending it again.` });
+            this.noteOwnLeftover(sessionMeta.nodeId, text, pastedAt, { state: "unconfirmed", retries: 0, staged: true, reason: why }, boxRuntime);
+          return observe({ ok: false, sessionName, sent: true, inputPhase: "written", reason: prompt ? PROMPT_OPENED_BEFORE_ENTER : SCREEN_UNREAD_BEFORE_ENTER, outcome: "failed", ...(waitMode ? waitEvidence : {}),
+            error: !prompt ? `Text was pasted into '${sessionName}', but its screen couldn't be read afterwards, so Enter was not sent: it could have answered a prompt. The message may still be in the input box; look at the seat before sending it again.`
+              : `Text was pasted into '${sessionName}', but a prompt opened there before Enter (${prompt}), so Enter was not sent. The message may still be in the input box once the prompt is answered; look at the seat before sending it again.` });
         }
       }
 
@@ -4930,6 +4955,7 @@ export class SessionTransport {
         promptSubmit?.stop();
         if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));
         const policyRefusal = enterWithheld(submitResult.code);
+        if (policyRefusal) logEnterWithheld(sessionName, submitResult.code!);
         return observe({
           ok: false,
           sessionName,
@@ -5165,16 +5191,29 @@ export class SessionTransport {
     try { return this.verifyInputBox?.() === true; } catch { return false; }
   }
 
-  /** One input-box read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
-   *  error; an abandoned read is ignored. A read that failed never withholds Enter. */
-  private async readWithinDeadline<T>(site: string, read: () => Promise<T>): Promise<T | null> {
+  /** The seat's screen just before Enter, or null when no read showed one within `limitMs`. */
+  private async screenBeforeEnter(readTarget: string, limitMs: number): Promise<string | null> {
+    for (let left = limitMs; left > 0;) {
+      const started = performance.now();
+      const screen = await this.readWithinDeadline("session_transport.pre_submit_capture",
+        () => this.tmuxAdapter.capturePaneContent(readTarget, 50), left);
+      if (shownScreen(screen)) return screen;
+      left -= performance.now() - started + PRE_ENTER_READ_RETRY_MS;
+      if (left > 0) await this.sleep(PRE_ENTER_READ_RETRY_MS);
+    }
+    return null;
+  }
+
+  /** One screen read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
+   *  error; an abandoned read is ignored. */
+  private async readWithinDeadline<T>(site: string, read: () => Promise<T>, deadlineMs = INPUT_BOX_READ_DEADLINE_MS): Promise<T | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const pending = this.runStage(site, read);
       pending.catch(() => undefined);
       return await Promise.race([
         pending,
-        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), INPUT_BOX_READ_DEADLINE_MS); }),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), deadlineMs); }),
       ]);
     } catch {
       return null;

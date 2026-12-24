@@ -1437,13 +1437,13 @@ describe("SessionTransport", () => {
   // OPR.99.0.6.3 — honest delivery-outcome vocabulary
   it("verify capture throwing after a successful send is the middle outcome, not a failure", async () => {
     seedCanonicalRig();
-    let captureCount = 0;
+    let submitted = false;
     const tmux = mockTmux({
+      sendKeys: async () => { submitted = true; return { ok: true }; },
       capturePaneContent: async () => {
-        captureCount++;
-        // Pre-verify + mid-work captures succeed; the post-send verify capture throws
+        // Every capture before Enter succeeds; the post-send verify capture throws
         // (e.g. pane busy mid-redraw).
-        if (captureCount >= 3) throw new Error("pane busy");
+        if (submitted) throw new Error("pane busy");
         return "some output\n❯ ";
       },
     });
@@ -2085,8 +2085,9 @@ describe("SessionTransport", () => {
 
   it("an ordinary send (no wait) is unchanged: one unknown observation proceeds with an advisory, no retry loop", async () => {
     seedCanonicalRig();
-    const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
-    const tmux = mockTmux({ capturePaneContent: async () => { throw new Error("capture failed"); }, sendText: sendTextSpy });
+    let pasted = false;
+    const sendTextSpy = vi.fn(async () => { pasted = true; return { ok: true as const }; });
+    const tmux = mockTmux({ capturePaneContent: async () => { if (!pasted) throw new Error("capture failed"); return "❯ hello"; }, sendText: sendTextSpy });
     const transport = createTransport(tmux, { sleep: async () => undefined, waitForIdlePollMs: 10 });
     const result = await transport.send("dev-impl@my-rig", "hello");
     expect(result.ok).toBe(true);

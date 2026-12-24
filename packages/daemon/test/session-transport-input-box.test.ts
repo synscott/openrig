@@ -791,8 +791,6 @@ describe("SessionTransport with transport.verify_input_box", () => {
     const frames = { prePaste: idle, afterPaste: claude("submit-staged.J"), afterEnter: claude("after-enter-0.4s.J") };
 
     it.each([
-      ["T22 the pre-Enter capture returns null", { ...frames, afterPaste: null }, {}, { before: "unavailable", after: "empty", sameProcess: true }],
-      ["T23 the pre-Enter capture throws", { ...frames, afterPaste: new Error("capture failed") }, {}, { before: "unavailable", after: "empty", sameProcess: true }],
       ["T26 the post capture returns null", { ...frames, afterEnter: null }, {}, { before: "exact", after: "unavailable", sameProcess: true }],
       ["T33 the pane process changed", frames, { afterPaste: 4242, afterEnter: 4343 }, { before: "exact", after: "empty", sameProcess: false }],
       ["T34 the pane process is unknown", frames, { afterPaste: null, afterEnter: null }, { before: "exact", after: "empty", sameProcess: false }],
@@ -803,6 +801,26 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(result).toMatchObject({ ok: true, verified: false, outcome: "rendered-unconfirmed" });
     });
 
+    it.each([["T22", "returns null", null], ["T22", "returns a blank screen", "\n\n"], ["T23", "throws", new Error("capture failed")]] as const)(
+      "%s the pre-Enter capture %s once and the next one succeeds: unconfirmed, Enter once", async (_id, _how, first) => {
+        seedCanonicalRig("claude-code");
+        let reads = 0;
+        const script: Script = { frames: { ...frames, afterPaste: first }, onAfterPasteCapture: () => { if (++reads === 2) script.frames = frames; } };
+        const { result, log } = await run(script, texts.submit, true);
+        expectOnePasteOneEnter(result, log);
+        expect(reads).toBe(2);
+        expect(result).toMatchObject({ ok: true, verified: false, outcome: "rendered-unconfirmed" });
+      });
+
+    it.each([["T22", "returns null", null], ["T22", "returns a blank screen", "\n\n"], ["T23", "throws", new Error("capture failed")]] as const)(
+      "%s the pre-Enter capture %s each time: a prompt could be there, so no Enter, and the send says so", async (_id, _how, afterPaste) => {
+        seedCanonicalRig("claude-code");
+        const { result, log } = await run({ frames: { ...frames, afterPaste } }, texts.submit, true);
+        expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "screen_unread_before_enter" });
+        expect(log.filter((call) => call === "sendText")).toHaveLength(1);
+        expect(log.some((call) => call.startsWith("sendKeys"))).toBe(false);
+      });
+
     it("T27 the post capture throws: the existing catch branch, with the before reading kept", async () => {
       seedCanonicalRig("claude-code");
       const { result, log } = await run({ frames: { ...frames, afterEnter: new Error("capture failed") } }, texts.submit, true);
@@ -810,13 +828,24 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(result).toMatchObject({ verified: false, outcome: "rendered-unconfirmed" });
     });
 
-    it.each([
-      ["T24 the pre-Enter capture never settles", { frames: { ...frames, afterPaste: "never" } } as Script],
-      ["T25 the pre-Enter pid read never settles", { frames, pids: { afterPaste: "never" } } as Script],
-    ])("%s: Enter waits at most 500 ms, then goes once; the late read is ignored", async (_id, script) => {
+    it("T24 the pre-Enter capture never settles: after 3 s in all the send ends without Enter", async () => {
       vi.useFakeTimers();
       seedCanonicalRig("claude-code");
-      const { tmux, log } = phasedTmux(script);
+      const { tmux, log } = phasedTmux({ frames: { ...frames, afterPaste: "never" } });
+      let settled = false;
+      const pending = transport(tmux, true).send(SESSION, texts.submit, { verify: true }).finally(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ ok: false, sent: true, reason: "screen_unread_before_enter" });
+      expect(log).toContain("sendText");
+      expect(log.some((call) => call.startsWith("sendKeys"))).toBe(false);
+    });
+
+    it("T25 the pre-Enter pid read never settles: Enter waits at most 500 ms, then goes once; the late read is ignored", async () => {
+      vi.useFakeTimers();
+      seedCanonicalRig("claude-code");
+      const { tmux, log } = phasedTmux({ frames, pids: { afterPaste: "never" } });
       const pending = transport(tmux, true).send(SESSION, texts.submit, { verify: true });
       await vi.advanceTimersByTimeAsync(499);
       expect(log).toContain("sendText");

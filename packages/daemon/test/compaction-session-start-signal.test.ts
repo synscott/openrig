@@ -45,6 +45,7 @@ function fixture() {
   const policy = {preparationRoot: '', enabled: true, thresholdPercent: 80, preCompactInstruction: 'Write a restore map.', compactInstruction: '', messageInline: '', messageFilePath: '', postRestoreAuditInstruction: ''};
   const tmux = {
     probeSession: vi.fn(async () => ({state: 'present'})),
+    capturePaneContent: vi.fn(async () => '❯ '), // a readable screen with no prompt
     sendKeys: vi.fn(async (_: string, keys: string[]) => { if (keys.includes('Enter')) body = ''; return {ok: true}; }),
     sendText: vi.fn(async (_: string, text: string) => { writes.push(text); body += text; return {ok: true}; }),
   };
