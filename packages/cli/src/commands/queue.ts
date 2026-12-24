@@ -1612,7 +1612,7 @@ function resolveCurrentSession(explicit: string | undefined, optionName: string)
   return undefined;
 }
 
-const WAKE_ME_HELP = "Wake you once when the new row is finished (done, failed or canceled), with how it ended; if it's handed on first, the wake follows it. It makes a small waiting row of your own, which you close after the wake. For a row that already exists: rig queue wake-me <qitemId>";
+const WAKE_ME_HELP = "Wake you once when the new row is finished (done, failed or canceled), with how it ended. If it's handed on first (rig queue handoff), the wake follows it; if it's closed with handoff-and-complete, the wake says it was handed on. It makes a small waiting row of your own, which you close after the wake. For a row that already exists: rig queue wake-me <qitemId>";
 /** What asking to be woken for `qitemId` came to, with the words for the asker. */
 interface WakeMe { qitemId: string; arranged: boolean; waitingRow: string; message: string }
 
@@ -1637,10 +1637,18 @@ async function wakeMeWhenFinished(client: DaemonClient, asker: string, qitemId: 
       nudge: false,
     });
     if (res.status < 400 && res.data?.state === "blocked") {
-      return outcome(true, `You'll be woken once when ${qitemId} is finished, also if it's handed on to someone else first. Your row ${waitingRow} waits for it; close that row after the wake.`);
+      return outcome(true, `You'll be woken once when ${qitemId} is finished. If it's handed on first, the wake follows it or says so. Your row ${waitingRow} waits for it; close that row after the wake.`);
     }
-    if (res.data?.error === "blocker_not_live") return outcome(false, `${qitemId} has already ended, so there's nothing to wait for. Read it: ${read}`);
-    const why = typeof res.data?.message === "string" ? res.data.message : res.status < 400 ? `the waiting row is ${String(res.data?.state)}, not blocked` : `the daemon answered ${res.status}`;
+    if (res.data?.error === "blocker_not_live") {
+      return outcome(false, res.data.blockerState === "handed-off"
+        ? `${qitemId} was handed on, so the work goes on in another row. Find it under successors in ${read}, then run rig queue wake-me on that row.`
+        : `${qitemId} has already ended (${String(res.data.blockerState ?? "closed")}), so there's nothing to wait for. Read it, and the row it was handed on to if there is one: ${read}`);
+    }
+    if (res.data?.error === "blocker_not_found") return outcome(false, `No wake is arranged for ${qitemId}: this machine has no such row, and only work on this machine can wake you.`);
+    // The same waiting row as before, already released: it isn't parked a second time.
+    if (res.status < 400) return outcome(false, `No new wake is arranged for ${qitemId}: your waiting row ${waitingRow} is ${String(res.data?.state)}, so it had its wake or was taken up. `
+      + `Read the work: ${read} If it's still open, park a row of your own on it: rig queue block <your row> --on ${id}`);
+    const why = typeof res.data?.message === "string" ? res.data.message : `the daemon answered ${res.status}`;
     return outcome(false, `No wake is confirmed for ${qitemId}: ${why}. ${again}`);
   } catch (error) {
     return outcome(false, `No wake is confirmed for ${qitemId}: ${error instanceof Error ? error.message : String(error)}. ${again}`);
@@ -2311,8 +2319,6 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
             if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") routeLines.push(`Note: ${advisory.message}`);
           }
-          // What OpenRig changed in a Codex config, for the person: first among the lines printed after the receipt. In text it
-          // leaves the receipt; --json keeps it in the advisories as well.
           // After the receipt: a slow or failed second request must not hold back the saved row's own answer.
           const afterReceipt = async (lines: string[]) => {
             await printAfterReceipt(lines);
@@ -2320,6 +2326,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               : notWokenLine(managedSource, created, remoteHostOf(hostResolved.hostId) !== undefined);
             if (wake) console.error(wake);
           };
+          // What OpenRig changed in a Codex config, for the person: first among the lines printed after the receipt. In text it
+          // leaves the receipt; --json keeps it in the advisories as well.
           const configNotice = status < 400 ? advisories.find(isConfigChangeNotice) : undefined;
           if (configNotice) routeLines.unshift(configNotice.message);
           const shown = configNotice && !opts.json ? receiptWithout(created, [configNotice]) : created;
@@ -2391,7 +2399,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (typeof res.data.optionsNotCarried === "string" && res.data.optionsNotCarried.length > 0) console.error(`Note: ${res.data.optionsNotCarried}`);
           }
           if (opts.verify && !refused) console.error("Note: --verify has no delivery to wait for here: this work went to the network.");
-          if (opts.wakeMe && managedSource && !refused) await printAfterReceipt([await wakeMeLine(client, managedSource, { qitemId: res.data.localQitemId })]);
+          // The daemon usually makes the sender a waiting task for this itself, and its message says so: a second would wake it twice.
+          if (opts.wakeMe && managedSource && !refused && typeof res.data.continuationQitemId !== "string") {
+            await printAfterReceipt([await wakeMeLine(client, managedSource, { qitemId: res.data.localQitemId })]);
+          }
           if (refused) process.exitCode = 1;
           return;
         }
@@ -2661,13 +2672,10 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       });
     });
 
-  // #1933 follow-up (OPR.0.7.29.1): clear a held row's own park timer while it stays held. The CLI reads the row first
-  // and sends that read as the clear's expectations, so a re-park or a change of blocker or owner in between writes
-  // nothing. The actor is the seat itself (X-OpenRig-Session), as for tag and update.
   // For a row that already exists: what --wake-me does when the work is created.
   cmd
     .command("wake-me <qitemId>")
-    .description("Wake you once when this row is finished, with how it ended; if it's handed on first, the wake follows it. It makes a small waiting row of your own (the same one when repeated), which you close after the wake. To wait with a row you already hold, use rig queue block <your row> --on <qitemId> instead")
+    .description("Wake you once when this row is finished, with how it ended. If it's handed on first (rig queue handoff), the wake follows it; if it's closed with handoff-and-complete, the wake says it was handed on. It makes a small waiting row of your own (the same one when repeated), which you close after the wake. Not for a request to the network that already made you a waiting task: that task wakes you. To wait with a row you already hold, use rig queue block <your row> --on <qitemId> instead")
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: { json?: boolean }) => {
       const seat = resolveSenderSession();
@@ -2683,6 +2691,9 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       });
     });
 
+  // #1933 follow-up (OPR.0.7.29.1): clear a held row's own park timer while it stays held. The CLI reads the row first
+  // and sends that read as the clear's expectations, so a re-park or a change of blocker or owner in between writes
+  // nothing. The actor is the seat itself (X-OpenRig-Session), as for tag and update.
   cmd
     .command("clear-timer <qitemId>")
     .description("Clear a HELD qitem's own park timer (the one --wake-after made) while it stays held: its owner, blocker, continuation and history stay, nothing is resumed or sent, and a hold on external:<event> then waits on that event alone. A timer only this qitem uses is stopped; one another qitem is attached to (--wake-watchdog) keeps running for that qitem. Other watchdogs are untouched, and a wake already sent isn't recalled.")

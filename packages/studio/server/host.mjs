@@ -995,7 +995,7 @@ function splitBatchedFooters(t) {
   return out;
 }
 
-const CORE_WAKE = /^(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.(?: It ended as [a-z-]{4,20}\. Read it: rig queue show qitem-[A-Za-z0-9-]{8,80} --full --json)?\s*$/;   // the whole body: words after it are the seat's
+const CORE_WAKE = /^(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.(?: It ended as [a-z-]{4,20}(?:, handed on)?\. Read it: rig queue show qitem-[A-Za-z0-9-]{8,80} --full --json)?\s*$/;   // the whole body: words after it are the seat's
 /** @param {unknown} text @param {{ person?: string | null }} [o] person: this Studio's own configured customer address, which its Talk sends as on
  *  the local route (host.mjs actorSession), a person's address though seat-shaped. */
 // Core's nudges to an agent about its own open work (its watchdog's parked reminder, a fired wake timer, a resolved blocker) are the
@@ -1024,7 +1024,7 @@ const NUDGES = [
   [new RegExp(`^Wake timer fired for parked qitem ${QID}\\. Resume the recorded continuation and update the row\\.`
     + `(?:\\nRecorded continuation(?: \\(the first \\d+ of \\d+ characters; read the rest with rig queue show ${QID} --full\\))?: [^\\n]*\\n${WAKE_HELP})?$`), NUDGE_WORDS.wake],
   [new RegExp(`^Wake timer fired for parked qitems ${QIDS}\\. Resume each row's recorded continuation and update it\\.$`), NUDGE_WORDS.wake],
-  [new RegExp(`^Blocker ${QID} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.(?: It ended as [a-z-]{4,20}\\. Read it: rig queue show ${QID} --full --json)?$`), NUDGE_WORDS.resolved]];
+  [new RegExp(`^Blocker ${QID} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.(?: It ended as [a-z-]{4,20}(?:, handed on)?\\. Read it: rig queue show ${QID} --full --json)?$`), NUDGE_WORDS.resolved]];
 /** The event line for a Core nudge's WHOLE text (surrounding blank space aside), or null. @param {unknown} text */
 export const nudgeLine = (text) => { const t = String(text ?? "").replace(/\r\n/g, "\n").trim(); return NUDGES.find(([r]) => /** @type {RegExp} */ (r).test(t))?.[1] ?? null; };
 // Core's watchdog types a periodic reminder as '[OpenRig watchdog scheduler · policy: periodic-reminder · job: <id>]' (or '· <n> jobs ·

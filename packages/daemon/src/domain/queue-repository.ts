@@ -2445,7 +2445,7 @@ export class QueueRepository {
     fromSession: string;
     identityProvenance: string | null;
     blockerQitemId: string;
-    /** How the blocker ended: the state it closed in. */
+    /** How the blocker ended: the state it closed in, and whether it closed by handing the work on. */
     blockerEndedAs: string;
     resumeTransitionId: number;
   }): string | null {
@@ -7158,7 +7158,8 @@ export class QueueRepository {
         fromSession: input.actorSession,
         identityProvenance: input.identityProvenance,
         blockerQitemId: input.qitemId,
-        blockerEndedAs: input.terminalState,
+        // `handoff-and-complete` closes its row as done while the work goes on at the next seat, and that ends the wait.
+        blockerEndedAs: `${input.terminalState}${input.terminalState === "done" && closed?.closureReason === "handed_off_to" ? ", handed on" : ""}`,
         resumeTransitionId: resumeTransition.transitionId,
       });
       if (wakeIntentId) this.deliverWakeIntentAfterCommit(wakeIntentId);
