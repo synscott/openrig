@@ -151,7 +151,18 @@ const NOT_CONNECTED_CODES = new Set([
   "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL",
 ]);
 
+/** A write made under a grant that wasn't sent: the daemon couldn't be confirmed as this machine's own, and only that
+ *  daemon is told of the grant, so the write would have been recorded without it. */
+export class DaemonUnconfirmedError extends Error {
+  readonly code = "daemon_unconfirmed";
+  constructor(baseUrl: string, why: string) {
+    super(`The OpenRig daemon at ${baseUrl} couldn't be confirmed as this machine's own daemon: its /healthz ${why}. So this change couldn't be recorded with the grant that made it. Nothing was sent. If trying again doesn't help, check 'rig daemon status'.`);
+    this.name = "DaemonUnconfirmedError";
+  }
+}
+
 export function requestMayHaveArrived(err: unknown): boolean {
+  if (err instanceof DaemonUnconfirmedError) return false;
   if (err instanceof DaemonHttpRefusalError) return false;
   if (err instanceof DaemonTimeoutError) return true;
   if (err instanceof DaemonConnectionError) return err.causeCode === undefined || !NOT_CONNECTED_CODES.has(err.causeCode);
@@ -370,6 +381,20 @@ export async function readOpenRigUrlRefusalBody(headers: Record<string, string>,
   finally { clearTimeout(timeout); void reader.cancel().catch(() => {}); }
 }
 
+/** How long a daemon may take to say which one it is, where the answer decides what happens: a stalled daemon can take
+ *  seconds. */
+const DAEMON_CONFIRM_WAIT_MS = 5_000;
+/** The same for a read, and for a sender's label alone: neither needs the answer. An unconfirmed label names this host,
+ *  which this host's own daemon strips again. */
+const SENDER_LABEL_WAIT_MS = 1_000;
+
+/** Why a daemon couldn't say which one it is; never evidence of another daemon. `notConnected`: nothing accepted the
+ *  connection, the error a request would fail with. */
+interface Unconfirmed { why: string; notConnected?: DaemonConnectionError }
+/** Whether an endpoint is this host's own daemon. */
+type EndpointDaemon = "own" | "other" | Unconfirmed;
+interface RequestIdentity { headers: Record<string, string>; unconfirmed?: Unconfirmed }
+
 export class DaemonClient {
   readonly baseUrl: string;
   private fetchImpl: typeof fetch = fetch;
@@ -379,8 +404,11 @@ export class DaemonClient {
   /** Set by remoteDaemonClient; absent origin is labelled explicitly on remote requests. */
   originSelfHostId?: string;
   remoteTarget = false;
-  /** Identity headers per seat this client stamps: its own (key "") and any a call chose (actingAsSeat). */
-  private readonly identities = new Map<string, Promise<Record<string, string>>>();
+  /** Identity headers per seat this client stamps: its own (key "") and any a call chose (actingAsSeat). One whose daemon
+   *  isn't confirmed isn't kept: the next request asks again. */
+  private readonly identities = new Map<string, RequestIdentity>();
+  /** The checks under way, per seat and wait: a write never shares a read's shorter one. */
+  private readonly identityChecks = new Map<string, Promise<RequestIdentity>>();
   private originUnknown = false;
   private sessionName?: string;
   private readonly principal?: DaemonClientOptions["principal"];
@@ -399,25 +427,7 @@ export class DaemonClient {
   async localInstanceId(): Promise<string | undefined> {
     if (this.remoteTarget) return undefined;
     const origin = (await import("./local-origin.js")).readLocalOrigin();
-    return origin && await this.matchesInstanceIdentity(origin) ? origin : undefined;
-  }
-
-  private async matchesInstanceIdentity(origin: string): Promise<boolean> {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const target = await Promise.race([
-        (async () => {
-          // OPENRIG_HEADERS_FILE's headers too: an entrance in front of the daemon may want them for /healthz as well.
-          const res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal,
-            ...(this.headersFile ? { headers: this.extraHeaders(), redirect: "manual" as const } : {}) });
-          return res.ok ? (await res.json() as { selfHostId?: unknown }).selfHostId : undefined;
-        })(),
-        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), Math.min(this.timeoutMs, 1000)); }),
-      ]);
-      return target === origin;
-    } catch { return false; }
-    finally { clearTimeout(timer); controller.abort(); }
+    return await this.endpointDaemon(origin, DAEMON_CONFIRM_WAIT_MS) === "own" ? origin : undefined;
   }
 
   /** The seat this request is stamped with: the one the current call chose, when this client acts for the connection's own
@@ -427,18 +437,23 @@ export class DaemonClient {
     return acting && (this.sessionName === undefined || this.sessionName === acting.insteadOf) ? acting.seat : this.sessionName;
   }
 
-  private identityFor(): Promise<Record<string, string>> {
+  private async identityFor(waitMs = SENDER_LABEL_WAIT_MS): Promise<RequestIdentity> {
     const key = this.session() === this.sessionName ? "" : this.session() ?? "";
-    let identity = this.identities.get(key);
-    if (!identity) {
-      identity = this.identityHeaders();
-      this.identities.set(key, identity);
-    }
-    return identity;
+    const kept = this.identities.get(key);
+    if (kept) return kept;
+    const checkKey = `${waitMs} ${key}`;
+    const running = this.identityChecks.get(checkKey);
+    if (running) return running;
+    const check: Promise<RequestIdentity> = this.identityHeaders(waitMs).then((identity) => {
+      if (!identity.unconfirmed && this.identityChecks.get(checkKey) === check) this.identities.set(key, identity);
+      return identity;
+    }).finally(() => { if (this.identityChecks.get(checkKey) === check) this.identityChecks.delete(checkKey); });
+    this.identityChecks.set(checkKey, check);
+    return check;
   }
 
-  private async identityHeaders(): Promise<Record<string, string>> {
-    const { headers: sender, local } = await this.senderHeaders();
+  private async identityHeaders(waitMs: number): Promise<RequestIdentity> {
+    const { headers: sender, daemon: known } = await this.senderHeaders(waitMs);
     // A scoped caller's roots go wherever its requests go: they can only narrow what a daemon attaches for it. Root names
     // are written as JSON with everything past ASCII escaped, as the principal is.
     const headers = this.fileRoots === undefined || this.session() === undefined ? sender
@@ -446,19 +461,26 @@ export class DaemonClient {
     // Only beside a seat this client was built for, and only to this host's own daemon: the endpoint itself must answer
     // as this host's instance, whichever way it was chosen (OPENRIG_URL, or an explicit URL such as rig mcp serve --port,
     // which can be a forwarded port). The daemon records it only on a direct, attributed request.
-    if (!this.principal || this.session() === undefined || !local || !(await this.endpointIsThisHost())) return headers;
+    const grant = this.session() === undefined ? undefined : this.principal;
+    const daemon = known ?? (grant ? await this.endpointDaemon(await this.ownHostId(), waitMs) : "own");
+    if (typeof daemon === "object") return { headers, unconfirmed: daemon };
+    if (!grant || daemon !== "own") return { headers };
     // A header value can't carry characters beyond Latin-1 (fetch throws), and a grant name may hold any: everything past
     // ASCII travels as JSON's own \u escapes, which the daemon's JSON.parse reads back.
-    const principal = JSON.stringify(this.principal).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-    return { ...headers, "X-OpenRig-Principal": principal };
+    const principal = JSON.stringify(grant).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+    return { headers: { ...headers, "X-OpenRig-Principal": principal } };
   }
 
-  /** Whether this client's endpoint answers /healthz with the id this host's own daemon minted. */
-  private async endpointIsThisHost(): Promise<boolean> {
-    if (this.remoteTarget) return false;
-    // Imported here, not at the top: it loads better-sqlite3 and yaml.
-    const origin = this.originSelfHostId ?? (await import("./local-origin.js")).readLocalOrigin();
-    return !!origin && (await this.endpointSelfHostId()) === origin;
+  /** Which daemon this client's endpoint is, by the id its /healthz answers with. */
+  private async endpointDaemon(origin: string | undefined, waitMs: number): Promise<EndpointDaemon> {
+    if (this.remoteTarget || !origin) return "other";
+    const answer = await this.endpointSelfHostId(waitMs);
+    return "why" in answer ? answer : answer.id === origin ? "own" : "other";
+  }
+
+  /** This instance's own host id. Imported here, not at the top: it loads better-sqlite3 and yaml. */
+  private async ownHostId(): Promise<string | undefined> {
+    return this.originSelfHostId ?? (await import("./local-origin.js")).readLocalOrigin();
   }
 
   /** OPENRIG_HEADERS_FILE's headers for this client's requests: none when it doesn't apply here; throws when it can't be read. */
@@ -469,8 +491,8 @@ export class DaemonClient {
     return read.headers;
   }
 
-  /** The endpoint's own instance id from /healthz, or undefined when it doesn't answer within a second. */
-  private async endpointSelfHostId(): Promise<unknown> {
+  /** The endpoint's own instance id from /healthz, absent when it reports none, or why there was no usable answer. */
+  private async endpointSelfHostId(waitMs: number): Promise<{ id?: unknown } | Unconfirmed> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -479,38 +501,40 @@ export class DaemonClient {
           // OPENRIG_HEADERS_FILE's headers too: an entrance in front of the daemon may want them for /healthz as well.
           const res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal,
             ...(this.headersFile ? { headers: this.extraHeaders(), redirect: "manual" as const } : {}) });
-          return res.ok ? (await res.json() as { selfHostId?: unknown }).selfHostId : undefined;
+          if (!res.ok) return { why: `answered HTTP ${res.status}` };
+          return { id: (await res.json() as { selfHostId?: unknown } | null)?.selfHostId };
         })(),
-        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), Math.min(this.timeoutMs, 1000)); }),
+        new Promise<Unconfirmed>(resolve => { timer = setTimeout(() => resolve({ why: "gave no answer in time" }), Math.min(this.timeoutMs, waitMs)); }),
       ]);
-    } catch { return undefined; }
+    } catch (err) {
+      const failure = this.connectionFailure(err, connectionErrorCode(err));
+      return { why: "gave no usable answer", ...(requestMayHaveArrived(failure) ? {} : { notConnected: failure }) };
+    }
     finally { clearTimeout(timer); controller.abort(); }
   }
 
-  /** The sender headers, and whether the endpoint is this host's own daemon: no direct endpoint is configured, or the
-   *  endpoint answered with this host's own instance id. */
-  private async senderHeaders(): Promise<{ headers: Record<string, string>; local: boolean }> {
+  /** The sender headers, and which daemon the endpoint is; absent when no direct endpoint is configured, so it wasn't asked. */
+  private async senderHeaders(waitMs: number): Promise<{ headers: Record<string, string>; daemon?: EndpointDaemon }> {
     const localHeaders = senderIdentityHeaders(undefined, this.session());
     const session = localHeaders[SENDER_IDENTITY_HEADER];
-    if (!session || session.split("@").length >= 3) return { headers: localHeaders, local: false };
+    if (!session || session.split("@").length >= 3) return { headers: localHeaders, daemon: "other" };
     const directTarget = readOpenRigUrl();
-    if (!this.remoteTarget && !directTarget) return { headers: localHeaders, local: true };
-    // Imported here, not at the top: it loads better-sqlite3 and yaml, which only a seat on a direct endpoint needs.
-    const origin = this.originSelfHostId ?? (await import("./local-origin.js")).readLocalOrigin();
+    if (!this.remoteTarget && !directTarget) return { headers: localHeaders };
+    const origin = await this.ownHostId();
     if (!origin) {
       this.originUnknown = true;
-      return { headers: { ...localHeaders, "X-OpenRig-Origin-Unknown": "true" }, local: false };
+      return { headers: { ...localHeaders, "X-OpenRig-Origin-Unknown": "true" }, daemon: "other" };
     }
     // Loopback may be a forwarded endpoint. Only matching instance identity proves locality; unproved, the sender carries
     // the known origin, never the endpoint's identity.
-    if (!this.remoteTarget && (await this.endpointSelfHostId()) === origin) return { headers: localHeaders, local: true };
-    return { headers: senderIdentityHeaders(origin, this.session()), local: false };
+    const daemon = await this.endpointDaemon(origin, waitMs);
+    return { headers: daemon === "own" ? localHeaders : senderIdentityHeaders(origin, this.session()), daemon };
   }
 
   /** The sender this client stamps on its requests (the X-OpenRig-Session value, absent without a seat), and whether it marked
    *  the origin unknown. */
   async senderIdentity(): Promise<{ session: string | undefined; originUnknown: boolean }> {
-    const headers = await this.identityFor();
+    const { headers } = await this.identityFor();
     return { session: headers[SENDER_IDENTITY_HEADER], originUnknown: headers["X-OpenRig-Origin-Unknown"] === "true" };
   }
 
@@ -519,6 +543,7 @@ export class DaemonClient {
   bindSender(sessionName: string): void {
     this.sessionName = sessionName;
     this.identities.clear();
+    this.identityChecks.clear();
   }
 
   constructor(baseUrl?: string, options?: DaemonClientOptions) {
@@ -617,7 +642,28 @@ export class DaemonClient {
     }, options);
   }
 
+  /** The check a write under a grant needs, ended when its caller gives up. */
+  private async confirmedIdentity(caller: AbortSignal | undefined): Promise<RequestIdentity> {
+    const check = () => this.identityFor(DAEMON_CONFIRM_WAIT_MS);
+    try {
+      return await (caller ? untilAborted(caller, check) : check());
+    } catch (err) {
+      throw caller?.aborted && err === caller.reason ? this.connectionFailure(String(err)) : err;
+    }
+  }
+
+  private connectionFailure(err: unknown, causeCode?: string): DaemonConnectionError {
+    const msg = err instanceof Error ? err.message : String(err);
+    return new DaemonConnectionError(
+      `Cannot connect to the OpenRig daemon at ${this.baseUrl}: ${msg}${causeCode && !msg.includes(causeCode) ? ` (${causeCode})` : ""}`,
+      causeCode,
+    );
+  }
+
   private async fetch(path: string, init: RequestInit, options?: DaemonRequestOptions, consumeResponse?: (response: Response) => Promise<void>): Promise<Response> {
+    const read = init.method === "GET" || init.method === "HEAD";
+    // Before the request's own clock starts: a wait inside it could time out a write that was never sent.
+    const granted = this.principal && !read ? await this.confirmedIdentity(options?.signal) : undefined;
     const start = performance.now();
     const policy = new ConfigStore().resolveTransport();
     // One budget per call: its own deadline. A caller that wants a longer retry window asks for a longer timeout.
@@ -632,21 +678,19 @@ export class DaemonClient {
     const timer = setTimeout(() => deadline.abort(deadlineError), Math.max(0, remaining()));
     const caller = options?.signal;
     const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
-    const read = init.method === "GET" || init.method === "HEAD";
     let lastError: DaemonConnectionError | undefined;
     let attemptsMade = 0;
     const gaveUp = () => {
       if (attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
     };
     try {
-      const identity = await untilAborted(signal, () => this.identityFor());
+      let identity = granted ?? await untilAborted(signal, () => this.identityFor());
       // OPENRIG_HEADERS_FILE's headers, read now so a renewed file applies at once. A file that can't be read fails the request,
       // as a host's headers_file does: it is never sent without the headers its owner configured. With them, a redirect isn't
       // followed, so they never reach another address. The reader refuses Authorization, Host, Content-* and X-OpenRig-*.
       const extra = this.extraHeaders();
-      const headers = { ...(init.headers as Record<string, string> ?? {}), ...extra, ...options?.headers, ...identity };
       const redirect = this.headersFile ? redirectWithHeaders(extra, options?.redirect ?? "follow") : options?.redirect;
-      const request = { ...init, headers, signal, ...(redirect ? { redirect } : {}) };
+      const request = () => ({ ...init, headers: { ...(init.headers as Record<string, string> ?? {}), ...extra, ...options?.headers, ...identity.headers }, signal, ...(redirect ? { redirect } : {}) });
       const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
 
       for (let attempt = 1; ; attempt++) {
@@ -662,7 +706,13 @@ export class DaemonClient {
         const attemptMs = remaining();
         let receivedHeaders = false;
         try {
-          return await this.fetchAttempt(fetchImpl, url, request, {
+          if (granted && identity.unconfirmed) {
+            // A daemon that wasn't there is asked again at each retry; the write is never sent without its grant.
+            if (attempt > 1) identity = await untilAborted(signal, () => this.identityFor(DAEMON_CONFIRM_WAIT_MS));
+            const { unconfirmed } = identity;
+            if (unconfirmed) throw unconfirmed.notConnected ?? new DaemonUnconfirmedError(this.baseUrl, unconfirmed.why);
+          }
+          return await this.fetchAttempt(fetchImpl, url, request(), {
             timeoutMs: attemptMs,
             // The attempt gets whatever is left of the call's deadline, so its timer ends when the deadline does. Either
             // timer firing first, the person reads the deadline they asked for, not what was left when the attempt began.
@@ -704,9 +754,7 @@ export class DaemonClient {
         throw lastError;
       }
       if (err instanceof FetchTimeoutError) throw new DaemonTimeoutError(`The OpenRig daemon at ${this.baseUrl} did not respond in time: ${err.message}`);
-      if (caller?.aborted && err === caller.reason) {
-        throw new DaemonConnectionError(`Cannot connect to the OpenRig daemon at ${this.baseUrl}: ${String(err)}`);
-      }
+      if (caller?.aborted && err === caller.reason) throw this.connectionFailure(String(err));
       throw err;
     } finally {
       clearTimeout(timer);
@@ -745,11 +793,7 @@ export class DaemonClient {
       // Headers prove that the daemon received the request, but not that a write
       // finished. A dropped body must preserve unknown-outcome guidance.
       if (responseStatus !== undefined) throw new DaemonResponseError(responseStatus, "");
-      const causeCode = init.signal?.aborted ? undefined : connectionErrorCode(err);
-      throw new DaemonConnectionError(
-        `Cannot connect to the OpenRig daemon at ${this.baseUrl}: ${msg}${causeCode && !msg.includes(causeCode) ? ` (${causeCode})` : ""}`,
-        causeCode,
-      );
+      throw this.connectionFailure(err, init.signal?.aborted ? undefined : connectionErrorCode(err));
     }
   }
 

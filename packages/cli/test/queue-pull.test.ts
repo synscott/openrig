@@ -959,7 +959,7 @@ describe("rig queue pull: only into this home's own daemon", () => {
 
     const r = await runQueuePull(w.deps);
 
-    expect(r).toEqual({ ok: false, error: "the daemon at http://127.0.0.1:7499 isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. " +
+    expect(r).toEqual({ ok: false, error: "the daemon at http://127.0.0.1:7499 isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz in time. " +
       "A pull writes this host's queue, so it lists and clears nothing. Check OPENRIG_URL and this home's daemon, then run the pull again." });
     expect(w.calls).toEqual([]);
     expect(w.local.bodies).toEqual([]);

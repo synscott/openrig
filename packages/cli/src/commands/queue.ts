@@ -16,6 +16,7 @@ import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
+import { daemonSelfHostId, queueSenderFor, senderQuery, type QueueSender } from "../queue-sender.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
 import { queueCommandWord, queueRecoveryCommand, quoteQueueRecoveryValue, withLocalEnv } from "../queue-recovery-command.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
@@ -476,7 +477,7 @@ async function pullSenderNotLocal(client: DaemonClient, json: boolean): Promise<
   if (await client.isLocalInstance().catch(() => false)) return false;
   printResult(json, {
     error: "pull_sender_not_local",
-    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
+    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz in time. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
   }, 409);
   return true;
 }
@@ -709,17 +710,6 @@ export function readBackFieldsOf(request: Record<string, unknown>): { fields: Re
   return { fields, uncomparable };
 }
 
-/** The daemon's host id: null when it reports none, undefined when it can't be read. */
-async function daemonSelfHostId(client: DaemonClient): Promise<string | null | undefined> {
-  try {
-    const health = await client.get<{ selfHostId?: unknown }>("/healthz", { timeoutMs: 1_000 });
-    if (health.status !== 200) return undefined;
-    return typeof health.data?.selfHostId === "string" && health.data.selfHostId ? health.data.selfHostId : null;
-  } catch {
-    return undefined;
-  }
-}
-
 /** The source the daemon this client reached stores for the create, by its own rules: the sender this client sent, trimmed and
  *  without a trailing `@<that daemon's host id>` (canonicalSenderSession), or with no sender the body's claimed source, trimmed.
  *  A forwarded create's source then gains the forwarding daemon's host id (stampSelfHostSuffix), unless its origin was marked
@@ -786,32 +776,18 @@ async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: st
  *  selected daemon has no route that reads another host's queue, and a direct call lets the remote record the actor
  *  as `<seat>@<rig>@<this host>`, the provenance `send --host` gives. Without `--host`, `local`, or a `--host` naming
  *  the selected daemon's own host id, the selected daemon, unchanged. Explicit-only: never `rig host select`. */
-interface QueueHostTarget {
+interface QueueHostTarget extends QueueSender {
   client: DaemonClient; options: { headers?: Record<string, string>; timeoutMs?: number }; remote?: string;
   /** The registry entry `remote` resolved to: its own id, which every `--host` resolves, where `remote` may be a learned self-id. */
   entry?: string;
-  /** #3269: the selected daemon's host id, the sender that daemon relays creates as: a remote answers or refuses a by-id
-   *  request for this sender's own item that it keeps under another id. */
-  sender?: string;
-  /** #3269: the selected daemon reports no host id, or it can't be read: the remote writes the row under the id and
-   *  names the other items that arrived under it. */
-  senderUnknown?: true;
-}
-
-/** The `?sender=` a by-id request to a remote host carries (#3269), `?senderUnknown=1` without a host id, or nothing. */
-function senderQuery(target: QueueHostTarget): string {
-  if (!target.remote) return "";
-  return target.sender ? `?sender=${encodeURIComponent(target.sender)}` : target.senderUnknown ? "?senderUnknown=1" : "";
 }
 
 async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean): Promise<QueueHostTarget | { error: string; message: string }> {
   const remote = remoteHostOf(hostId);
   if (!remote) return { client: local, options: {} };
-  // A --host naming the selected daemon's own id stays local, as create's does (the daemon's resolvesToLocalHost).
-  const sender = await daemonSelfHostId(local);
-  if (sender === remote) return { client: local, options: {} };
-  const identity = typeof local.senderIdentity === "function" ? await local.senderIdentity().catch(() => null) : null;
-  const unprovenClient = !!identity && (identity.originUnknown || identity.session === undefined);
+  const sender = await queueSenderFor(local, remote, write);
+  if (sender === "local") return { client: local, options: {} };
+  if ("error" in sender) return sender;
   const registry = (deps.hostRegistryLoader ?? loadHostRegistry)();
   if (!registry.ok) return { error: "host_registry_unreadable", message: `--host ${remote}: this CLI's host registry can't be read (${registry.error}).` };
   // The queue forwarder's rule for learned bindings (one policy): a self-id resolves only through a binding learned at
@@ -833,11 +809,7 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
       ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
     entry: match.host.id,
-    // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.
-    // A client that marks its origin unknown, or names no seat, sends creates whose sender the remote couldn't record, and
-    // a daemon whose host id is missing or can't be read (a busy daemon's status read can time out) names none: these
-    // say the sender is unknown, so the remote decides on the items it has and never takes one of its rows as proven.
-    ...(typeof sender === "string" && sender && !unprovenClient ? { sender } : { senderUnknown: true as const }),
+    ...sender,
   };
 }
 
