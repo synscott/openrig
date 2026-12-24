@@ -85,7 +85,9 @@ is a no-op (it writes a stderr advisory when the transcript shrinks or the
 session has no identity), and it degrades to silence on unrelated hook errors.
 **Time budget.** By default each lookup (the trace, the content REF, `rig queue whoami`, `rig config`) gets 2 seconds,
 as before, and a slow one ends as a reported gap (`TRACE GAP`, `REFOCUS CONTENT REF FAILED`, or a role marked
-unknown). Set `OPENRIG_REFOCUS_BUDGET_MS` in a seat's environment to give a slow trace more time, up to 52000 (52 s).
+unknown). The first refocus after a compaction gets up to 6 seconds a lookup and about 13.5 seconds in all, because it carries the
+seat's project and work context and a busy machine can make each `rig` call take over 2 seconds; a retry after a failed
+attempt is back to 2 seconds a lookup. Set `OPENRIG_REFOCUS_BUDGET_MS` in a seat's environment to give every refocus of that seat its own budget instead, from just over 4500 up to 52000 (52 s).
 Each lookup's cap then grows in proportion (at 45000 the trace may take 20 seconds; at 52000, about 23), and every lookup
 is also cut to what is left of that budget, so the attempt delivers what it has and counts as failed. After a failed
 attempt, the issue report gets its own 1.5 seconds once the lookups are done. Both registrations allow `refocus.cjs` 60
