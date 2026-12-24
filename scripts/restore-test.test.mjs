@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -136,6 +136,29 @@ test("a good backup restores into a temporary home and takes this checkout's pen
   const original = new DatabaseSync(join(folder, "openrig.sqlite"), { readOnly: true });
   assert.equal(original.prepare("SELECT count(*) AS n FROM schema_migrations").get().n, 1);
   original.close();
+});
+
+test("a backup with read-only folders is tested and its temporary home removed", async (t) => {
+  const { root, home, target, dist } = fixture(t, ["001_a"]);
+  const readOnly = join(home, "workspace", "source");
+  mkdirSync(join(readOnly, "inner"), { recursive: true });
+  writeFileSync(join(readOnly, "inner", "file"), "kept\n", { mode: 0o444 });
+  const temporary = join(root, "tmp");
+  mkdirSync(temporary);
+  const before = process.env.TMPDIR;
+  const folders = [join(readOnly, "inner"), readOnly];
+  try {
+    for (const folder of folders) chmodSync(folder, 0o555);
+    const { folder } = await backupOpenRig({ home, target });
+    process.env.TMPDIR = temporary;
+    const report = await restoreTest({ backup: folder, daemonDist: dist });
+    assert.equal(report.ok, true, JSON.stringify(report.steps));
+    assert.deepEqual(readdirSync(temporary), []);
+  } finally {
+    if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+    for (const folder of folders.reverse()) chmodSync(folder, 0o755);
+    spawnSync("chmod", ["-R", "u+rwx", temporary]);
+  }
 });
 
 test("a changed byte fails the manifest step before anything is restored", async (t) => {
