@@ -126,9 +126,9 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     return node;
   }
 
-  async function listen(header?: { name: string; value: string }, taskDestination?: string) {
+  async function listen(header?: { name: string; value: string }, taskDestination?: string, resolverTimeoutMs = 15_000) {
     const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-      clientFactory: confirmedDaemonClients(request => route(request)), taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 15_000 }, resolverTimeoutMs: 15_000 });
+      clientFactory: confirmedDaemonClients(request => route(request)), taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 15_000 }, resolverTimeoutMs });
     closers.push(() => served.close());
     return served;
   }
@@ -600,6 +600,10 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     };
     expect((await post((await listen()).url, { Authorization: `Bearer ${KEY}` })).status).toBe(200);
     expect(held).toBe(true);
+  });
+
+  it("serves a caller when the configured limit isn't a whole number of milliseconds", async () => {
+    expect((await post((await listen(undefined, undefined, 15_000.5)).url, { Authorization: `Bearer ${KEY}` })).status).toBe(200);
   });
 
   it("logs why a daemon's self id couldn't be read, and doesn't call that a daemon without one", async () => {
