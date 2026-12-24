@@ -353,9 +353,6 @@ describe("SessionTransport with transport.verify_input_box", () => {
       { prePaste: idle, afterPaste: editLine(claude("staged-short.raw"), (line) => line.includes("bypass permissions on"), "  some new footer"),
         afterEnter: claude("after-enter-0.4s.J") },
       null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
-    ["T31 Claude picker appears after the paste", "claude-code", texts.short,
-      { prePaste: idle, afterPaste: picker.picker160!, afterEnter: claude("after-enter-0.4s.J") },
-      null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
     ["T32 Codex footer that is not a status line", "codex", texts.short,
       { prePaste: codex("idle"), afterPaste: codexUpdate, afterEnter: codex("after-enter-0.4s.J") },
       null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
@@ -872,6 +869,16 @@ describe("SessionTransport with transport.verify_input_box", () => {
     });
   });
 
+  it.each([true, false])("T31 Claude: a picker appears after the paste, so Enter would answer it: no Enter (setting on: %s)", async (setting) => {
+    seedCanonicalRig("claude-code");
+    const { result, log } = await run({
+      frames: { prePaste: idle, afterPaste: picker.picker160!, afterEnter: claude("after-enter-0.4s.J") },
+    }, texts.short, setting);
+    expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "prompt_opened_before_enter" });
+    expect(log.filter((call) => call === "sendText")).toHaveLength(1);
+    expect(log.some((call) => call.startsWith("sendKeys"))).toBe(false);
+  });
+
   describe("scope", () => {
     const claudeFrames = { prePaste: idle, afterPaste: claude("submit-staged.J"), afterEnter: claude("after-enter-0.4s.J") };
 
@@ -891,13 +898,13 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(result).toEqual(withoutDep.result);
     });
 
-    it("T39 without --verify: the setting is never read, no extra calls, no inputBox", async () => {
+    it("T39 without --verify: the setting is never read, no inputBox, and only the one look for a prompt before Enter", async () => {
       seedCanonicalRig("claude-code");
       const setting = vi.fn(() => true);
       const { tmux, log } = phasedTmux({ frames: claudeFrames });
       const result = await transport(tmux, setting).send(SESSION, texts.submit);
       expect(setting).not.toHaveBeenCalled();
-      expect(log.some((call) => call.startsWith("pid:") || call.startsWith("capture:afterPaste"))).toBe(false);
+      expect(log.filter((call) => call.startsWith("pid:") || call.startsWith("capture:afterPaste"))).toEqual(["capture:afterPaste:50"]);
       expect(result.ok).toBe(true);
     });
 
@@ -1172,9 +1179,9 @@ describe("transport.verify_input_box production wiring", () => {
       const enter = commands.findIndex((command) => command.includes("send-keys") && command.includes("Enter"));
       const between = commands.slice(paste + 1, enter);
       if (setting === "0") {
-        // Off: today's transcript verdict, no box read, no pid read, no new stage.
+        // Off: today's transcript verdict, no box read and no pid read, only the look for a prompt before Enter.
         expect(result).toMatchObject({ verified: true, outcome: "delivered" });
-        expect(between.filter((command) => !command.includes("list-panes"))).toEqual([]);
+        expect(between.filter((command) => !command.includes("list-panes"))).toEqual([expect.stringMatching(/capture-pane -p -t \S+ -S -50$/)]);
         // After Enter: one look at the box (#14; this seat's hooks don't report, so it's the only look and no report is
         // waited for), then the existing post capture (the existing Claude recipient check reads the pid before the paste).
         expect(commands.slice(enter + 1).map((command) => command.includes("capture-pane") ? "capture" : command.includes("#{pane_pid}") ? "pid" : "other"))
@@ -1182,6 +1189,7 @@ describe("transport.verify_input_box production wiring", () => {
         expect(timer.records.map((record) => record.site)).toEqual([
           "session_transport.pre_capture",
           "session_transport.send_text",
+          "session_transport.pre_submit_capture",
           "session_transport.submit",
           "session_transport.submit_confirm_capture",
           "session_transport.post_capture",

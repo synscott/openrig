@@ -61,6 +61,7 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
     if (command.includes("load-buffer")) afterLoad?.();
     if (command.includes("paste-buffer")) { pasted = true; composer = staged; }
     if (command.includes("send-keys") && command.includes("Enter")) { composer = ""; afterEnter?.(); }
+    if (command.includes("#{session_activity}")) return "1\n"; // tmux always knows it: nobody has used this terminal
     return "";
   }, { writeFile: async (_path, text) => { staged = text; }, unlink: async () => {}, tmpName: () => join(root, "paste"), bufferName: () => "expected-test" });
   vi.spyOn(tmux, "getPanePid").mockImplementation(async () => { if (pasted) beforeKeys?.(); return 10; });

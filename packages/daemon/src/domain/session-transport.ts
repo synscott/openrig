@@ -4852,7 +4852,8 @@ export class SessionTransport {
       } else await this.sleep(200);
 
       // With transport.verify_input_box on, one bounded read of the input box and its pane process before
-      // Enter (a 500 ms budget after the 200 ms wait). It only reports: nothing here decides whether Enter is sent.
+      // Enter (a 500 ms budget after the 200 ms wait). What it says about the box only reports. Its screen also serves
+      // the prompt check below, which can withhold Enter.
       // The seat is read from the existing --verify capture taken before the paste (the whole screen); no new read.
       if (inputBoxRuntime && !promptOverride) {
         const read = await this.readWithinDeadline("session_transport.input_box_capture", () => Promise.all([
@@ -4887,7 +4888,9 @@ export class SessionTransport {
       // The readiness check ran before the paste, and a busy seat can open a prompt since. With the typing guard's input check
       // on, the guard reads the box itself before this Enter. A screen that can't be read keeps the Enter, as before.
       if (boxRuntime && !promptOverride && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName)) {
-        const screen = await this.readWithinDeadline("session_transport.pre_submit_capture", () => this.tmuxAdapter.capturePaneContent(readTarget, 50));
+        // The setting's read above, also one that failed, isn't repeated: a second one could hold Enter for another 500 ms.
+        const screen = boxBefore ? boxBefore.pane
+          : await this.readWithinDeadline("session_transport.pre_submit_capture", () => this.tmuxAdapter.capturePaneContent(readTarget, 50));
         const prompt = screen ? promptInPlaceOfInput(screen, boxRuntime) : null;
         if (prompt) {
           if (!opts?.preserveInput && !opts?.typedExactly && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll && sessionMeta.nodeId)
@@ -5161,7 +5164,7 @@ export class SessionTransport {
   }
 
   /** One input-box read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
-   *  error; an abandoned read is ignored. A read never decides whether Enter is sent. */
+   *  error; an abandoned read is ignored. A read that failed never withholds Enter. */
   private async readWithinDeadline<T>(site: string, read: () => Promise<T>): Promise<T | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {

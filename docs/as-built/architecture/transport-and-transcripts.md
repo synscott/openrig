@@ -361,8 +361,9 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    the setting on it stays unconfirmed, whatever the default matcher would
    say.
    The readings decide the verification verdict, not whether Enter is sent:
-   the seat is read from the capture `--verify` already takes, and none of
-   the extra reads decides whether Enter is sent. Each has
+   the seat is read from the capture `--verify` already takes. One thing can
+   withhold Enter: the screen read just before it shows a prompt in place of
+   the input box. Each extra read has
    a 500 ms deadline, which is a budget, not a guarantee: the pre-Enter read
    comes after the existing 200 ms wait and can add about 500 ms before
    Enter, and the post-Enter process read can add about another 500 ms
