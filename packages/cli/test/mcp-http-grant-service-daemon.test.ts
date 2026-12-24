@@ -65,7 +65,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
   /** What the fake authority answers next: [HTTP status, body or raw text]. */
   let answer: () => [number, unknown];
   /** A daemon route made to fail: its answer, or undefined to serve the request as usual. */
-  let broken: ((req: Request) => Response | undefined) | undefined;
+  let broken: ((req: Request) => Response | Promise<Response> | undefined) | undefined;
   /** The request handler of the daemon at daemonUrl. */
   let route: (request: Request) => Response | Promise<Response>;
   let asked: Array<{ headers: http.IncomingHttpHeaders; body: string }>;
@@ -126,9 +126,9 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     return node;
   }
 
-  async function listen(header?: { name: string; value: string }, taskDestination?: string) {
+  async function listen(header?: { name: string; value: string }, taskDestination?: string, resolverTimeoutMs = 15_000) {
     const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
-      clientFactory: confirmedDaemonClients(request => route(request)), taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 15_000 }, resolverTimeoutMs: 15_000 });
+      clientFactory: confirmedDaemonClients(request => route(request)), taskDestination, grantService: { url: serviceUrl, ...(header ? { header } : {}), timeoutMs: 15_000 }, resolverTimeoutMs });
     closers.push(() => served.close());
     return served;
   }
@@ -588,6 +588,45 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(rows()).toBe(0);
     } finally {
       quiet.mockRestore();
+    }
+  });
+
+  it("still serves a caller when a busy daemon takes over 2 s to give its self id", async () => {
+    let held = false;
+    broken = (req) => {
+      if (held || new URL(req.url).pathname !== "/healthz") return undefined;
+      held = true;
+      return new Promise((resolve) => setTimeout(() => resolve(setup.app.fetch(req)), 2_500));
+    };
+    expect((await post((await listen()).url, { Authorization: `Bearer ${KEY}` })).status).toBe(200);
+    expect(held).toBe(true);
+  });
+
+  it("serves a caller when the configured limit isn't a whole number of milliseconds", async () => {
+    expect((await post((await listen(undefined, undefined, 15_000.5)).url, { Authorization: `Bearer ${KEY}` })).status).toBe(200);
+  });
+
+  it("logs why a daemon's self id couldn't be read, and doesn't call that a daemon without one", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const [answered, reason] of [
+        [() => new Response("{}", { status: 500 }), "the daemon's self id lookup answered HTTP 500"],
+        // The JSON parser's own message would quote the body.
+        [() => new Response("sentinel"), "the daemon's self id lookup answered with a body that isn't JSON"],
+        [() => new Response(JSON.stringify("sentinel")), "this daemon reports no self id"],
+        [() => new Response("null"), "this daemon reports no self id"],
+      ] as const) {
+        logged.mockClear();
+        broken = (req) => new URL(req.url).pathname === "/healthz" ? answered() : undefined;
+        const refused = await post((await listen()).url, { Authorization: `Bearer ${KEY}` });
+        const [reply, log] = [await refused.text(), logged.mock.calls.flat().join("\n")];
+        expect(refused.status, reason).toBe(503);
+        expect(reply).not.toMatch(/self id|sentinel/);
+        expect(log).toContain(reason);
+        expect(log).not.toContain("sentinel");
+      }
+    } finally {
+      logged.mockRestore();
     }
   });
 
