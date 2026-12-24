@@ -56,6 +56,13 @@ describe("resolveWorkNodeDirs' SPEC id cache", () => {
     const now = Date.now();
     vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
   }
+  /** Changes a file's mode so that the cache can see it. Only the change time shows a new mode, and a chmod within the
+   *  same clock tick as the write (a few ms) leaves that as it was. `settled` hides the two-second rule that covers this. */
+  function chmodInNewTick(file: string, mode: number): void {
+    const changed = (): bigint => fs.statSync(file, { bigint: true }).ctimeNs;
+    const before = changed();
+    do fs.chmodSync(file, mode); while (changed() === before);
+  }
   function expectSameAsUncached(): void {
     for (const wanted of WANTED) expect(resolveWorkNodeDirs(root, wanted), wanted).toEqual(uncached(root, wanted));
   }
@@ -121,7 +128,7 @@ describe("resolveWorkNodeDirs' SPEC id cache", () => {
     fs.writeFileSync(join(root, "NOTES.md"), "not a node\n");
     expectSameAsUncached();
 
-    fs.chmodSync(join(root, "m1", "SPEC.md"), 0o000);
+    chmodInNewTick(join(root, "m1", "SPEC.md"), 0o000);
     try {
       expectSameAsUncached();
     } finally {
