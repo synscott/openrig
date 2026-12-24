@@ -121,6 +121,13 @@ describe("asking to be woken when handed-out work is finished", () => {
     expect(JSON.parse(logs.at(-1)!)).toMatchObject({ qitemId: WORK, arranged: true, waitingRow: first.qitemId });
   });
 
+  it("wake-me promises nothing when its waiting row waits for something else by now", async () => {
+    await run(["wake-me", WORK], [{ status: 201, data: row({ state: "blocked", blockedOn: "external:other-gate" }) }]);
+    expect(logs.join("\n")).toContain("waits for external:other-gate instead");
+    expect(logs.join("\n")).not.toContain("You'll be woken once");
+    expect(process.exitCode).toBe(1);
+  });
+
   it("wake-me on handed-on work points to the row it went on in", async () => {
     await run(["wake-me", WORK], [{ status: 409, data: { error: "blocker_not_live", blockerState: "handed-off", message: "is 'handed-off'" } }]);
     expect(logs.join("\n")).toContain("was handed on");

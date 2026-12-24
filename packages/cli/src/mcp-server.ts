@@ -1425,8 +1425,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   const ownItemId = async (target: HostTarget & QueueSender, qitemId: string): Promise<string | TextResult> => {
     if (!target.sender) return qitemId;
     const read = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`);
-    const { senderLocalQitemId, senderLocalQitemIds, localQitemId } = structured(read.data);
+    const { senderLocalQitemId, senderLocalQitemIds, localQitemId, qitemId: shown } = structured(read.data);
     if (read.status >= 400 && typeof localQitemId !== "string") return mapResult(read);
+    if (read.status < 400 && typeof shown !== "string") {
+      const message = `${target.name} gave no readable answer about ${qitemId}, so whose item it is there isn't known. Nothing was changed.`;
+      return errorResult(message, "sender_item_unconfirmed", message);
+    }
     if (Array.isArray(senderLocalQitemIds)) {
       const message = `${target.sender} has more than one item under ${qitemId} on ${target.name}: ${senderLocalQitemIds.join(", ")}. Nothing was changed. Name one by its id there.`;
       return errorResult(message, "sender_item_ambiguous", message, { localQitemIds: senderLocalQitemIds });

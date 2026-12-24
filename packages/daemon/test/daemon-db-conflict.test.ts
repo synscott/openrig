@@ -160,8 +160,14 @@ describe("a start that only inherited the database from its shell", () => {
     await expect(createDaemon({ dbPath })).rejects.toThrow("fixture reached database open");
   });
 
-  it("goes on when no live daemon is confirmed on it", async () => {
-    holders.mockReturnValue("");
+  it("stops while a process has the database open and its listener is too busy to say whether it's a daemon", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); }));
+    await expect(createDaemon({ dbPath })).rejects.toThrow(/OPENRIG_DB_CONFLICT:.*couldn't be verified.*--allow-db-conflict/s);
+    expect(openDb).not.toHaveBeenCalled();
+  });
+
+  it.each([["nothing has it open", ""], ["lsof isn't installed", { error: lsofEnded["isn't installed"] }]])("goes on when %s", async (_case, answer) => {
+    holders.mockReturnValue(answer);
     await expect(createDaemon({ dbPath })).rejects.toThrow("fixture reached database open");
   });
 

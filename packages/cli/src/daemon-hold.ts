@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { LifecycleDeps } from "./daemon-lifecycle.js";
 import { OPENRIG_HOME } from "./openrig-compat.js";
@@ -9,6 +10,8 @@ export interface DaemonHold {
   since?: string;
   /** The seat that stopped it, when a seat did. */
   by?: string;
+  /** The stop for maintenance that placed or last confirmed it. */
+  mark?: string;
 }
 
 const SCHEMA = "openrig.daemon-hold/v1";
@@ -20,22 +23,24 @@ export function readHold(deps: HoldFiles): DaemonHold | undefined {
   const raw = deps.readFile(file);
   if (raw === null && !deps.exists(file)) return undefined;
   try {
-    const hold = JSON.parse(raw ?? "null") as { schema?: unknown; since?: unknown; by?: unknown } | null;
+    const hold = JSON.parse(raw ?? "null") as { schema?: unknown; since?: unknown; by?: unknown; mark?: unknown } | null;
     if (hold?.schema !== SCHEMA || typeof hold.since !== "string") return {};
-    return { since: hold.since, ...(typeof hold.by === "string" ? { by: hold.by } : {}) };
+    return { since: hold.since, ...(typeof hold.by === "string" ? { by: hold.by } : {}), ...(typeof hold.mark === "string" ? { mark: hold.mark } : {}) };
   } catch {
     return {};
   }
 }
 
 export const sameHold = (a: DaemonHold | undefined, b: DaemonHold | undefined): boolean =>
-  !!a === !!b && a?.since === b?.since && a?.by === b?.by;
+  !!a === !!b && a?.since === b?.since && a?.by === b?.by && a?.mark === b?.mark;
 
-/** Keeps a hold that is already there: it says since when. Returns whether this call placed one. */
+/** A hold that is already there keeps since when and by whom, under a new mark: a command that read it before can't end it
+ *  for this stop too. Returns whether this call placed the first one. */
 export function placeHold(deps: HoldFiles, by: string | undefined): boolean {
-  if (readHold(deps)) return false;
-  deps.writeFile(holdFile(deps), JSON.stringify({ schema: SCHEMA, since: new Date().toISOString(), ...(by ? { by } : {}) }) + "\n");
-  return true;
+  const there = readHold(deps);
+  const { since, by: holder } = there?.since === undefined ? { since: new Date().toISOString(), by } : there;
+  deps.writeFile(holdFile(deps), JSON.stringify({ schema: SCHEMA, since, ...(holder ? { by: holder } : {}), mark: randomUUID() }) + "\n");
+  return there === undefined;
 }
 
 /** Ends `known`, the hold its caller read before it acted. One placed since is another maintenance's and stays. */

@@ -167,3 +167,18 @@ it.each([
   expect(deps.kill).toHaveBeenCalledExactlyOnceWith(987, "SIGTERM");
   expect(result.err).toBe(""); expect(result.out).toContain("Daemon stopped");
 });
+
+it.each([
+  ["answers without naming a process", async () => ({ ok: true, json: async () => ({}) }), false],
+  ["doesn't answer in time", () => new Promise<never>(() => {}), false],
+  ["answers without naming a process", async () => ({ ok: true, json: async () => ({}) }), { failure: "lsof is missing" }],
+] as const)("when the port %s, the recorded PID is signalled unless it writes another log (%#)", async (_case, answer, writes) => {
+  vi.useFakeTimers(); const deps = fixture(); const refused = vi.mocked(deps.fetch).getMockImplementation()!;
+  vi.mocked(deps.fetch).mockImplementation((...args) => vi.mocked(deps.kill).mock.calls.length ? refused(...args) : answer());
+  deps.writesOutputTo = () => writes;
+  const result = await stop(deps);
+  if (writes === false) {
+    expect(deps.kill).not.toHaveBeenCalled();
+    expect(result.code).toBe(1); expect(result.err).toMatch(/PID 987.*isn't shown to be this home's daemon.*no signal sent/);
+  } else expect(deps.kill).toHaveBeenCalledExactlyOnceWith(987, "SIGTERM");
+});

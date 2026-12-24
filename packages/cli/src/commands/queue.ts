@@ -1610,6 +1610,11 @@ async function wakeMeWhenFinished(client: DaemonClient, asker: string, qitemId: 
       nudge: false,
     });
     if (res.status < 400 && res.data?.state === "blocked") {
+      const waitsFor = res.data.blockedOn;
+      if (typeof waitsFor === "string" && waitsFor !== qitemId) {
+        return outcome(false, `No new wake is arranged for ${qitemId}: your waiting row ${waitingRow} waits for ${waitsFor} instead. If that's the row the work was handed on to, it wakes you when that one is finished. `
+          + `If not, park a row of your own on the work: rig queue block <your row> --on ${id}`);
+      }
       return outcome(true, `You'll be woken once when ${qitemId} is finished. If it's handed on first, the wake follows it or says so. Your row ${waitingRow} waits for it; close that row after the wake.`);
     }
     if (res.data?.error === "blocker_not_live") {

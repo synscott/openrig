@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { daemonCommand } from "../src/commands/daemon.js";
+import { placeHold, readHold } from "../src/daemon-hold.js";
 import { startCommand } from "../src/commands/start.js";
 import { upCommand } from "../src/commands/up.js";
 import { STATE_FILE, getDaemonStatus, startDaemon, statusGuardMessage, stopDaemonForMaintenance, type LifecycleDeps } from "../src/daemon-lifecycle.js";
@@ -214,3 +215,38 @@ it("a stop for maintenance doesn't call the daemon down while an earlier start's
   deps.isProcessAlive = (pid) => pid === child;
   await expect(stopDaemonForMaintenance(deps, SEAT)).rejects.toThrow(/PID 12.*still runs/);
 });
+
+it("a stop for maintenance whose daemon is gone but left no record keeps the hold", async () => {
+  deps.removeFile(STATE_FILE);
+  deps.writesOutputTo = () => true; // the daemon is known by its log
+  vi.mocked(deps.kill).mockImplementation(() => { running = false; return true; }); // it leaves no shutdown receipt
+  expect(await rig(["daemon", "stop", "--maintenance"])).toMatch(/drain completion unverified.*The maintenance hold stays/s);
+  expect(running).toBe(false);
+  await rig(["up", "some-rig"], { seat: SEAT });
+  expect(deps.spawn).not.toHaveBeenCalled();
+});
+
+it("a start that may end a hold doesn't end it for a stop for maintenance that came after", async () => {
+  realLock();
+  await rig(["daemon", "stop", "--maintenance"], { seat: "operator-agent@kernel" });
+  // The person's start has read the first stop's hold and doesn't own the launch lock yet.
+  const starting = startDaemon({ endsHold: true }, deps).then(() => "started", (error: Error) => error.message);
+  await stopDaemonForMaintenance(deps, SEAT);
+  expect(await starting).toMatch(/by operator-agent@kernel.*It wasn't started/);
+  expect(deps.spawn).not.toHaveBeenCalled();
+  expect((await getDaemonStatus(deps)).hold).toMatchObject({ by: "operator-agent@kernel" });
+});
+
+it.each([["an ordinary stop", ["daemon", "stop"]], ["a failed stop for maintenance", ["daemon", "stop", "--maintenance"]]])(
+  "%s leaves the hold another stop for maintenance has confirmed meanwhile", async (_name, args) => {
+    let confirmed = false;
+    const kill = vi.mocked(deps.kill).getMockImplementation()!;
+    if (args.length === 2) deps.writeFile(HOLD_FILE, JSON.stringify({ schema: "openrig.daemon-hold/v1", since: "2026-01-02T00:00:00Z", by: "other@rig" }));
+    vi.mocked(deps.kill).mockImplementation((...signal) => {
+      if (!confirmed) { confirmed = true; placeHold(deps, SEAT); }
+      if (args.length === 2) return kill(...signal);
+      throw new Error("not permitted"); // the daemon stays up
+    });
+    await rig(args);
+    expect(readHold(deps)).toBeDefined();
+  });

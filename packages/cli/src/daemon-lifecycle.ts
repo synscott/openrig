@@ -1654,16 +1654,21 @@ async function readHealthPid(deps: LifecycleDeps, check: string): Promise<unknow
 
 /** Why daemon.json's PID isn't shown to be the daemon that answers at `check`, or undefined when nothing says so. daemon.json
  *  can outlive its daemon (a power loss, a start that never published), and its number can then belong to any process: a
- *  seat's agent, or the tmux server. An answer that names no PID, or none in time, isn't evidence of another process. */
+ *  seat's agent, or the tmux server. An answer that names no PID, or none in time, says nothing either way, so then the
+ *  process must write this home's log, as every daemon a start launched does. Where that can't be read, the record stands. */
 async function recordedPidMismatch(deps: LifecycleDeps, state: DaemonState, check: string, answers: boolean): Promise<string | undefined> {
   const own = deps.pidNamespace?.();
   if (state.pidNamespace && own && own !== state.pidNamespace) {
     return `daemon.json's PID ${state.pid} was recorded in another PID namespace, so that number is another process here`;
   }
-  if (!answers) return undefined;
-  const answered = await readHealthPid(deps, check).catch(() => undefined);
-  return Number.isSafeInteger(answered) && (answered as number) > 0 && answered !== state.pid
-    ? `daemon.json names PID ${state.pid}, but the daemon at ${check} says it is PID ${answered as number}` : undefined;
+  const answered = answers ? await readHealthPid(deps, check).catch(() => undefined) : undefined;
+  if (answered === state.pid) return undefined;
+  if (Number.isSafeInteger(answered) && (answered as number) > 0) {
+    return `daemon.json names PID ${state.pid}, but the daemon at ${check} says it is PID ${answered as number}`;
+  }
+  const log = resolveLifecycleFile(deps, "daemon.log");
+  return deps.writesOutputTo?.(state.pid, log) === false
+    ? `daemon.json names PID ${state.pid}, but ${check} doesn't say so and that process doesn't write ${log}, so it isn't shown to be this home's daemon` : undefined;
 }
 
 /** #3953 — with no daemon record and no start reservation stop can act on, the daemon this home started, identified as
@@ -1849,19 +1854,19 @@ async function placeHoldBetweenStarts(deps: LifecycleDeps, by: string | undefine
 }
 
 /** Stops the daemon and leaves a hold, so that no `rig up` starts it again before the maintenance is done. The hold comes
- *  first, so there is no moment without it. A failed stop takes back only the hold it placed itself, and not when the
- *  daemon is gone all the same. */
+ *  first, so there is no moment without it. A failed stop takes back only the hold it placed itself, and only while the
+ *  recorded daemon is seen to run. */
 export async function stopDaemonForMaintenance(deps: LifecycleDeps, by: string | undefined): Promise<"stopped" | "no-target"> {
   const placed = await placeHoldBetweenStarts(deps, by);
   const own = readHold(deps);
   try {
     const outcome = await stopDaemon(deps);
-    const child = outcome === "no-target" ? pendingStartChild(deps) : undefined;
+    const child = pendingStartChild(deps);
     if (child !== undefined) throw new Error(`No daemon answers yet, but the child of an earlier start (PID ${child}) still runs and may; it wasn't stopped.`);
     return outcome;
   } catch (error) {
     const state = readState(deps);
-    const keep = !placed || (state !== null && !deps.isProcessAlive(state.pid));
+    const keep = !placed || state === null || !deps.isProcessAlive(state.pid);
     if (!keep) clearHold(deps, own);
     throw new Error(`${error instanceof Error ? error.message : String(error)} ${keep
       ? "The maintenance hold stays: no rig up starts the daemon." : "No maintenance hold is left."}`, { cause: error });
