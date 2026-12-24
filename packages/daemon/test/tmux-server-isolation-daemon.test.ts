@@ -173,7 +173,8 @@ if(process.argv.includes('--version')){console.log('offline-dsh');process.exit(0
     expect(ancestry(nativePid).slice(0, 2)).toEqual([nativePid, receiverPid]);
     expect(ancestry(receiverPid)).toContain(panePid);
     let across = await lookup("SMOKE:across");
-    for (let attempt = 0; across.body.receipt?.stage !== "completed" && attempt < 150; attempt++) { await new Promise(done => setTimeout(done, 100)); across = await lookup("SMOKE:across"); }
+    // After failed tries the runner waits up to 12 s to reconnect and then up to 12 s to send the answer (runnerRedialDelayMs).
+    for (let attempt = 0; across.body.receipt?.stage !== "completed" && attempt < 300; attempt++) { await new Promise(done => setTimeout(done, 100)); across = await lookup("SMOKE:across"); }
     expect(across.body.receipt?.result, JSON.stringify(across.body)).toMatchObject({ completion: "completed", answer: "answer SMOKE:across" });
     expect((await wake("SMOKE:across")).body.receipt?.result ?? (await lookup("SMOKE:across")).body.receipt?.result).toMatchObject({ answer: "answer SMOKE:across" });
     await wake("SMOKE:after");
