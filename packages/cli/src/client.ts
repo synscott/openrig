@@ -9,6 +9,7 @@ import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigEnv, readOpenRigUrl } f
 import { fetchWithTimeout, FetchTimeoutError } from "./fetch-with-timeout.js";
 import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "./long-request-fetch.js";
 import { daemonFetch } from "./daemon-transport.js";
+import { daemonSelfIdOf } from "./daemon-self-id.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { resolveSenderSession, type BindingCheck, type TmuxIdentityReader } from "./sender-identity.js";
 
@@ -156,7 +157,7 @@ const NOT_CONNECTED_CODES = new Set([
 export class DaemonUnconfirmedError extends Error {
   readonly code = "daemon_unconfirmed";
   constructor(baseUrl: string, why: string) {
-    super(`The OpenRig daemon at ${baseUrl} couldn't be confirmed as this machine's own daemon: its /healthz ${why}. So this change couldn't be recorded with the grant that made it. Nothing was sent. If trying again doesn't help, check 'rig daemon status'.`);
+    super(`The OpenRig daemon at ${baseUrl} couldn't be confirmed as this machine's own daemon: ${why}. So this change couldn't be recorded with the grant that made it. Nothing was sent. If trying again doesn't help, check 'rig daemon status'.`);
     this.name = "DaemonUnconfirmedError";
   }
 }
@@ -391,8 +392,8 @@ const SENDER_LABEL_WAIT_MS = 1_000;
 /** Why a daemon couldn't say which one it is; never evidence of another daemon. `notConnected`: nothing accepted the
  *  connection, the error a request would fail with. */
 interface Unconfirmed { why: string; notConnected?: DaemonConnectionError }
-/** Whether an endpoint is this host's own daemon. */
-type EndpointDaemon = "own" | "other" | Unconfirmed;
+/** Whether an endpoint is this host's own daemon. "unnamed": it answered, and names no host id (an older daemon). */
+type EndpointDaemon = "own" | "other" | "unnamed" | Unconfirmed;
 interface RequestIdentity { headers: Record<string, string>; unconfirmed?: Unconfirmed }
 
 export class DaemonClient {
@@ -410,6 +411,7 @@ export class DaemonClient {
   /** The checks under way, per seat and wait: a write never shares a read's shorter one. */
   private readonly identityChecks = new Map<string, Promise<RequestIdentity>>();
   private originUnknown = false;
+  private originUnknownSaid = false;
   private sessionName?: string;
   private readonly principal?: DaemonClientOptions["principal"];
   private readonly fileRoots?: readonly string[] | null;
@@ -473,9 +475,12 @@ export class DaemonClient {
 
   /** Which daemon this client's endpoint is, by the id its /healthz answers with. */
   private async endpointDaemon(origin: string | undefined, waitMs: number): Promise<EndpointDaemon> {
-    if (this.remoteTarget || !origin) return "other";
+    if (this.remoteTarget) return "other";
+    if (!origin) {
+      return (await import("./local-db.js")).homeNeverHeldDaemon() ? "other" : { why: "this machine's own host id couldn't be read" };
+    }
     const answer = await this.endpointSelfHostId(waitMs);
-    return "why" in answer ? answer : answer.id === origin ? "own" : "other";
+    return "why" in answer ? answer : answer.id === null ? "unnamed" : answer.id === origin ? "own" : "other";
   }
 
   /** This instance's own host id. Imported here, not at the top: it loads better-sqlite3 and yaml. */
@@ -491,8 +496,8 @@ export class DaemonClient {
     return read.headers;
   }
 
-  /** The endpoint's own instance id from /healthz, absent when it reports none, or why there was no usable answer. */
-  private async endpointSelfHostId(waitMs: number): Promise<{ id?: unknown } | Unconfirmed> {
+  /** The endpoint's own instance id from /healthz, null when it reports none, or why there was no usable answer. */
+  private async endpointSelfHostId(waitMs: number): Promise<{ id: string | null } | Unconfirmed> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -501,14 +506,15 @@ export class DaemonClient {
           // OPENRIG_HEADERS_FILE's headers too: an entrance in front of the daemon may want them for /healthz as well.
           const res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal,
             ...(this.headersFile ? { headers: this.extraHeaders(), redirect: "manual" as const } : {}) });
-          if (!res.ok) return { why: `answered HTTP ${res.status}` };
-          return { id: (await res.json() as { selfHostId?: unknown } | null)?.selfHostId };
+          if (!res.ok) return { why: `its /healthz answered HTTP ${res.status}` };
+          const id = daemonSelfIdOf(await res.json());
+          return id === undefined ? { why: "its /healthz gave no usable answer" } : { id };
         })(),
-        new Promise<Unconfirmed>(resolve => { timer = setTimeout(() => resolve({ why: "gave no answer in time" }), Math.min(this.timeoutMs, waitMs)); }),
+        new Promise<Unconfirmed>(resolve => { timer = setTimeout(() => resolve({ why: "its /healthz gave no answer in time" }), Math.min(this.timeoutMs, waitMs)); }),
       ]);
     } catch (err) {
       const failure = this.connectionFailure(err, connectionErrorCode(err));
-      return { why: "gave no usable answer", ...(requestMayHaveArrived(failure) ? {} : { notConnected: failure }) };
+      return { why: "its /healthz gave no usable answer", ...(requestMayHaveArrived(failure) ? {} : { notConnected: failure }) };
     }
     finally { clearTimeout(timer); controller.abort(); }
   }
@@ -522,8 +528,10 @@ export class DaemonClient {
     if (!this.remoteTarget && !directTarget) return { headers: localHeaders };
     const origin = await this.ownHostId();
     if (!origin) {
-      this.originUnknown = true;
-      return { headers: { ...localHeaders, "X-OpenRig-Origin-Unknown": "true" }, daemon: "other" };
+      // Said once, although a grant's client reads it again at each request.
+      this.originUnknown = !this.originUnknownSaid;
+      return { headers: { ...localHeaders, "X-OpenRig-Origin-Unknown": "true" },
+        daemon: this.principal ? await this.endpointDaemon(undefined, waitMs) : "other" };
     }
     // Loopback may be a forwarded endpoint. Only matching instance identity proves locality; unproved, the sender carries
     // the known origin, never the endpoint's identity.
@@ -780,6 +788,7 @@ export class DaemonClient {
       if (response.ok && this.originUnknown) {
         console.error("Origin instance unknown: local durable identity is unavailable; delivery continues with origin-unknown provenance.");
         this.originUnknown = false;
+        this.originUnknownSaid = true;
       }
       return response;
     } catch (err) {

@@ -1,15 +1,15 @@
 import type { DaemonClient } from "./client.js";
+import { daemonSelfIdOf } from "./daemon-self-id.js";
 
 /** How long the local daemon may take to say which host it is before a by-id request to another host. A stalled daemon can
  *  take seconds. */
 const SENDER_HOST_WAIT_MS = 5_000;
 
-/** The daemon's host id: null when it reports none, undefined when it can't be read. */
+/** The daemon's host id: null when it reports none, undefined when it can't be read or isn't usable. */
 export async function daemonSelfHostId(client: DaemonClient, timeoutMs = 1_000): Promise<string | null | undefined> {
   try {
-    const health = await client.get<{ selfHostId?: unknown }>("/healthz", { timeoutMs });
-    if (health.status !== 200) return undefined;
-    return typeof health.data?.selfHostId === "string" && health.data.selfHostId ? health.data.selfHostId : null;
+    const health = await client.get<unknown>("/healthz", { timeoutMs });
+    return health.status === 200 ? daemonSelfIdOf(health.data) : undefined;
   } catch {
     return undefined;
   }
@@ -37,7 +37,10 @@ export async function queueSenderFor(local: DaemonClient, remote: string, write:
   // A client that marks its origin unknown, or names no seat, sends creates whose sender the remote couldn't record, and
   // a daemon whose host id is missing (or, for a read only, can't be read) names none: these say the sender is unknown,
   // so the remote decides on the items it has and never takes one of its rows as proven.
-  const identity = typeof local.senderIdentity === "function" ? await local.senderIdentity().catch(() => null) : null;
-  const unprovenClient = !!identity && (identity.originUnknown || identity.session === undefined);
+  const identity = typeof local.senderIdentity === "function" ? await local.senderIdentity().catch(() => undefined) : null;
+  if (write && identity === undefined) {
+    return { error: "sender_unconfirmed", message: `Host ${remote}: this command couldn't read which seat it runs in. Without that, the other host could change another sender's item under this id. Nothing was sent.` };
+  }
+  const unprovenClient = identity === undefined || (identity !== null && (identity.originUnknown || identity.session === undefined));
   return sender && !unprovenClient ? { sender } : { senderUnknown: true };
 }

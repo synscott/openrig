@@ -20,6 +20,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createMcpHandler, type AuthInfo } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
+import { daemonSelfIdOf } from "./daemon-self-id.js";
 import { DaemonClient } from "./client.js";
 import { createMcpServer, mintUnknownSender, type McpAccess, type UnfilledSeat, type McpInstructionExtension } from "./mcp-server.js";
 import { getOpenRigHome } from "./openrig-compat.js";
@@ -671,8 +672,8 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     try {
       const res = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/healthz`, { signal: signal ?? lookupLimit() });
       if (!res.ok) return unread(`the daemon's self id lookup answered HTTP ${res.status}`);
-      const self = ((await res.json()) as { selfHostId?: unknown } | null)?.selfHostId;
-      if (typeof self === "string" && INSTANCE_ID.test(self)) return instance = self;
+      const self = daemonSelfIdOf(await res.json());
+      if (self && INSTANCE_ID.test(self)) return instance = self;
     } catch (err) {
       // Fixed words: the JSON parser's message quotes the body, which doesn't belong in the log.
       const name = (err as Error).name;

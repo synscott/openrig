@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -14,6 +14,15 @@ export function resolveLocalDbOverride(): string | undefined {
     if (typeof state?.db === "string" && state.db.length > 0) return state.db;
   } catch { /* No launch record: use this home's default, never search other homes. */ }
   return undefined;
+}
+
+/** Whether this home never held a daemon: no database configured, no launch record and no database file. Such a home has no
+ *  host id to read, and no daemon it reaches is its own. False when any of that is there or can't be checked. */
+export function homeNeverHeldDaemon(): boolean {
+  try {
+    if (new ConfigStore().resolveWithSource("db.path").source !== "default") return false;
+    return ["daemon.json", "openrig.sqlite"].every((name) => statSync(join(getOpenRigHome(), name), { throwIfNoEntry: false }) === undefined);
+  } catch { return false; }
 }
 
 /** This home's database, opened read-only without requiring the local daemon. better-sqlite3 loads only when this is
