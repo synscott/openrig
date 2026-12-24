@@ -10,7 +10,10 @@ import { Command } from "commander";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonClient } from "../src/client.js";
+import { createMcpServer } from "../src/mcp-server.js";
 import { queueCommand, readBackFieldsOf, type QueueDeps } from "../src/commands/queue.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
@@ -192,6 +195,57 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
     forwarderHealth = 200;
     await close();
     expect(states()).toEqual(["pending", "done"]);
+  });
+
+  describe.each([
+    ["rig_queue_update", { state: "done", closureReason: "no-follow-on" }, "done"],
+    ["rig_queue_handoff", { to: "next@rig" }, "handed-off"],
+  ])("MCP %s with host, by an id another sender's item has on a real receiver", (tool, args, closed) => {
+    const call = async (qitemId = "qitem-taken-1") => {
+      const { clientFactory } = deps();
+      const server = createMcpServer(clientFactory("http://forwarder.test"), { seat: "dev@fabrica", clientFactory,
+        hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "edge", transport: "http", url: EDGE_URL, bearer_env: "EDGE_BEARER" }] } }),
+        hostBindingsLoader: () => ({ version: 1, bindings: {} }) });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const mcp = new Client({ name: "test-client", version: "1.0.0" });
+      await server.connect(serverTransport);
+      await mcp.connect(clientTransport);
+      try {
+        const result = await mcp.callTool({ name: tool, arguments: { qitemId, host: "edge", ...args } });
+        return { failed: result.isError === true, data: result.structuredContent as Record<string, unknown> };
+      } finally {
+        await mcp.close();
+        await server.close();
+      }
+    };
+    const states = () => ["qitem-taken-1", "qitem-own-1"].map((id) => edge.repo.getById(id)?.state);
+    beforeEach(async () => {
+      await edge.repo.create({ qitemId: "qitem-taken-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "another sender's", nudge: false });
+      await edge.repo.create({ qitemId: "qitem-own-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "this sender's", nudge: false });
+      recordPushReceipt(edge.db, "qitem-own-1", "qitem-taken-1", "host-forwarder", "sha256:test");
+    });
+
+    it("reaches this sender's own item, and says which id that is", async () => {
+      const { failed, data } = await call();
+      expect(failed).toBe(false);
+      expect(states()).toEqual(["pending", closed]);
+      expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
+        advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+    });
+
+    it("changes nothing while the local daemon can't say which host it is", async () => {
+      forwarderHealth = 503;
+      const { failed, data } = await call();
+      expect(failed).toBe(true);
+      expect(data).toMatchObject({ code: "sender_host_unconfirmed" });
+      expect(states()).toEqual(["pending", "pending"]);
+    });
+
+    it("reaches the row under the id when this sender has no other item there", async () => {
+      await edge.repo.create({ qitemId: "qitem-plain-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "plain", nudge: false });
+      expect((await call("qitem-plain-1")).failed).toBe(false);
+      expect(edge.repo.getById("qitem-plain-1")?.state).toBe(closed);
+    });
   });
 
   // Maintainer review 7331158220, items 2 and 4, through both ends: this CLI's daemon reports no host id, and the
