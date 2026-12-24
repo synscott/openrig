@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
-import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { findFreePort } from "./helpers/free-port.js";
 
 const tempDirs: string[] = [];
 function tempDir(): string {
@@ -106,7 +106,7 @@ describe("drainSlowOpRecorderOnShutdown — bounded shutdown drain", () => {
     // file-backed recorder. A real signal crosses THAT handler — not a test
     // handler — and the clean drain must yield exit 0.
     const home = tempDir();
-    const port = await getFreePort();
+    const port = await findFreePort();
     const indexPath = path.resolve(import.meta.dirname, "../src/index.ts");
     const child = spawn(process.execPath, ["--import", "tsx", indexPath], {
       env: {
@@ -163,18 +163,6 @@ describe("drainSlowOpRecorderOnShutdown — bounded shutdown drain", () => {
     }
   }, 20_000);
 });
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 async function waitForHealthz(port: number, child: ReturnType<typeof spawn>, stderr: () => string): Promise<void> {
   // Boots the whole daemon through tsx: 10-11 s alone, 17-21 s under 32 CPU hogs, so the old 20 s bound

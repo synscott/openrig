@@ -14,10 +14,10 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
-import net from "node:net";
 import { join } from "node:path";
 import { processStartToken } from "../../../cli/src/daemon-start-lock.js";
 import { DAEMON_START_COMMAND_TIMEOUT_MS, DAEMON_STOP_WAIT_MS } from "../../src/daemon-shutdown.js";
+import { findFreePort, portWasTaken } from "./free-port.js";
 import { assertNoForeignDaemon, type HermeticScaffold } from "./hermetic-env.js";
 
 export interface RigResult {
@@ -28,7 +28,7 @@ export interface RigResult {
 
 /** A running scenario-local daemon + how to read it + how to tear it down. */
 export interface ScenarioDaemon {
-  /** The ephemeral port the daemon is listening on. */
+  /** The port the daemon is listening on. */
   port: number;
   /** http://127.0.0.1:<port> */
   baseUrl: string;
@@ -65,7 +65,7 @@ export interface ScenarioDaemon {
 export interface SpawnScenarioDaemonOptions {
   /** Path to the shipped `rig` bin (the single injectable invocation seam). */
   rigBin: string;
-  /** Override the port (default: an ephemeral free port). */
+  /** Override the port (default: a free port of this worker's own). */
   port?: number;
   /** Per-invocation timeout for `rig` subprocesses (ms). The start itself gets the product's own start budget. */
   timeoutMs?: number;
@@ -105,18 +105,7 @@ async function stopReservedChild(scaffold: HermeticScaffold): Promise<string | u
   return gone() ? undefined : `child PID ${pid} is not confirmed to have exited`;
 }
 
-/** Reserve an ephemeral free port on 127.0.0.1 (closed immediately; best-effort). */
-export function findFreePort(): Promise<number> {
-  return new Promise((res, rej) => {
-    const srv = net.createServer();
-    srv.once("error", rej);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => (port ? res(port) : rej(new Error("could not reserve a free port"))));
-    });
-  });
-}
+export { findFreePort };
 
 /** Invoke `node <rigBin> <args...>` with the given env. Never rejects — returns the exit code. */
 export function runRig(
@@ -223,7 +212,7 @@ export async function spawnScenarioDaemon(
       );
     }
   };
-  const baseUrl = `http://127.0.0.1:${port}`;
+  let baseUrl = `http://127.0.0.1:${port}`;
   const killProc = async () => {
     // `rig daemon stop` reads daemon.json under the scratch OPENRIG_HOME and
     // SIGTERMs the daemon. Best-effort (already-down is fine). Addressed to this
@@ -233,19 +222,24 @@ export async function spawnScenarioDaemon(
     await runRig(["daemon", "stop"], { ...scaffold.env, OPENRIG_URL: baseUrl }, rigBin, timeoutMs).catch(() => {});
   };
 
-  try {
-    await startProc();
-  } catch (error) {
-    // A pending start exits nonzero and leaves its child running, recorded in daemon-start.lock. The CLI removes that
-    // record, or daemon.json, only once it has seen the process gone.
-    await killProc();
-    const recorded = (name: string) => existsSync(join(scaffold.openrigHome, name));
-    let unconfirmed: string | undefined;
-    if (recorded("daemon.json")) unconfirmed = "daemon.json still records it";
-    else if (recorded("daemon-start.lock")) {
-      unconfirmed = await stopReservedChild(scaffold).catch((cause: Error) => `its identity couldn't be read: ${cause.message}`);
+  for (let mayRetry = opts.port === undefined; ; mayRetry = false) {
+    try {
+      await startProc();
+      break;
+    } catch (error) {
+      // A pending start exits nonzero and leaves its child running, recorded in daemon-start.lock. The CLI removes that
+      // record, or daemon.json, only once it has seen the process gone.
+      await killProc();
+      const recorded = (name: string) => existsSync(join(scaffold.openrigHome, name));
+      let unconfirmed: string | undefined;
+      if (recorded("daemon.json")) unconfirmed = "daemon.json still records it";
+      else if (recorded("daemon-start.lock")) {
+        unconfirmed = await stopReservedChild(scaffold).catch((cause: Error) => `its identity couldn't be read: ${cause.message}`);
+      }
+      if (!mayRetry || unconfirmed || !portWasTaken((error as Error).message)) return abandon(error, unconfirmed);
+      port = await findFreePort().catch(() => abandon(error));
+      baseUrl = `http://127.0.0.1:${port}`;
     }
-    return abandon(error, unconfirmed);
   }
 
   const readEnv: Record<string, string | undefined> = { ...scaffold.env, OPENRIG_URL: baseUrl };

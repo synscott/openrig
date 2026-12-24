@@ -5,19 +5,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
+import { findFreePort as freePort } from "./helpers/free-port.js";
 import { startStudioRuntime } from "../src/domain/studio-runtime.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const c of cleanups.splice(0).reverse()) await c().catch(() => {}); });
-
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve()));
-  return port;
-}
 
 async function studio() {
   const dir = await mkdtemp(join(tmpdir(), "rt-stop-"));
