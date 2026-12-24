@@ -1,11 +1,11 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { backupOpenRig, credentialEntries } from "./backup-openrig.mjs";
+import { backupOpenRig, credentialEntries, sha256 } from "./backup-openrig.mjs";
 import { restoreTest } from "./restore-test.mjs";
 
 const REAL_DIST = new URL("../packages/daemon/dist/db/", import.meta.url).pathname;
@@ -247,4 +247,13 @@ test("the real daemon migrations apply to a restored database", { skip: !existsS
   const report = await restoreTest({ backup: folder });
   assert.equal(report.ok, true, JSON.stringify(report.steps));
   assert.ok(report.steps.at(-1).detail.applied > 100);
+});
+
+test("a file over 2 GiB is hashed too", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "openrig-backup-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const big = join(root, "big");
+  writeFileSync(big, "");
+  truncateSync(big, 2 ** 31 + 1); // all zeros, and takes no disk space
+  assert.equal(sha256(big), "b8030a8ab89280935633d8d991da3d9907c0f12e8b6fc3bfc515f4d440872b6e"); // from sha256sum
 });

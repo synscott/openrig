@@ -153,6 +153,7 @@ const startingRig = (commit) => `#!/bin/sh
 package=$(dirname "$(dirname "$(readlink -f "$0")")")
 if [ "$1 $2" != "daemon start" ]; then echo "1.0.0 (${commit})"; exit; fi
 [ ! -e "$package/broken" ] || { echo "the daemon exited"; exit 1; }
+[ ! -e "$package/slow" ] || { echo "Daemon startup is pending after the readiness deadline (child PID 1). Readiness is not confirmed; child left running and startup reservation retained." >&2; exit 1; }
 env > "$HOME/started-with"
 copy() { [ -e "$HOME/$2" ] || { mkdir -p "$(dirname "$HOME/$2")"; cp -r "$package/daemon/assets/$1" "$HOME/$2"; }; }
 ${ORIGINALS.map((original, i) => `copy ${original} ${COPIES[i]}`).join("\n")}
@@ -297,4 +298,25 @@ test("--start names the way back when the new build doesn't start, and that way 
   const back = s.start(OLD);
   assert.equal(back.status, 0, back.stderr);
   assert.deepEqual([s.build(s.live), ...s.copies()], [OLD, OLD, OLD, OLD]);
+});
+
+test("--start says to wait, not to go back, while the new build's daemon is still starting", linuxOnly, async (t) => {
+  const s = await setupStart(t);
+  await s.free();
+  writeFileSync(join(packageIn(s.standby), "slow"), "");
+  const r = s.start(NEW);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /still starting: Daemon startup is pending.*Don't go back yet.*rig daemon status/s);
+  assert.doesNotMatch(r.stderr, /To go back:/);
+});
+
+test("--start moves each copy once when one skills folder is a link to the other", linuxOnly, async (t) => {
+  const s = await setupStart(t);
+  await s.free();
+  renameSync(join(s.home, ".agents", "skills", "rigs"), join(s.home, ".claude", "skills", "rigs"));
+  rmSync(join(s.home, ".agents", "skills"), { recursive: true });
+  symlinkSync(join(s.home, ".claude", "skills"), join(s.home, ".agents", "skills"));
+  const r = s.start(NEW);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(s.copies(), [NEW, NEW, NEW]);
 });

@@ -1,9 +1,15 @@
 # Rollback: back to the previous fork build
 
-The fleet runs a **fork build**, not the npm release. Since 2026-12-23 `rig --version` prints `0.8.4 (c4d257d9)`: fork
-`main` at pull request #49. The build before it was `0.7.30 (6937d3c3)`, and its tarball is kept in
-`~/openrig-builds/6937d3c3/`. Between those two builds there are 26 migrations: go back with
-[the 0.8.4 runbook](upgrade-0.8.4.md#go-back).
+The fleet runs a **fork build**, not the npm release. Read which one; a commit
+written here would soon be out of date:
+
+- The running build: `rig --version`, the commit in brackets.
+- The build before it: `~/openrig-builds/standby/bin/rig --version`, if the last switch used `switch-build.mjs`. Otherwise
+  `ls -dt ~/openrig-builds/*/` lists the kept tarballs' folders, newest first, each named for its commit. Take the newest one
+  below the running build's.
+
+Go back with [the 0.8.4 runbook](upgrade-0.8.4.md#go-back). It keeps the live database, also when there are migrations
+between the two builds.
 
 Rolling back means installing the previous fork build's tarball again. Going back to the npm release is the last resort, under [Back to the npm release](#back-to-the-npm-release).
 

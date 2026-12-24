@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { RunnerChannelError } from "../src/domain/runner-channel.js";
 import { Hono } from "hono";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -3982,6 +3983,13 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(next.submissions).toHaveLength(1);
   });
 
+  it("a daemon stopped before a retry's paste keeps the proof that the notice was never typed", async () => {
+    const t = await refusedOnce(), proof = "queue:wake-pre-input-failure";
+    t.f.db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify([proof]), "wake-intent-" + t.qitemId);
+    const { wake } = await stoppedDuring(t, "waiting for the seat", "offer");
+    expect(wake()).toMatchObject({ deliveryState: "failed", tags: [proof] });
+  });
+
   it.each(["offer", "clear pass"] as const)("a daemon stopped at a retry's paste leaves the notice uncertain, and no retry sends it again (%s)", async by => {
     const { next, wake } = await stoppedDuring(await refusedOnce(), "pasting", by);
     expect(wake().deliveryState).toBe("indeterminate");
@@ -3989,6 +3997,20 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
     await next.repo.retryPromptWakesOnClear("worker@test", "idle");
     expect(next.submissions).toEqual([]);
+  });
+
+  it("a retry for a native runner drops its claim mark before the runner can take the notice", async () => {
+    const t = await refusedOnce();
+    t.f.db.prepare("UPDATE nodes SET input_route = 'native' WHERE id = 'a'").run();
+    const tags: string[] = [];
+    (t.f.transport as unknown as { runnerChannel: unknown }).runnerChannel = { admit: () => {
+      tags.push((t.f.db.prepare("SELECT tags FROM outbox_entries WHERE outbox_id = ?").pluck().get("wake-intent-" + t.qitemId) as string | null) ?? "");
+      throw new RunnerChannelError("runner_unavailable", "no runner");
+    } };
+    t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).not.toContain("unsent-claim");
   });
 
   /** What a restart finds after each commit that changes the notices, from the claim to the end of the pass. */

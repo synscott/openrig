@@ -69,7 +69,7 @@ afterEach(() => {
 });
 
 describe("SlowOpRecorder locked instrumentation contract", () => {
-  it("returns promptly while begin acknowledgements are delayed", async () => {
+  it("doesn't wait while begin acknowledgements are delayed", async () => {
     const mod = await loadRecorderModule();
     if (!mod) throw new Error("recorder module missing");
     const logPath = path.join(tempDir(), "pending.jsonl");
@@ -82,12 +82,14 @@ describe("SlowOpRecorder locked instrumentation contract", () => {
       else post.call(worker, message);
     };
     try {
-      const start = performance.now();
+      // A synchronous call can only wait for the worker this way; the clock would also count a pause of this process.
+      const wait = vi.spyOn(Atomics, "wait");
       const values = [1, 2, 3].map(value => recorder.runSync("test.delayed.begin", () => value));
-      const elapsedMs = performance.now() - start;
+      const waits = wait.mock.calls.length;
+      wait.mockRestore();
       expect(values).toEqual([1, 2, 3]);
       expect(held).toHaveLength(3);
-      expect(elapsedMs).toBeLessThan(1_000); // The acknowledgements are held until after this, so waiting for them would add three waits.
+      expect(waits).toBe(0);
     } finally {
       worker.postMessage = post;
       for (const message of held) post.call(worker, message);
