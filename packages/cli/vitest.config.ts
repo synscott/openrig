@@ -15,7 +15,9 @@ export default defineConfig({
     // static-imports src/index.js in the wiring files so the on-demand COMPILE no longer
     // lands under the per-test timeout. Neither masks a product defect (the cost is tsx
     // dev-compile + tree-build, not shipped-CLI latency).
-    testTimeout: 20000,
+    // A test that starts the built CLI several times in a row took 6 s on a quiet machine and over 20 s on a busy one,
+    // so a test may run for 60 s, as in the daemon's suite. The fork's gate lists the tests that took over 20 s.
+    testTimeout: 60000,
     hookTimeout: 20000,
     // D12 base-health: scrub the seat's live-daemon connection env before every
     // test module so the whole-suite fold gate is hermetic (see
