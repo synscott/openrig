@@ -847,7 +847,7 @@ function isPromptOwnedWakeRefusal(result: string | null | undefined): boolean {
 }
 
 /** Of those, a refusal for a draft in the seat's input (transport.draft_delivery = refuse): SessionTransport names it. */
-function isDraftWakeRefusal(result: string | null | undefined): boolean {
+export function isDraftWakeRefusal(result: string | null | undefined): boolean {
   return isPromptOwnedWakeRefusal(result) && result!.includes("(prompt_draft)");
 }
 
@@ -2445,6 +2445,8 @@ export class QueueRepository {
     fromSession: string;
     identityProvenance: string | null;
     blockerQitemId: string;
+    /** How the blocker ended: the state it closed in, and whether it closed by handing the work on. */
+    blockerEndedAs: string;
     resumeTransitionId: number;
   }): string | null {
     try {
@@ -2456,7 +2458,7 @@ export class QueueRepository {
         fromSession: input.fromSession,
         toSession: input.destinationSession,
         identityProvenance: input.identityProvenance,
-        bareBody: autoUnparkLine(input.blockerQitemId, input.qitemId),
+        bareBody: `${autoUnparkLine(input.blockerQitemId, input.qitemId)} It ended as ${input.blockerEndedAs}. Read it: rig queue show ${commandArgument(input.blockerQitemId)} --full --json`,
         tags: [AUTO_UNPARK_WAKE_TAG, WAKE_TRIGGER_OPENRIG_TAG, `${AUTO_UNPARK_BLOCKER_TAG_PREFIX}${input.blockerQitemId}`, `queue:return:${input.blockerQitemId}`],
       }))();
     } catch (err) {
@@ -7163,6 +7165,8 @@ export class QueueRepository {
         fromSession: input.actorSession,
         identityProvenance: input.identityProvenance,
         blockerQitemId: input.qitemId,
+        // `handoff-and-complete` closes its row as done while the work goes on at the next seat, and that ends the wait.
+        blockerEndedAs: `${input.terminalState}${input.terminalState === "done" && closed?.closureReason === "handed_off_to" ? ", handed on" : ""}`,
         resumeTransitionId: resumeTransition.transitionId,
       });
       if (wakeIntentId) this.deliverWakeIntentAfterCommit(wakeIntentId);

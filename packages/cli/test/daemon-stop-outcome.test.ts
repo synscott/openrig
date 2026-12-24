@@ -139,3 +139,46 @@ it("an unreadable target file is not a never-recorded no-target control", async 
   expect(result.code).toBe(1); expect(result.err).toContain("unverified");
   expect(result.out).not.toContain("No daemon target recorded"); expect(deps.kill).not.toHaveBeenCalled();
 });
+
+it("never signals the recorded PID when the daemon that answers is another one", async () => {
+  vi.useFakeTimers(); const deps = fixture();
+  vi.mocked(deps.fetch).mockImplementation(async () => ({ ok: true, json: async () => ({ pid: 9001 }) }));
+  const result = await stop(deps);
+  expect(deps.kill).not.toHaveBeenCalled();
+  expect(result.code).toBe(1); expect(result.err).toMatch(/PID 987.*PID 9001.*no signal sent/);
+  expect(deps.exists(STATE_FILE)).toBe(true);
+});
+it("never signals a PID recorded in another PID namespace", async () => {
+  vi.useFakeTimers(); const deps = fixture(); const read = deps.readFile;
+  deps.pidNamespace = () => "pid:[2]";
+  deps.readFile = p => { const raw = read(p); return p === STATE_FILE && raw ? JSON.stringify({ ...JSON.parse(raw), pidNamespace: "pid:[1]" }) : raw; };
+  const result = await stop(deps);
+  expect(deps.kill).not.toHaveBeenCalled();
+  expect(result.code).toBe(1); expect(result.err).toMatch(/another PID namespace.*no signal sent/);
+});
+it.each([
+  ["answers with its own PID", async () => ({ ok: true, json: async () => ({ pid: 987 }) })],
+  ["doesn't answer in time", () => new Promise<never>(() => {})],
+  ["answers, but its body never ends", async () => ({ ok: true, json: () => new Promise<never>(() => {}) })],
+] as const)("still stops a recorded daemon that %s", async (_case, answer) => {
+  vi.useFakeTimers(); const deps = fixture(); const refused = vi.mocked(deps.fetch).getMockImplementation()!;
+  vi.mocked(deps.fetch).mockImplementation((...args) => vi.mocked(deps.kill).mock.calls.length ? refused(...args) : answer());
+  const result = await stop(deps);
+  expect(deps.kill).toHaveBeenCalledExactlyOnceWith(987, "SIGTERM");
+  expect(result.err).toBe(""); expect(result.out).toContain("Daemon stopped");
+});
+
+it.each([
+  ["answers without naming a process", async () => ({ ok: true, json: async () => ({}) }), false],
+  ["doesn't answer in time", () => new Promise<never>(() => {}), false],
+  ["answers without naming a process", async () => ({ ok: true, json: async () => ({}) }), { failure: "lsof is missing" }],
+] as const)("when the port %s, the recorded PID is signalled unless it writes another log (%#)", async (_case, answer, writes) => {
+  vi.useFakeTimers(); const deps = fixture(); const refused = vi.mocked(deps.fetch).getMockImplementation()!;
+  vi.mocked(deps.fetch).mockImplementation((...args) => vi.mocked(deps.kill).mock.calls.length ? refused(...args) : answer());
+  deps.writesOutputTo = () => writes;
+  const result = await stop(deps);
+  if (writes === false) {
+    expect(deps.kill).not.toHaveBeenCalled();
+    expect(result.code).toBe(1); expect(result.err).toMatch(/PID 987.*isn't shown to be this home's daemon.*no signal sent/);
+  } else expect(deps.kill).toHaveBeenCalledExactlyOnceWith(987, "SIGTERM");
+});

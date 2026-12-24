@@ -1,6 +1,9 @@
 import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { prepareHermeticEnv, type HermeticScaffold } from "./helpers/hermetic-env.js";
 import {
   spawnScenarioDaemon,
@@ -37,10 +40,48 @@ describe("scenario-daemon forced-local spawn (integration)", () => {
     scaffold = undefined;
   });
 
-  it("findFreePort returns a usable ephemeral port", async () => {
-    const p = await findFreePort();
-    expect(p).toBeGreaterThan(0);
-    expect(p).toBeLessThan(65536);
+  it("findFreePort gives each call its own port, below the system's range and free", async () => {
+    const first = await findFreePort();
+    const holder = createServer();
+    await new Promise<void>((resolve) => holder.listen(first + 1, "127.0.0.1", resolve).once("error", () => resolve()));
+    try {
+      const ports = [first, await findFreePort(), await findFreePort()];
+      expect(new Set(ports).size).toBe(3);
+      expect(ports).not.toContain(first + 1); // in use: by the holder, or by whoever had it first
+      for (const port of ports) expect(port).toSatisfy((p: number) => p >= 20_000 && p < 32_768);
+    } finally {
+      await new Promise((resolve) => holder.close(resolve));
+    }
+  });
+
+  it.each([
+    ["once: starts on another port", 1, undefined, 2],
+    ["twice: gives up", 2, undefined, 2],
+    ["once, on a port the test chose: gives up", 1, 25_000, 1],
+  ] as const)("a start whose port someone else took %s", async (_what, failures, port, starts) => {
+    scaffold = prepareHermeticEnv({ baseEnv: realBaseEnv() });
+    const dir = mkdtempSync(join(tmpdir(), "rig-stub-"));
+    try {
+      const log = join(dir, "starts"), rigBin = join(dir, "rig.mjs");
+      writeFileSync(log, "");
+      writeFileSync(rigBin, `import fs from "node:fs";
+        const [, verb, , port] = process.argv.slice(2);
+        if (verb === "start") {
+          fs.appendFileSync(${JSON.stringify(log)}, port + "\\n");
+          if (fs.readFileSync(${JSON.stringify(log)}, "utf8").trim().split("\\n").length <= ${failures}) {
+            console.error("OPENRIG_LISTEN_FAILED EADDRINUSE 127.0.0.1:" + port);
+            process.exit(1);
+          }
+        }`);
+      const result = await spawnScenarioDaemon(scaffold, { rigBin, ...(port ? { port } : {}) }).catch((error: Error) => error);
+      const tried = readFileSync(log, "utf8").trim().split("\n");
+      expect(tried).toHaveLength(starts);
+      expect(new Set(tried).size).toBe(starts);
+      if (failures < starts) expect(result).toMatchObject({ port: Number(tried[1]), baseUrl: `http://127.0.0.1:${tried[1]}` });
+      else expect((result as Error).message).toContain("EADDRINUSE");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("names the missing CLI build instead of a Node module error when the rig bin is absent", async () => {

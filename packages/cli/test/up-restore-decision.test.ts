@@ -136,6 +136,20 @@ describe("rig up --existing — resume-original default (OPR.0.3.4.2)", () => {
     expect(upBodies).toHaveLength(1);
   });
 
+  it("a seat whose latest conversation is known names the command that resumes it, before the fresh start", async () => {
+    const resumeCommand = "rig launch 'myrig' 'dev.impl'";
+    respond = () => ({
+      status: "restored", rigId: "rig-1", rigName: "myrig", rigResult: "partially_restored",
+      nodes: [{ logicalId: "dev.impl", status: "awaiting-decision", error: "Seat 'dev.impl' was deliberately stopped.", resumeCommand }],
+      warnings: [],
+    });
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "up", "myrig", "--existing"]));
+    const output = logs.join("\n");
+    expect(output).toContain(resumeCommand);
+    expect(output.indexOf(resumeCommand)).toBeLessThan(output.indexOf("--fresh"));
+    expect(exitCode).toBe(1);
+  });
+
   it.each([false, true])("all-drained keptDown is named once and preserved in JSON=%s", async json => {
     const keptDown = [{ nodeId: "n-agent", logicalId: "worker-s1", reason: "drained pool agent, not started" }];
     const warning = "Restore: nothing to launch: worker-s1 is a drained seat pool agent, kept down until the pool brings it back.";

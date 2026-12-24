@@ -183,7 +183,7 @@ describe("rig queue pull", () => {
     await rig(deps, ["pull"]);
 
     expect(process.exitCode).toBe(1);
-    expect(stderr).toContain("the daemon at http://localhost:7433 isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. " +
+    expect(stderr).toContain("the daemon at http://localhost:7433 isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz in time. " +
       "A pull writes this host's queue, so it lists and clears nothing. Check OPENRIG_URL and this home's daemon, then run the pull again.");
     expect(stdout).toEqual([]);
     expect(remote).toEqual([]);

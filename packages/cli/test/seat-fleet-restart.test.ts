@@ -207,6 +207,23 @@ describe("rig seat restart, fleet form (#3766)", () => {
     expect(d.calls.map((c) => c.path)).toEqual(["/api/seat/restart-fleet-cancel", "/api/seat/restart-fleet/fleet-1"]);
   });
 
+  it.each([["failed", 1], ["running", 130]])("following a %s run whose output nothing reads any more doesn't end as a success", async (state, code) => {
+    const ended = { status: 200, data: { ok: true, run: { handle: "fleet-1", state: "ended", outcome: "failed", message: "m", results: [], current: null } } };
+    const going = { status: 200, data: { ok: true, run: { ...ended.data.run, state: "running", outcome: null } } };
+    const d = daemon({ "/api/seat/restart-fleet/fleet-1": state === "failed" ? [ended] : [going, going, ended] });
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    const codes: unknown[] = [];
+    await capture(async () => {
+      exit.mockImplementation(((value: unknown) => { codes.push(value); }) as never);
+      const following = runFleetRestart({ follow: "fleet-1" } as never, { client: d.client, pollMs: 20 } as never);
+      await vi.waitFor(() => expect(d.calls.length).toBeGreaterThan(0));
+      if (state === "failed") await following;
+      process.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      await vi.waitFor(() => expect(codes).toEqual([code]));
+      await following;
+    });
+  });
+
   // The team permission hook allows a lifecycle command carrying its read flag, giving each option it doesn't list a
   // value. So `--plan` beside an apply or a cancel reads to the hook as a preview: the fleet form must not act on it.
   it("a command the permission hook allows as a --plan preview never applies or cancels", async () => {

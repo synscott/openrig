@@ -36,7 +36,7 @@ import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { retireUnclaimedReminder, unclaimedReminderRecipient } from "./parked-owner-escalation.js";
 import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import type Database from "better-sqlite3";
-import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, isDraftWakeRefusal, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
@@ -1493,6 +1493,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // live release job is orphaned: both stay findings, with their own reason.
       const quiet = quietHoldCustody(deps.db, row.qitemId, now);
       if (quiet && (quiet.state === "held" || quiet.state === "released")) return null;
+      // A wake refused for a draft in a live seat's input box is offered again until the draft is gone (draft-held-reoffer).
+      // So it's a finding only once the row has waited the unclaimed age, and then it names the draft.
+      const waitsForDraft = !humanNotice && !quiet && row.state === "pending" && isDraftWakeRefusal(row.lastNudgeWireResult)
+        && classOf(row.destinationSession) !== "unroutable" && !sessionMissing(row.destinationSession);
+      if (waitsForDraft && now.getTime() - Date.parse(pendingSince(deps.db, row.qitemId) ?? row.tsCreated) < ageMinutes * 60_000) return null;
       // The ladder check runs LAST, so only a row the ladder ALONE would have stopped counts
       // as ladder-suppressed (#1419). Agent wake retries do not own the separate notice to a
       // person: a human notice is never the ladder's to suppress.
@@ -1512,7 +1517,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             ? `released after quiet hours; its post failed (${quiet.failure}); the release stays queued for redelivery`
             : humanNotice
               ? `${failure}; check human-notification delivery rather than retrying the agent wake`
-              : waitingForStop ? failure : `${failure} and nothing retried it`,
+              : waitingForStop ? failure
+                : waitsForDraft ? `its notice waits for a draft in ${row.destinationSession}'s input box (last try ${row.lastNudgeAttempt ?? "unknown"}); OpenRig offers it again once the draft is sent or cleared; if it doesn't arrive after that, send it again`
+                  : `${failure} and nothing retried it`,
       };
     };
     const undeliveredNow = (qitemId: string): QueueItem | undefined => indexed(() => deps.queueRepo.findUndelivered({ qitemId, waiting: false }))[0];

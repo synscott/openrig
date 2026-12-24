@@ -2,16 +2,8 @@ import { it, expect } from "vitest";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
+import { findFreePort as freePort } from "./helpers/free-port.js";
 import { startStudioRuntime } from "../src/domain/studio-runtime.js";
-
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve()));
-  return port;
-}
 
 it("a protected UI root does not block owned-helper readiness or UI restart when health is ready", async () => {
   const dir = await mkdtemp(join(tmpdir(), "studio-runtime-health-"));

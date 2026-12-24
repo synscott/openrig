@@ -74,6 +74,21 @@ describe("a seat's locality proof on a direct endpoint", () => {
     expect(seen.sessions).toEqual(["qa@rig@host-local"]);
   });
 
+  it("asks again after a check that got no answer, so one busy moment doesn't mark a long-lived client's later requests", async () => {
+    const sessions: string[] = [];
+    let busy = true;
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/healthz")) return busy ? new Response(null, { status: 503 }) : Response.json({ selfHostId: "host-local" });
+      sessions.push((init?.headers as Record<string, string>)[SENDER_IDENTITY_HEADER]!);
+      return Response.json({});
+    }) as typeof fetch;
+    const client = new DaemonClient(url, { fetchImpl });
+    await client.post("/api/queue/create", {});
+    busy = false;
+    await client.post("/api/queue/create", {});
+    expect(sessions).toEqual(["qa@rig@host-local", "qa@rig"]);
+  });
+
   it("proves locality through a queue command's own client, not its status probe", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const seen = recordingFetch("host-forwarded");

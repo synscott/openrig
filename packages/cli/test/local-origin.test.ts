@@ -27,7 +27,7 @@ function client(targetId?: string) {
   const requests: Array<{url: string; headers: Record<string,string>}> = [];
   const factory = (url: string) => new DaemonClient(url, { fetchImpl: (async (url, init) => {
     requests.push({url: String(url), headers: (init?.headers ?? {}) as Record<string,string>});
-    return new Response(JSON.stringify(String(url).endsWith("/healthz") ? {selfHostId: targetId} : {ok:true}));
+    return new Response(JSON.stringify(String(url).endsWith("/healthz") ? {status: "ok", selfHostId: targetId} : {ok:true}));
   }) as typeof fetch });
   return {requests, factory};
 }

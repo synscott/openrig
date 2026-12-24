@@ -212,7 +212,7 @@ export function createRestoreCheckService(
       const stoppedBeforeStart = seatsStoppedBeforeStart(rigRepo.db, rig.nodes.map((node) => node.id));
       try {
         const selected = snapshotRepo.selectRestoreUsable(rigId);
-        if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
+        if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot, true)) {
           // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
           // is left as it is there too. A malformed roster stops that restore; restore-check then claims nothing about it.
           let notRestoredNodeIds: string[] | undefined;

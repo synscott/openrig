@@ -423,3 +423,31 @@ describe("run/watch verb honesty (BR-1)", () => {
     expect(watch?.description()).not.toContain("advance");
   });
 });
+
+describe("a followed workflow whose output nothing reads any more", () => {
+  const snapshot = (status: string) => ({ status: 200, data: { instance: { instanceId: "WF1", status, hopCount: 0 }, trail: [] } });
+  it.each([["running", undefined, 130], ["completed", undefined, 0], ["failed", EXIT_WORKFLOW_FAILED, EXIT_WORKFLOW_FAILED]])(
+    "%s: ends with the outcome it knows, and never as a success without one", async (status, own, code) => {
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      let asked = 0;
+      let release = () => {};
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const client = { baseUrl: "http://127.0.0.1:9", get: async () => {
+        asked += 1;
+        if (status === "running" && asked > 1) { await held; return snapshot("completed"); }
+        return snapshot(status);
+      } } as unknown as DaemonClient;
+      try {
+        const following = followInstance(client, "WF1", { json: true, maxReconnects: 0, pollIntervalMs: 1 });
+        if (status === "running") await vi.waitFor(() => expect(asked).toBe(2));
+        else process.exitCode = await following || undefined;
+        expect(process.exitCode).toBe(own);
+        process.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+        await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(code));
+        release();
+        await following;
+      } finally { process.exitCode = undefined; vi.restoreAllMocks(); }
+    });
+});

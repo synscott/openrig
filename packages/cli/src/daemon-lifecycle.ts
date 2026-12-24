@@ -11,6 +11,7 @@ export { daemonMayAnswer } from "./daemon-reachability.js";
 import { observeStartReservation, type DaemonStartLock, type ReservationMark } from "./daemon-start-lock.js";
 import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
+import { clearHold, holdMessage, placeHold, readHold, sameHold, type DaemonHold } from "./daemon-hold.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
 // instance is initialized, so a command that only talks to the daemon never loads it.
@@ -144,6 +145,8 @@ export interface DaemonStatus {
    *  lockstep): "stopped" requires POSITIVE evidence (connection refused); a probe TIMEOUT or
    *  other non-refusal failure is "unverified" — never a down assertion. */
   state: "running" | "stopped" | "stale" | "unverified";
+  /** Set with "stopped" or "stale" when this home's daemon was stopped for maintenance (daemon-hold.ts). */
+  hold?: DaemonHold;
   /** Home-resolution honesty: set when the resolved home lacks daemon state but a live sibling
    *  home (or a HOME-MOVED marker) exists — callers name BOTH paths, never assert down. */
   siblingHint?: { resolvedHome: string; siblingHome: string; /** an explicit HOME-MOVED marker, not just a live adjacent home */ moved?: true };
@@ -241,7 +244,7 @@ export function daemonNotRunningError(): DaemonNotRunningError {
  *  stopped/stale = the plain not-running truth. Pure so every surface shares it. */
 export function statusGuardMessage(status: DaemonStatus): DaemonNotRunningError {
   if (status.state === "stopped" || status.state === "stale") {
-    return daemonNotRunningError();
+    return status.hold ? { ...daemonNotRunningError(), ...holdMessage(status.hold) } : daemonNotRunningError();
   }
   const causeCode = status.probeErrorCode ? { causeCode: status.probeErrorCode } : {};
   if (isBlockedConnectionCode(status.probeErrorCode)) {
@@ -351,8 +354,14 @@ export interface StartOptions {
   // into the daemon process env as OPENRIG_NO_KERNEL.
   skipKernelBoot?: boolean;
   allowDbConflict?: boolean;
+  /** `--db` named the database, so the caller chose it. Otherwise one that is OPENRIG_DB's value counts as inherited. */
+  dbFromFlag?: boolean;
   /** #3637: how long this start waits for its child's readiness (daemon.start_readiness_wait_seconds); 180 s when unset. */
   readinessWaitSeconds?: number;
+  /** This start may end a maintenance hold. Without it, one refuses the start: every automatic start is without it. */
+  endsHold?: boolean;
+  /** The hold the command saw before its own checks, when it made any: one placed during them is not this start's to end. */
+  holdSeen?: { hold: DaemonHold | undefined };
 }
 
 export interface LifecycleDeps {
@@ -705,6 +714,7 @@ export function buildDaemonEnv(
     // the daemon's startup.ts kernel-boot path honors the flag.
     skipKernelBoot?: boolean;
     allowDbConflict?: boolean;
+    dbFromFlag?: boolean;
   },
 ): Record<string, string> {
   const env: Record<string, string> = {};
@@ -730,6 +740,10 @@ export function buildDaemonEnv(
   }
   env["OPENRIG_DB"] = opts.db;
   if (opts.allowDbConflict) env["OPENRIG_ALLOW_DB_CONFLICT"] = "1";
+  // Every seat has its own daemon's OPENRIG_DB, also when a command there sets another OPENRIG_HOME. The child can't tell
+  // that from a choice, since it gets OPENRIG_DB either way, so say it: it then refuses to join a live daemon's database.
+  delete env["OPENRIG_DB_INHERITED"];
+  if (!opts.dbFromFlag && opts.db === (baseEnv["OPENRIG_DB"] || baseEnv["RIGGED_DB"])) env["OPENRIG_DB_INHERITED"] = "1";
   if (opts.transcriptsEnabled !== undefined) {
     env["OPENRIG_TRANSCRIPTS_ENABLED"] = String(opts.transcriptsEnabled);
   }
@@ -956,12 +970,41 @@ async function awaitOwnedReadiness(input: {
 
 export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
   if (!deps.acquireStartLock) throw new Error("Daemon startup requires a local launch reservation");
+  const hold = opts.holdSeen ? opts.holdSeen.hold : readHold(deps);
+  if (hold && !opts.endsHold) throw heldError(hold);
+  return startReservedDaemon(opts, deps, hold);
+}
+
+/** Something answers where the recorded daemon listened and its PID lives, so nothing is started. */
+class DaemonAlreadyRunningError extends Error {
+  constructor(readonly state: DaemonState) { super(`Daemon already running (pid ${state.pid} on port ${state.port})`); }
+}
+
+function warnHoldNotEnded(error: unknown): void {
+  console.error(`Warning: the daemon runs, but the maintenance hold wasn't ended: ${error instanceof Error ? error.message : String(error)} Run the same start again to end it.`);
+}
+
+function heldError(hold: DaemonHold): Error {
+  const { fact, action } = holdMessage(hold);
+  return new Error(`${fact} It wasn't started. ${action}`);
+}
+
+/** `known` is the hold this start read and may end. A start that fails, or meets another hold, leaves it as it is. */
+async function startReservedDaemon(opts: StartOptions, deps: LifecycleDeps, known: DaemonHold | undefined): Promise<StartedDaemon> {
   // A start that ended pending left its child running and its reservation naming it: finish that start first.
   const finish = await finishPendingStart(opts, deps);
-  if (typeof finish === "object") return finish;
+  if (typeof finish === "object") {
+    if (known) {
+      try {
+        const owner = deps.acquireStartLock!();
+        try { clearHold(deps, known); } finally { owner.release(); }
+      } catch (error) { warnHoldNotEnded(error); }
+    }
+    return finish;
+  }
   let lock: DaemonStartLock;
   try {
-    lock = deps.acquireStartLock();
+    lock = deps.acquireStartLock!();
   } catch (error) {
     // Its reservation still refuses this start; say why this start didn't finish it.
     if (finish && error instanceof Error) throw new Error(`${error.message} ${finish}`, { cause: error });
@@ -969,9 +1012,27 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
   }
   let preserve = false;
   try {
-    return await startOwnedDaemon(opts, deps, lock);
+    // A stop for maintenance places its hold as the lock's owner (stopDaemonForMaintenance), so from here none can appear unseen.
+    const now = readHold(deps);
+    if (now && !sameHold(now, known)) throw heldError(now);
+    const started = await startOwnedDaemon(opts, deps, lock);
+    try { clearHold(deps, known); } catch (error) { warnHoldNotEnded(error); }
+    return started;
   } catch (error) {
     preserve = error instanceof StartupChildPendingError;
+    // A stop for maintenance that failed left its hold on a daemon that still runs: this start has nothing to start, and ends it.
+    if (known && error instanceof DaemonAlreadyRunningError) {
+      const { state } = error;
+      const check = `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}/healthz`;
+      const shown = await recordedPidCheck(deps, state, check, true);
+      if (shown !== true) {
+        throw new Error(`Something answers at ${check}, but it isn't shown to be this home's daemon: ${shown ?? `the answer doesn't name PID ${state.pid}`}. Nothing was started, and the maintenance hold stays.`);
+      }
+      try { clearHold(deps, known); } catch (failure) {
+        throw new Error(`${error.message}. The maintenance hold stays: ${(failure as Error).message}`, { cause: failure });
+      }
+      throw new Error(`${error.message}. The maintenance hold is ended.`);
+    }
     throw error;
   } finally {
     lock.release(preserve);
@@ -1003,10 +1064,15 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     }
     if (pidState === "openrig") {
       // Our daemon is running (possibly unhealthy, but alive on our port)
-      throw new Error(`Daemon already running (pid ${existing.pid} on port ${existing.port})`);
+      throw new DaemonAlreadyRunningError(existing);
     }
     if (pidState === "unresponsive") {
       throw new Error(`Existing daemon process (pid ${existing.pid} on port ${existing.port}) is unresponsive — recover it before starting a new daemon.`);
+    }
+    // A refused port and a live PID can also be this home's daemon on its way out: it closes its listener first, then
+    // finishes open requests on the same database. A process that only got its number later doesn't write this home's log.
+    if (pidState === "not_openrig" && deps.writesOutputTo?.(existing.pid, resolveLifecycleFile(deps, "daemon.log")) === true) {
+      throw new Error(`The daemon (pid ${existing.pid}) no longer listens on port ${existing.port} but still runs, most likely because it is stopping. Try again once it has exited.`);
     }
     // "dead" or "not_openrig": the recorded PID is not a live OpenRig daemon, but another listener may still hold the
     // launch port: a pending start's child (it never writes daemon.json) whose reservation was archived by hand, a
@@ -1061,6 +1127,7 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     transcriptsPollIntervalSeconds: opts.transcriptsPollIntervalSeconds,
     skipKernelBoot: opts.skipKernelBoot,
     allowDbConflict: opts.allowDbConflict,
+    dbFromFlag: opts.dbFromFlag,
   });
   // #4181: from the environment the child gets, so the record says what this daemon has, whatever a later command's is.
   const bearerChecks = await daemonBearerChecks(daemonEnv);
@@ -1590,20 +1657,14 @@ async function stopReservedChild(deps: LifecycleDeps, ctx: {
   }
 }
 
-/** #3953 — with no daemon record and no start reservation stop can act on, the daemon this home started, identified as
- *  the daemon identifies a database's holder (daemon-db-path.ts): the listener at the checked endpoint names its PID, and
- *  that PID's stdout and stderr are this home's daemon.log, as every start launches its daemon. A process that only owns
- *  the port, or only appears in a lock, is never chosen. */
-async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promise<{ pid: number; log: string } | { why: string }> {
-  const log = resolveLifecycleFile(deps, "daemon.log");
-  if (!deps.writesOutputTo) return { why: "this CLI can't read which file a process writes" };
-  let pid: unknown;
-  // The whole identity read is bounded, the body included, as stopReservedChild's is: a listener that sends its headers
-  // and then stalls is no identity. At the deadline the request is aborted, so nothing it opened outlives the decision.
+/** The PID the health answer names, whatever its type. The whole read is bounded, the body included, as stopReservedChild's
+ *  is: a listener that sends its headers and then stalls is no identity. At the deadline the request is aborted, so nothing
+ *  it opened outlives the decision. Throws when there is no readable answer. */
+async function readHealthPid(deps: LifecycleDeps, check: string): Promise<unknown> {
   const probe = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    pid = await Promise.race([
+    return await Promise.race([
       (async () => {
         const res = await deps.fetch(check, { signal: probe.signal });
         return ((await res.json?.()) as { pid?: unknown } | undefined)?.pid;
@@ -1615,10 +1676,44 @@ async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promis
         }, HEALTHZ_PROBE_TIMEOUT_MS);
       }),
     ]);
-  } catch (error) {
-    return { why: `the listener at ${check} gave no readable answer (${error instanceof Error ? error.message : String(error)})` };
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+/** Whether daemon.json's PID is the daemon that answers at `check`: true when the answer names it, why not when something says
+ *  so, undefined when nothing says either. daemon.json
+ *  can outlive its daemon (a power loss, a start that never published), and its number can then belong to any process: a
+ *  seat's agent, or the tmux server. An answer that names no PID, or none in time, says nothing either way, so then the
+ *  process must write this home's log, as every daemon a start launched does. Where that can't be read, the record stands. */
+async function recordedPidCheck(deps: LifecycleDeps, state: DaemonState, check: string, answers: boolean): Promise<true | string | undefined> {
+  const own = deps.pidNamespace?.();
+  if (state.pidNamespace && own && own !== state.pidNamespace) {
+    return `daemon.json's PID ${state.pid} was recorded in another PID namespace, so that number is another process here`;
+  }
+  const answered = answers ? await readHealthPid(deps, check).catch(() => undefined) : undefined;
+  // A damaged daemon.json can lack its PID too: two missing PIDs are no match.
+  if (Number.isSafeInteger(answered) && (answered as number) > 0) {
+    if (answered === state.pid) return true;
+    return `daemon.json names PID ${state.pid}, but the daemon at ${check} says it is PID ${answered as number}`;
+  }
+  const log = resolveLifecycleFile(deps, "daemon.log");
+  return deps.writesOutputTo?.(state.pid, log) === false
+    ? `daemon.json names PID ${state.pid}, but ${check} doesn't say so and that process doesn't write ${log}, so it isn't shown to be this home's daemon` : undefined;
+}
+
+/** #3953 — with no daemon record and no start reservation stop can act on, the daemon this home started, identified as
+ *  the daemon identifies a database's holder (daemon-db-path.ts): the listener at the checked endpoint names its PID, and
+ *  that PID's stdout and stderr are this home's daemon.log, as every start launches its daemon. A process that only owns
+ *  the port, or only appears in a lock, is never chosen. */
+async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promise<{ pid: number; log: string } | { why: string }> {
+  const log = resolveLifecycleFile(deps, "daemon.log");
+  if (!deps.writesOutputTo) return { why: "this CLI can't read which file a process writes" };
+  let pid: unknown;
+  try {
+    pid = await readHealthPid(deps, check);
+  } catch (error) {
+    return { why: `the listener at ${check} gave no readable answer (${error instanceof Error ? error.message : String(error)})` };
   }
   if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return { why: `the listener at ${check} names no PID` };
   const writes = deps.writesOutputTo(pid as number, log);
@@ -1695,6 +1790,13 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   if (pidState === "not_openrig") {
     throw new Error(`Cannot stop safely: PID ${state.pid} is present but identity is not confirmed at ${check}; no signal sent, ${preserved}.`);
   }
+  if (pidState !== "dead" && !identified) {
+    const mismatch = await recordedPidCheck(deps, state, check, pidState === "openrig");
+    if (typeof mismatch === "string") {
+      throw new Error(`Cannot stop safely: ${mismatch}; no signal sent, ${preserved}. `
+        + `If the one that answers is this home's daemon, move ${stateFile} aside and run rig daemon stop again: it then finds the daemon by its log.`);
+    }
+  }
 
   let notBefore = Date.parse(state.startedAt);
   // Only a signalling stop names a request time: this process's clock just before kill, not delivery.
@@ -1751,6 +1853,59 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
     console.warn(`daemon.json was missing, so this stop identified the daemon: PID ${identified.pid} answered ${check} with its PID and writes ${identified.log}${unread}. It stopped cleanly; 'rig daemon start' records a new daemon.json.`);
   }
   return "stopped";
+}
+
+/** The child of a start that ended pending, while it may still run: its launcher is gone, so no start owns the launch lock. */
+function pendingStartChild(deps: LifecycleDeps): number | undefined {
+  const reservation = readStartReservation(deps, path.join(deps.homeDir ?? OPENRIG_DIR, "daemon-start.lock"));
+  if (typeof reservation === "string") return undefined;
+  const liveness = (pid: number): ProcessLiveness => deps.processLiveness?.(pid) ?? (deps.isProcessAlive(pid) ? "alive" : "dead");
+  return liveness(reservation.launcherPid) === "dead" && liveness(reservation.childPid) !== "dead" ? reservation.childPid : undefined;
+}
+
+/** Places the hold while owning the launch lock, so a start either ended before it (the stop then finds its daemon) or
+ *  sees it. A start under way is given the time a stop is; after that it gives up, and says whether a hold is there. */
+async function placeHoldBetweenStarts(deps: LifecycleDeps, by: string | undefined): Promise<void> {
+  if (!deps.acquireStartLock) throw new Error("A stop for maintenance requires a local launch reservation");
+  const deadline = Date.now() + DAEMON_STOP_WAIT_MS;
+  let placed = false;
+  for (;;) {
+    let lock: DaemonStartLock;
+    try {
+      lock = deps.acquireStartLock();
+    } catch (error) {
+      // The launcher is gone, so nobody owns the lock. Its reservation still there after the hold was written shows that a
+      // start which finishes it can only compare the hold afterwards.
+      if (pendingStartChild(deps) !== undefined) {
+        placeHold(deps, by);
+        placed = true;
+        if (pendingStartChild(deps) !== undefined) return;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`A start of the daemon is under way, so nothing was stopped${placed && readHold(deps) ? ". The maintenance hold is placed and stays" : " and no maintenance hold was placed"}. Try again when it has ended. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      continue;
+    }
+    try { return void placeHold(deps, by); } finally { lock.release(); }
+  }
+}
+
+/** Stops the daemon and leaves a hold, so that no `rig up` starts it again before the maintenance is done. The hold comes
+ *  first, so there is no moment without it. It stays when the stop fails: only a start ends a hold. */
+export async function stopDaemonForMaintenance(deps: LifecycleDeps, by: string | undefined): Promise<"stopped" | "no-target"> {
+  await placeHoldBetweenStarts(deps, by);
+  let outcome: "stopped" | "no-target";
+  try {
+    outcome = await stopDaemon(deps);
+    const child = pendingStartChild(deps);
+    if (child !== undefined) throw new Error(`No daemon answers yet, but the child of an earlier start (PID ${child}) still runs and may; it wasn't stopped.`);
+  } catch (error) {
+    throw new Error(`${error instanceof Error ? error.message : String(error)} The maintenance hold stays, so no rig up starts the daemon: repeat the stop, or end the hold with 'rig daemon start' (from a seat: 'rig daemon start --end-maintenance'), also while the daemon still runs.`, { cause: error });
+  }
+  // A person's start beside the daemon that was still running may have ended the hold meanwhile.
+  if (!readHold(deps)) throw new Error("The stop went through, but a start ended the maintenance hold meanwhile, so rig up may start the daemon again. Repeat the stop to place the hold.");
+  return outcome;
 }
 
 /** RULING 1ae863d2 — positive-down evidence classifier (lockstep with the daemon's
@@ -1826,6 +1981,20 @@ export async function getDaemonStatus(
   deps: LifecycleDeps,
   options: GetDaemonStatusOptions = {},
 ): Promise<DaemonStatus> {
+  const status = await probeDaemonStatus(deps, options);
+  if ((status.state !== "stopped" && status.state !== "stale") || addressesAnotherMachine()) return status;
+  const hold = readHold(deps);
+  return hold ? { ...status, hold } : status;
+}
+
+/** Whether OPENRIG_URL points off this machine: this home's hold then says nothing about that daemon. */
+function addressesAnotherMachine(): boolean {
+  const url = readOpenRigUrl();
+  if (!url) return false;
+  try { return !/^(localhost|\[::1\]|127\.\d+\.\d+\.\d+)$/i.test(new URL(url).hostname); } catch { return true; }
+}
+
+async function probeDaemonStatus(deps: LifecycleDeps, options: GetDaemonStatusOptions): Promise<DaemonStatus> {
   // If OPENRIG_URL is set, probe that URL rather than targeting daemon.json. Commands reach
   // it through getDaemonUrl's http://host:port rebuild, so only a plain http origin uses
   // the normalized form; any other URL is probed as written, exactly as before.

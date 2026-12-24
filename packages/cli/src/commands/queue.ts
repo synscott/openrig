@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { Command, InvalidArgumentError } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, DaemonResponseError, operatorAuthHeaders, remoteDaemonClient, type DaemonResponse } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHostId } from "../daemon-lifecycle.js";
@@ -16,6 +16,7 @@ import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
+import { daemonSelfHostId, queueSenderFor, senderQuery, type QueueSender } from "../queue-sender.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
 import { queueCommandWord, queueRecoveryCommand, quoteQueueRecoveryValue, withLocalEnv } from "../queue-recovery-command.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
@@ -476,7 +477,7 @@ async function pullSenderNotLocal(client: DaemonClient, json: boolean): Promise<
   if (await client.isLocalInstance().catch(() => false)) return false;
   printResult(json, {
     error: "pull_sender_not_local",
-    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
+    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz in time. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
   }, 409);
   return true;
 }
@@ -709,17 +710,6 @@ export function readBackFieldsOf(request: Record<string, unknown>): { fields: Re
   return { fields, uncomparable };
 }
 
-/** The daemon's host id: null when it reports none, undefined when it can't be read. */
-async function daemonSelfHostId(client: DaemonClient): Promise<string | null | undefined> {
-  try {
-    const health = await client.get<{ selfHostId?: unknown }>("/healthz", { timeoutMs: 1_000 });
-    if (health.status !== 200) return undefined;
-    return typeof health.data?.selfHostId === "string" && health.data.selfHostId ? health.data.selfHostId : null;
-  } catch {
-    return undefined;
-  }
-}
-
 /** The source the daemon this client reached stores for the create, by its own rules: the sender this client sent, trimmed and
  *  without a trailing `@<that daemon's host id>` (canonicalSenderSession), or with no sender the body's claimed source, trimmed.
  *  A forwarded create's source then gains the forwarding daemon's host id (stampSelfHostSuffix), unless its origin was marked
@@ -786,32 +776,19 @@ async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: st
  *  selected daemon has no route that reads another host's queue, and a direct call lets the remote record the actor
  *  as `<seat>@<rig>@<this host>`, the provenance `send --host` gives. Without `--host`, `local`, or a `--host` naming
  *  the selected daemon's own host id, the selected daemon, unchanged. Explicit-only: never `rig host select`. */
-interface QueueHostTarget {
+interface QueueHostTarget extends QueueSender {
   client: DaemonClient; options: { headers?: Record<string, string>; timeoutMs?: number }; remote?: string;
   /** The registry entry `remote` resolved to: its own id, which every `--host` resolves, where `remote` may be a learned self-id. */
   entry?: string;
-  /** #3269: the selected daemon's host id, the sender that daemon relays creates as: a remote answers or refuses a by-id
-   *  request for this sender's own item that it keeps under another id. */
-  sender?: string;
-  /** #3269: the selected daemon reports no host id, or it can't be read: the remote writes the row under the id and
-   *  names the other items that arrived under it. */
-  senderUnknown?: true;
 }
 
-/** The `?sender=` a by-id request to a remote host carries (#3269), `?senderUnknown=1` without a host id, or nothing. */
-function senderQuery(target: QueueHostTarget): string {
-  if (!target.remote) return "";
-  return target.sender ? `?sender=${encodeURIComponent(target.sender)}` : target.senderUnknown ? "?senderUnknown=1" : "";
-}
-
-async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean): Promise<QueueHostTarget | { error: string; message: string }> {
+async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean, byId = true): Promise<QueueHostTarget | { error: string; message: string }> {
   const remote = remoteHostOf(hostId);
   if (!remote) return { client: local, options: {} };
-  // A --host naming the selected daemon's own id stays local, as create's does (the daemon's resolvesToLocalHost).
-  const sender = await daemonSelfHostId(local);
-  if (sender === remote) return { client: local, options: {} };
-  const identity = typeof local.senderIdentity === "function" ? await local.senderIdentity().catch(() => null) : null;
-  const unprovenClient = !!identity && (identity.originUnknown || identity.session === undefined);
+  // Only a request that names a row needs its sender: a transfer names none, so an unreadable host id never stops it.
+  const sender = await queueSenderFor(local, remote, write && byId);
+  if (sender === "local") return { client: local, options: {} };
+  if ("error" in sender) return sender;
   const registry = (deps.hostRegistryLoader ?? loadHostRegistry)();
   if (!registry.ok) return { error: "host_registry_unreadable", message: `--host ${remote}: this CLI's host registry can't be read (${registry.error}).` };
   // The queue forwarder's rule for learned bindings (one policy): a self-id resolves only through a binding learned at
@@ -833,11 +810,7 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
       ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
     entry: match.host.id,
-    // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.
-    // A client that marks its origin unknown, or names no seat, sends creates whose sender the remote couldn't record, and
-    // a daemon whose host id is missing or can't be read (a busy daemon's status read can time out) names none: these
-    // say the sender is unknown, so the remote decides on the items it has and never takes one of its rows as proven.
-    ...(typeof sender === "string" && sender && !unprovenClient ? { sender } : { senderUnknown: true as const }),
+    ...sender,
   };
 }
 
@@ -1612,6 +1585,77 @@ function resolveCurrentSession(explicit: string | undefined, optionName: string)
   return undefined;
 }
 
+const WAKE_ME_HELP = "Wake you once when the new row is finished (done, failed or canceled), with how it ended. If it's handed on first (rig queue handoff), the wake follows it; if it's closed with handoff-and-complete, the wake says it was handed on. It makes a small waiting row of your own, which you close after the wake. For a row that already exists: rig queue wake-me <qitemId>";
+/** What asking to be woken for `qitemId` came to, with the words for the asker. */
+interface WakeMe { qitemId: string; arranged: boolean; waitingRow: string; message: string }
+
+/** Asks for one wake when `qitemId` is finished: a row of the asker's own that waits on it. The queue already releases such a
+ *  row, with one wake, when the work ends, and moves the wait along when the work is handed to someone else. The waiting
+ *  row's id comes from the work and the asker, so asking again finds the same row. */
+async function wakeMeWhenFinished(client: DaemonClient, asker: string, qitemId: string): Promise<WakeMe> {
+  const waitingRow = `${qitemId}-wake-${createHash("sha256").update(asker).digest("hex").slice(0, 8)}`;
+  const id = queueCommandWord(qitemId), read = `rig queue show ${id} --full --json`;
+  const outcome = (arranged: boolean, message: string): WakeMe => ({ qitemId, arranged, waitingRow, message });
+  const again = `Run rig queue wake-me ${id} to ask again (repeating it is safe), or look yourself: ${read}`;
+  // Any other id may name nothing here, or a gate, and the queue would then hold the row without ever releasing it.
+  if (!qitemId.startsWith("qitem-")) return outcome(false, `No wake is arranged for ${qitemId}: only work whose id starts with qitem- can wake you. Read it: ${read}`);
+  try {
+    const res = await client.post<Record<string, unknown>>("/api/queue/create", {
+      qitemId: waitingRow,
+      destinationSession: asker,
+      summary: `Woken when ${qitemId} is finished`,
+      body: `You asked to be woken when ${qitemId} is finished. Read how it ended: ${read}\nCarry on with what waited for it, then close this row: `
+        + `rig queue update ${queueCommandWord(waitingRow)} --state done --closure-reason no-follow-on`,
+      blockedOn: qitemId,
+      nudge: false,
+    });
+    if (res.status < 400 && res.data?.state === "blocked") {
+      const waitsFor = res.data.blockedOn;
+      if (waitsFor !== qitemId) {
+        if (typeof waitsFor !== "string") return outcome(false, `No wake is confirmed for ${qitemId}: your waiting row ${waitingRow} is parked, but not on that work. Park a row of your own on it: rig queue block <your row> --on ${id}`);
+        return outcome(false, `No new wake is arranged for ${qitemId}: your waiting row ${waitingRow} waits for ${waitsFor} instead. If that's the row the work was handed on to, it wakes you when that one is finished. `
+          + `If not, park a row of your own on the work: rig queue block <your row> --on ${id}`);
+      }
+      return outcome(true, `You'll be woken once when ${qitemId} is finished. If it's handed on first, the wake follows it or says so. Your row ${waitingRow} waits for it; close that row after the wake.`);
+    }
+    if (res.data?.error === "blocker_not_live") {
+      return outcome(false, res.data.blockerState === "handed-off"
+        ? `${qitemId} was handed on, so the work goes on in another row. Find it under successors in ${read}, then run rig queue wake-me on that row.`
+        : `${qitemId} has already ended (${String(res.data.blockerState ?? "closed")}), so there's nothing to wait for. Read it, and the row it was handed on to if there is one: ${read}`);
+    }
+    if (res.data?.error === "blocker_not_found") return outcome(false, `No wake is arranged for ${qitemId}: this machine has no such row, and only work on this machine can wake you.`);
+    // The same waiting row as before, already released: it isn't parked a second time.
+    if (res.status < 400) return outcome(false, `No new wake is arranged for ${qitemId}: your waiting row ${waitingRow} is ${String(res.data?.state)}, so it had its wake or was taken up. `
+      + `Read the work: ${read} If it's still open, park a row of your own on it: rig queue block <your row> --on ${id}`);
+    const why = typeof res.data?.message === "string" ? res.data.message : `the daemon answered ${res.status}`;
+    return outcome(false, `No wake is confirmed for ${qitemId}: ${why}. ${again}`);
+  } catch (error) {
+    return outcome(false, `No wake is confirmed for ${qitemId}: ${error instanceof Error ? error.message : String(error)}. ${again}`);
+  }
+}
+
+/** The line after a create or handoff that asked for the wake. The work itself is saved either way. */
+async function wakeMeLine(client: DaemonClient, asker: string, created: unknown, onHost = false): Promise<string> {
+  const qitemId = (created as { qitemId?: unknown } | null)?.qitemId;
+  if (typeof qitemId !== "string") return "Warning: --wake-me did nothing: the answer names no row to wait for.";
+  // A row here can have the same id, and its end says nothing about the work over there.
+  if (onHost) return `Warning: ${qitemId} is saved, but no wake is arranged for it: only work on this machine can wake you. If you need its outcome, ask its seat to send it back.`;
+  const wake = await wakeMeWhenFinished(client, asker, qitemId);
+  return wake.arranged ? wake.message : `Warning: ${qitemId} is saved, but no wake is confirmed for it. ${wake.message}`;
+}
+
+/** The line after a create that didn't ask, or null where no seat waits on it, or another line says how its answer comes back:
+ *  the asker's own row, a person's, or work with a return route. */
+function notWokenLine(asker: string | undefined, created: Record<string, unknown>, onHost: boolean): string | null {
+  const { qitemId, destinationSession } = created;
+  if (!asker || typeof qitemId !== "string" || !["pending", "in-progress", "blocked"].includes(String(created.state))
+    || typeof destinationSession !== "string" || destinationSession === asker || isHumanSeatSessionRef(destinationSession)
+    || created.humanIntent != null || created.returnRoute != null) return null;
+  if (onHost) return `You won't be woken when ${qitemId} is finished: only work on this machine can wake you. If you need its outcome, ask its seat to send it back.`;
+  const id = queueCommandWord(qitemId);
+  return `You won't be woken when ${qitemId} is finished. If your work waits for it, run: rig queue wake-me ${id} (or park your own row on it: rig queue block <your row> --on ${id})`;
+}
+
 /** For a verb whose actor is the seat's own identity (the X-OpenRig-Session header the CLI sets from managed identity),
  *  where the named flag is deprecated and ignored: the error names what actually sets the actor, never the flag. */
 function requireSeatSession(ignoredFlag: string, personAnswer = false): string | undefined {
@@ -1830,7 +1874,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
   cmd.addCommand(queueTransferCommand(({ path, body, host }) => {
     const deps = getDeps();
     return withClient(deps, async local => {
-      const target = await queueHostTarget(deps, local, host, body !== undefined);
+      const target = await queueHostTarget(deps, local, host, body !== undefined, false);
       if ("error" in target) return { status: 400, data: target };
       const options = { ...target.options, headers: target.remote ? target.options.headers : operatorAuthHeaders() };
       return body === undefined ? target.client.get(path, options) : target.client.post(path, body, options);
@@ -1865,6 +1909,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: pointer to the durable artifact a human judges (e.g. a PROOF.md path). Required by the daemon when the item is human-routed; optional otherwise.")
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
     .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. For a goal's delegated work, copy that goal's recorded returnRoute with --return-route <address>, even after blocking the goal. Without it, ordinary seats inherit only when all in-progress tasks carry the same usable route; pending/blocked work alone, an unrouted active task or an own-address active route supplies none. Conversation callers keep their existing route behavior. This does not establish that a new task belongs to active work. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
+    .option("--wake-me", WAKE_ME_HELP)
     .option("--no-nudge", "Suppress the default destination nudge (cold-queue)")
     .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person, or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
@@ -1896,6 +1941,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       evidenceRef?: string;
       host?: string;
       returnRoute?: string;
+      wakeMe?: boolean;
       nudge?: boolean;
       verify?: boolean;
       json?: boolean;
@@ -1969,6 +2015,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       // A managed seat keeps transport-derived identity; an external caller can
       // name the existing claimed:v1 body actor without forging a transport header.
       const managedSource = resolveSenderSession();
+      if (opts.wakeMe && !managedSource) {
+        console.error("--wake-me needs a seat to wake, and this isn't one (OPENRIG_SESSION_NAME is not set). Nothing was created.");
+        process.exitCode = 1;
+        return;
+      }
       // An OpenRig seat that asks for auto would get an address no conversation reads: the openrig plugin's hooks that read one exit
       // in a seat (claude-hook-bridge.cjs, the same seat test), and nothing wakes a seat there, so the team's questions would wait
       // unseen. The task goes without a route. A person's conversation that names its own issued address isn't a seat.
@@ -2249,6 +2300,13 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
             if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") routeLines.push(`Note: ${advisory.message}`);
           }
+          // After the receipt: a slow or failed second request must not hold back the saved row's own answer.
+          const afterReceipt = async (lines: string[]) => {
+            await printAfterReceipt(lines);
+            const wake = status >= 400 ? null : opts.wakeMe && managedSource ? await wakeMeLine(client, managedSource, created, remoteHostOf(hostResolved.hostId) !== undefined)
+              : notWokenLine(managedSource, created, remoteHostOf(hostResolved.hostId) !== undefined);
+            if (wake) console.error(wake);
+          };
           // What OpenRig changed in a Codex config, for the person: first among the lines printed after the receipt. In text it
           // leaves the receipt; --json keeps it in the advisories as well.
           const configNotice = status < 400 ? advisories.find(isConfigChangeNotice) : undefined;
@@ -2268,6 +2326,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             }
             // No write receipt: a staged answer is not a queue row, and a compact receipt would show it as a row on the receiver.
             await printWriteResult(client, opts.json ?? false, created, status, null);
+            await afterReceipt([]);
             return;
           }
           if (opts.verify && status < 400) {
@@ -2278,11 +2337,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 ...(recovered !== undefined ? { recoveredRow: created } : {}) })
               : unreadableDeliveryResult(null, hostResolved.destination, {}, "create response did not include a qitem id; delivery cannot be correlated");
             await printWriteResult(client, opts.json ?? false, { ...shown, qitemId: createdId, persisted: true, delivery }, status, resultReceipt);
-            await printAfterReceipt(routeLines);
+            await afterReceipt(routeLines);
             return;
           }
           await printWriteResult(client, opts.json ?? false, shown, status, resultReceipt);
-          await printAfterReceipt(routeLines);
+          await afterReceipt(routeLines);
         };
         if (res instanceof Error) {
           // A pre-header disconnect can follow a committed create. Preserve the
@@ -2321,6 +2380,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (typeof res.data.optionsNotCarried === "string" && res.data.optionsNotCarried.length > 0) console.error(`Note: ${res.data.optionsNotCarried}`);
           }
           if (opts.verify && !refused) console.error("Note: --verify has no delivery to wait for here: this work went to the network.");
+          // The daemon usually makes the sender a waiting task for this itself, and its message says so: a second would wake it twice.
+          if (opts.wakeMe && managedSource && !refused && typeof res.data.continuationQitemId !== "string") {
+            await printAfterReceipt([await wakeMeLine(client, managedSource, { qitemId: res.data.localQitemId })]);
+          }
           if (refused) process.exitCode = 1;
           return;
         }
@@ -2590,6 +2653,25 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       });
     });
 
+  // For a row that already exists: what --wake-me does when the work is created.
+  cmd
+    .command("wake-me <qitemId>")
+    .description("Wake you once when this row is finished, with how it ended. If it's handed on first (rig queue handoff), the wake follows it; if it's closed with handoff-and-complete, the wake says it was handed on. It makes a small waiting row of your own (the same one when repeated), which you close after the wake. Not for a request to the network that already made you a waiting task: that task wakes you. To wait with a row you already hold, use rig queue block <your row> --on <qitemId> instead")
+    .option("--json", "JSON output for agents")
+    .action(async (qitemId: string, opts: { json?: boolean }) => {
+      const seat = resolveSenderSession();
+      if (!seat) {
+        console.error("There's no seat to wake here: OPENRIG_SESSION_NAME is not set. Nothing was arranged.");
+        process.exitCode = 1;
+        return;
+      }
+      await withClient(getDeps(), async (client) => {
+        const wake = await wakeMeWhenFinished(client, seat, qitemId);
+        console.log(opts.json ? JSON.stringify(wake) : wake.message);
+        if (!wake.arranged) process.exitCode = 1;
+      });
+    });
+
   // #1933 follow-up (OPR.0.7.29.1): clear a held row's own park timer while it stays held. The CLI reads the row first
   // and sends that read as the clear's expectations, so a re-park or a change of blocker or owner in between writes
   // nothing. The actor is the seat itself (X-OpenRig-Session), as for tag and update.
@@ -2785,6 +2867,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: durable-artifact pointer for the new qitem. Required by the daemon when the new qitem is human-routed; optional otherwise.")
     .option("--alert", "For a handoff to a person that's urgent: something only they can do, or an approval whose wait costs now. It stands out in Slack (an interrupt with a mention). Without it the item still posts to Slack for a person on the default Slack subscription (every-ask), and waits on Steering and the TUI for one on urgent-only")
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
+    .option("--wake-me", WAKE_ME_HELP)
     .option("--no-nudge", "Suppress the default nudge to the new destination")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
@@ -2804,13 +2887,15 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       evidenceRef?: string;
       alert?: boolean;
       host?: string;
+      wakeMe?: boolean;
       nudge?: boolean;
       json?: boolean;
       full?: boolean;
     }) => {
       // P21 I3 reconcile: the handing-off seat is DERIVED from the seat env (X-OpenRig-Session) —
       // --from deprecated + ignored, no body fromSession. Verify the env or the daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
-      if (!requireSeatSession("from")) return;
+      const seat = requireSeatSession("from");
+      if (!seat) return;
       if (refuseDoubleStdin(opts)) return;
       // slice-08 OPR.0.4.7.8 — body-input parity. Resolve through the shipped
       // resolveQueueBody ONLY when a body source is supplied; neither preserves
@@ -2877,6 +2962,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         await printQueueItemResult(client, qitemId, opts.json ?? false, output, res.status, writeReceipt(opts.full, {
           verb: "handoff", nudgeSuppressed: opts.nudge === false, remoteHost: remoteHostOf(hostResolved.hostId),
         }));
+        if (opts.wakeMe && res.status < 400) await printAfterReceipt([await wakeMeLine(client, seat, (res.data as { created?: unknown } | null)?.created, remoteHostOf(hostResolved.hostId) !== undefined)]);
         if (isIndeterminateRemoteWrite(res.status, res.data)) console.error(handoffRecoveryHint(qitemId, hostResolved.hostId));
       });
     });

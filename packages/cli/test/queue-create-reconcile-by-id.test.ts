@@ -432,7 +432,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
   ] as const)("%s whose daemon reports no host id says so, not that its host id couldn't be read", async (_label, destination, replies, forwarded) => {
     if (forwarded) fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`);
     await run(destination, [...replies], {
-      [`${LOCAL}/healthz`]: { status: 200, data: {} },
+      [`${LOCAL}/healthz`]: { status: 200, data: { status: "ok" } },
       ...(forwarded ? { [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } } : {}),
     });
     const all = stderr.join("\n");
@@ -445,7 +445,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
   describe("a forwarded create whose daemon has no readable host id gives check-first advice", () => {
     beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
     it.each([
-      ["reports no host id", { status: 200, data: {} }],
+      ["reports no host id", { status: 200, data: { status: "ok" } }],
       ["has a host id this CLI couldn't read", { status: 503, data: {} }],
     ])("a daemon that %s", async (_case, health) => {
       const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: health, [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } });
@@ -464,7 +464,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
 
     // The advice doesn't wait for a read-back target: a forward whose registry entry is missing gets it too.
     it.each([
-      ["reports no host id", { status: 200, data: {} }],
+      ["reports no host id", { status: 200, data: { status: "ok" } }],
       ["has a host id this CLI couldn't read", { status: 503, data: {} }],
     ])("a forward whose host isn't in this CLI's registry, from a daemon that %s, gives it anyway", async (_case, health) => {
       fs.rmSync(path.join(home, "hosts.yaml"), { force: true });
@@ -489,7 +489,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     });
 
     it("a local create under a daemon with no host id keeps the plain retry advice: the same daemon matches its own row", async () => {
-      await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], { [`${LOCAL}/healthz`]: { status: 200, data: {} } });
+      await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], { [`${LOCAL}/healthz`]: { status: 200, data: { status: "ok" } } });
       expect(stderr.join("\n")).toContain(`Retry with the same --id '${ID}'.`);
     });
   });
@@ -528,7 +528,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     it.each(["structured failure", "timeout"] as const)("an older receiver holding a different row gives check-first advice after a %s", async (failure) => {
       const writeError = new DaemonTimeoutError("create timed out");
       const { calls, error } = await run("dev@rig-b@vps-b", [failure === "timeout" ? writeError : FORWARD_UNKNOWN], {
-        [`${LOCAL}/healthz`]: { status: 200, data: {} },
+        [`${LOCAL}/healthz`]: { status: 200, data: { status: "ok" } },
         [`${REMOTE}/api/queue/by-sender/${ID}?sender=unknown&side=relay`]: new DaemonResponseError(404, "404 Not Found"),
         [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: { ...REMOTE_ROW, destinationSession: "other@rig-b" } },
       });

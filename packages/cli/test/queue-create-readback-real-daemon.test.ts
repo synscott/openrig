@@ -10,11 +10,15 @@ import { Command } from "commander";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DaemonClient } from "../src/client.js";
+import { createMcpServer } from "../src/mcp-server.js";
 import { queueCommand, readBackFieldsOf, type QueueDeps } from "../src/commands/queue.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
+import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 import { queueRoutes } from "../../daemon/src/routes/queue.js";
@@ -32,13 +36,14 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 const EDGE_URL = "http://edge.test";
 
 /** A real queue daemon: the queue routes on a migrated database, with this host id while it answers. */
-function daemon(hostId: string, registry: unknown, remoteFetchImpl?: typeof fetch, health: () => number = () => 200) {
+function daemon(hostId: string, registry: unknown, remoteFetchImpl?: typeof fetch, health: () => number | "no host id" = () => 200) {
   const db = new Database(":memory:");
   migrate(db, ALL_MIGRATIONS);
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+  repo.attachOutbox(new OutboxHandler(db));
   const app = new Hono();
-  app.get("/healthz", (c) => health() === 200 ? c.json({ healthy: true, selfHostId: hostId }) : c.json({ error: "busy" }, 503));
+  app.get("/healthz", (c) => health() === "no host id" ? c.json({ status: "ok" }) : health() === 200 ? c.json({ status: "ok", selfHostId: hostId }) : c.json({ error: "busy" }, 503));
   app.use("*", async (c, next) => {
     const set = c.set.bind(c) as (k: string, v: unknown) => void;
     set("eventBus", bus);
@@ -75,7 +80,7 @@ function brokenAnswer(status: number): Response {
 describe("a lost create's read-back against a real receiving daemon (#3269)", () => {
   let home: string;
   let edge: ReturnType<typeof daemon>;
-  let forwarderHealth = 200;
+  let forwarderHealth: number | "no host id" = 200;
   let forwarder: ReturnType<typeof daemon>;
   let sentToEdge: Array<Record<string, unknown>>;
   let cliCreates: Array<Record<string, unknown>>;
@@ -167,11 +172,171 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
     expect(text).not.toMatch(/isn't this create/);
     expect(text).toContain("An equal create from this sender is there");
   });
-  // Maintainer review 7331158220, items 2 and 4, through both ends: this CLI can't read its daemon's host id (its status
-  // read fails), and the receiving daemon is real. An ordinary row is written; then an id another item also arrived under
-  // is written on the row under it, and the answer names the other item.
-  it("update --host with an unreadable local host id writes on a real receiver, naming other items under the id", async () => {
+  // The receiver keeps this sender's item under another id, because the id sent is already another sender's item there.
+  // While this CLI's daemon can't say which host it is, an update by that id must change neither.
+  it("update --host while the local daemon can't give its host id changes no other sender's item on a real receiver", async () => {
+    await edge.repo.create({ qitemId: "qitem-taken-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "another sender's", nudge: false });
+    await edge.repo.create({ qitemId: "qitem-own-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "this sender's", nudge: false });
+    recordPushReceipt(edge.db, "qitem-own-1", "qitem-taken-1", "host-forwarder", "sha256:test");
+    const close = async () => {
+      out.length = 0;
+      process.exitCode = undefined;
+      const program = new Command();
+      program.addCommand(queueCommand(deps()));
+      await program.parseAsync(["node", "rig", "queue", "update", "qitem-taken-1", "--state", "done", "--closure-reason", "no-follow-on", "--host", "edge", "--json"]);
+    };
+    const states = () => ["qitem-taken-1", "qitem-own-1"].map((id) => edge.repo.getById(id)?.state);
+
     forwarderHealth = 503;
+    await close();
+    expect(states()).toEqual(["pending", "pending"]);
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).toContain("sender_host_unconfirmed");
+
+    // The daemon answers again: the same command reaches this sender's own item.
+    forwarderHealth = 200;
+    await close();
+    expect(states()).toEqual(["pending", "done"]);
+  });
+
+  describe("MCP tools with host, by an id another sender's item has on a real receiver", () => {
+    const callTool = async (tool: string, args: Record<string, unknown>) => {
+      const { clientFactory } = deps();
+      const server = createMcpServer(clientFactory("http://forwarder.test"), { seat: "dev@fabrica", clientFactory,
+        hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "edge", transport: "http", url: EDGE_URL, bearer_env: "EDGE_BEARER" }] } }),
+        hostBindingsLoader: () => ({ version: 1, bindings: {} }) });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const mcp = new Client({ name: "test-client", version: "1.0.0" });
+      await server.connect(serverTransport);
+      await mcp.connect(clientTransport);
+      try {
+        const result = await mcp.callTool({ name: tool, arguments: { host: "edge", ...args } });
+        return { failed: result.isError === true, data: result.structuredContent as Record<string, unknown> };
+      } finally {
+        await mcp.close();
+        await server.close();
+      }
+    };
+    const states = () => ["qitem-taken-1", "qitem-own-1"].map((id) => edge.repo.getById(id)?.state);
+    beforeEach(async () => {
+      await edge.repo.create({ qitemId: "qitem-taken-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "another sender's", nudge: false });
+      await edge.repo.create({ qitemId: "qitem-own-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "this sender's", nudge: false });
+      recordPushReceipt(edge.db, "qitem-own-1", "qitem-taken-1", "host-forwarder", "sha256:test");
+    });
+
+    describe.each([
+      ["rig_queue_update", { state: "done", closureReason: "no-follow-on" }, "done"],
+      ["rig_queue_handoff", { to: "next@rig" }, "handed-off"],
+    ])("%s", (tool, args, closed) => {
+      const call = (qitemId = "qitem-taken-1") => callTool(tool, { qitemId, ...args });
+
+      it("reaches this sender's own item, and says which id that is", async () => {
+        const { failed, data } = await call();
+        expect(failed).toBe(false);
+        expect(states()).toEqual(["pending", closed]);
+        expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
+          advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+      });
+
+      it("changes nothing while the local daemon can't say which host it is", async () => {
+        forwarderHealth = 503;
+        const { failed, data } = await call();
+        expect(failed).toBe(true);
+        expect(data).toMatchObject({ code: "sender_host_unconfirmed" });
+        expect(states()).toEqual(["pending", "pending"]);
+      });
+
+      it("reaches the row under the id when this sender has no other item there", async () => {
+        await edge.repo.create({ qitemId: "qitem-plain-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "plain", nudge: false });
+        expect((await call("qitem-plain-1")).failed).toBe(false);
+        expect(edge.repo.getById("qitem-plain-1")?.state).toBe(closed);
+      });
+    });
+
+    it("rig_queue_handoff passes on this sender's item, though that item arrives only after the look-up", async () => {
+      edge.db.prepare("DELETE FROM queue_pull_receipts").run();
+      const { request } = edge;
+      edge.request = async (input) => {
+        const answer = await request(input);
+        if (input.method === "GET" && new URL(input.url).pathname === "/api/queue/qitem-taken-1") {
+          recordPushReceipt(edge.db, "qitem-own-1", "qitem-taken-1", "host-forwarder", "sha256:test");
+        }
+        return answer;
+      };
+      const { failed, data } = await callTool("rig_queue_handoff", { qitemId: "qitem-taken-1", to: "next@rig" });
+      expect(states()).toEqual(["pending", "handed-off"]);
+      expect(failed).toBe(false);
+      expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
+        advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+    });
+
+    // This sender's qitem-taken-1 is kept as qitem-own-1, and its other work, sent as qitem-own-1, is kept as qitem-second-1.
+    it.each([["a receiver that finds the sender's item itself", false], ["an older receiver", true]])(
+      "rig_queue_handoff resolves the id once, though the item's id there is one this sender also sent: %s", async (_case, older) => {
+        await edge.repo.create({ qitemId: "qitem-second-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "this sender's other work", nudge: false });
+        recordPushReceipt(edge.db, "qitem-second-1", "qitem-own-1", "host-forwarder", "sha256:other");
+        const { request } = edge;
+        if (older) edge.request = async (input) => {
+          const url = new URL(input.url);
+          if (input.method === "POST") { url.search = ""; return request(new Request(url, input)); }
+          const answer = await request(input);
+          const headers = new Headers(answer.headers);
+          headers.delete("X-OpenRig-Handoff-By-Sender");
+          return new Response(answer.body, { status: answer.status, headers });
+        };
+        const { failed, data } = await callTool("rig_queue_handoff", { qitemId: "qitem-taken-1", to: "next@rig" });
+        expect(failed).toBe(false);
+        expect(states()).toEqual(["pending", "handed-off"]);
+        expect(edge.repo.getById("qitem-second-1")?.state).toBe("pending");
+        expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
+          advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+      });
+
+    it.each([["null", null], ["a scalar", "ok"]])("rig_queue_handoff changes nothing when the look-up answers %s", async (_case, body) => {
+      const { request } = edge;
+      edge.request = async (input) => input.method === "GET" ? Response.json(body) : request(input);
+      const { failed, data } = await callTool("rig_queue_handoff", { qitemId: "qitem-taken-1", to: "next@rig" });
+      expect(failed).toBe(true);
+      expect(data).toMatchObject({ code: "sender_item_unconfirmed" });
+      expect(states()).toEqual(["pending", "pending"]);
+    });
+
+    const revise = () => callTool("rig_queue_create", { qitemId: "qitem-revision-1", destination: "worker@rig", body: "Also cover the README.", revises: "qitem-taken-1" });
+
+    it("rig_queue_create records a revision of this sender's own item", async () => {
+      expect((await revise()).failed).toBe(false);
+      const revision = edge.repo.getById("qitem-revision-1");
+      expect(revision?.chainOfRecord).toEqual(["qitem-own-1"]);
+      expect(revision?.body).toContain("Revision of qitem-own-1.");
+    });
+
+    it("rig_queue_create with revises creates nothing while the local daemon can't say which host it is", async () => {
+      forwarderHealth = 503;
+      const { failed, data } = await revise();
+      expect(failed).toBe(true);
+      expect(data).toMatchObject({ code: "sender_host_unconfirmed" });
+      expect(edge.repo.getById("qitem-revision-1")).toBeNull();
+    });
+
+    it("rig_queue_show says the item shown is other work, and which one is this sender's", async () => {
+      const { data } = await callTool("rig_queue_show", { qitemId: "qitem-taken-1" });
+      expect(data.item).toMatchObject({ qitemId: "qitem-taken-1", senderLocalQitemId: "qitem-own-1",
+        advisories: [expect.objectContaining({ code: "qitem_id_reassigned" })] });
+    });
+
+    it("rig_queue_show still shows the item while the local daemon can't say which host it is", async () => {
+      forwarderHealth = 503;
+      const { failed, data } = await callTool("rig_queue_show", { qitemId: "qitem-taken-1" });
+      expect(failed).toBe(false);
+      expect(data.item).toMatchObject({ qitemId: "qitem-taken-1" });
+    });
+  });
+
+  // Maintainer review 7331158220, items 2 and 4, through both ends: this CLI's daemon reports no host id, and the
+  // receiving daemon is real. An ordinary row is written; then an id another item also arrived under
+  // is written on the row under it, and the answer names the other item.
+  it("update --host from a daemon with no host id writes on a real receiver, naming other items under the id", async () => {
+    forwarderHealth = "no host id";
     await edge.repo.create({ qitemId: "qitem-plain-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "plain", nudge: false });
     await edge.repo.create({ qitemId: "qitem-shared-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "under the id", nudge: false });
     // Another item sent with qitem-shared-1, from a sender that wasn't known, kept under its own id on the receiver.

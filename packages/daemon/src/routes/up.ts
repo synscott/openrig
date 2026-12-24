@@ -11,6 +11,7 @@ import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import type { SnapshotCapture } from "../domain/snapshot-capture.js";
 import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
+import { explicitUpConversations } from "../domain/rehydrate-eligibility.js";
 import { chooseRestoreSnapshot, joinAutomaticRestore, JOINED_AUTOMATIC_RESTORE_WARNING, runExistingRigRestore, type ExistingRigRestoreOutcome } from "../domain/existing-rig-restore.js";
 import { normalizeCwdOverride } from "../domain/cwd-resolution.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows, type RestorePermissionSeat } from "../domain/restore-plan-preview.js";
@@ -116,7 +117,7 @@ async function restoreByRigId(rigId: string, rigName: string | null, deps: Retur
     const joined = await joinAutomaticRestore(deps, rigId);
     if (joined && sameLaunchChoice()) return renderExistingRestore(rigId, rigName, deps, c, joined, true);
   }
-  const choice = chooseRestoreSnapshot(deps, rigId);
+  const choice = chooseRestoreSnapshot(deps, rigId, true);
   if (!choice.ok) return c.json(choice.body, choice.status);
   const { rig } = choice;
 
@@ -131,7 +132,7 @@ async function restoreByRigId(rigId: string, rigName: string | null, deps: Retur
     const restorer = deps.restoreOrchestrator;
     const permissionOf = restorer ? (seat: RestorePermissionSeat) =>
       planRestorePermission(snapshotRepo.db, { ...seat, restorePosture: () => restorer.resolveRestorePosture(seat.nodeId, rig.rig.id) }) : undefined;
-    return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes), seatsStoppedBeforeStart(snapshotRepo.db, rig.nodes.map((node) => node.id))), 200);
+    return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes), seatsStoppedBeforeStart(snapshotRepo.db, rig.nodes.map((node) => node.id)), explicitUpConversations(snapshotRepo.db, rig.rig)), 200);
   }
 
   const fs = await import("node:fs");

@@ -10,7 +10,7 @@ import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type Database from "better-sqlite3";
 import type { SessionProbe } from "../adapters/tmux.js";
 import type { RestoreSnapshotSelection, Snapshot } from "./types.js";
-import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "./rehydrate-eligibility.js";
+import { assessCurrentStateRehydrateEligibility, noRestoreSourceAdvice, snapshotMatchesCurrentOccupants } from "./rehydrate-eligibility.js";
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
 import { keepAliveIncidentAdopts } from "./keep-alive-supervisor.js";
 import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
@@ -34,8 +34,9 @@ export type RestoreSnapshotChoice =
 
 /** L3b: prefers `auto-pre-down` when present but falls back to the latest manual snapshot whose
  *  structural metadata satisfies `RestoreOrchestrator.restore`'s pre-validation. A snapshot naming an
- *  older occupant is not used. `snapshot: null` means current DB state is eligible for rehydrate. */
-export function chooseRestoreSnapshot(deps: ExistingRigRestoreDeps, rigId: string): RestoreSnapshotChoice {
+ *  older occupant is not used. `snapshot: null` means current DB state is eligible for rehydrate. `explicitUp`: a person
+ *  asked for this restore, so it isn't `automatic`. */
+export function chooseRestoreSnapshot(deps: ExistingRigRestoreDeps, rigId: string, explicitUp = false): RestoreSnapshotChoice {
   const rig = deps.rigRepo.getRig(rigId);
   if (!rig) {
     return { ok: false, status: 404, body: { error: `Rig ${rigId} not found`, code: "rig_not_found" } };
@@ -44,7 +45,7 @@ export function chooseRestoreSnapshot(deps: ExistingRigRestoreDeps, rigId: strin
   let snapshot = automaticSelection.ok ? automaticSelection.snapshot : null;
   let snapshotSelection = automaticSelection.ok ? automaticSelection.selection : undefined;
   let staleSnapshot = false;
-  if (snapshot && !snapshotMatchesCurrentOccupants(deps.snapshotRepo.db, rig, snapshot)) {
+  if (snapshot && !snapshotMatchesCurrentOccupants(deps.snapshotRepo.db, rig, snapshot, explicitUp)) {
     snapshot = null;
     snapshotSelection = undefined;
     staleSnapshot = true;
@@ -56,7 +57,7 @@ export function chooseRestoreSnapshot(deps: ExistingRigRestoreDeps, rigId: strin
         ok: false,
         status: 404,
         body: {
-          error: `Rig exists but ${staleSnapshot ? "its selected restore snapshot does not match current occupant state" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. Start fresh with: rig up <spec-path>`,
+          error: `Rig exists but ${staleSnapshot ? "its selected restore snapshot does not match current occupant state" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${noRestoreSourceAdvice(deps.snapshotRepo.db, rig, staleSnapshot)}`,
           code: "no_snapshot",
           blockers: eligibility.blockers,
         },

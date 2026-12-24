@@ -4634,13 +4634,15 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     for (let i = 0; i < 3; i++) await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
     expect(t.arrived()).toHaveLength(goes ? 1 : 0);
     if (goes) return;
-    // However long it lasts, the notice stays owed, and the sweep reports a wake that failed.
+    // However long it lasts, the notice stays owed. The sweep leaves it to the offer at first, and reports it after an hour.
     expect(t.f.writes).toEqual([]);
     expect(t.wake()).toBe("failed");
     expect(t.f.repo.getById(t.qitemId)!.lastNudgeResult).toBe(refusal);
     expect(t.f.repo.draftRefusedWakeSeats()).toHaveLength(1);
-    const { findings } = await runStuckSweep({ db: t.f.db, queueRepo: t.f.repo, resolveOrchestrator: () => null, unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false });
-    expect(findings).toContainEqual(expect.objectContaining({ kind: "undelivered-wake", qitemId: t.qitemId }));
+    const sweep = (now: Date) => runStuckSweep({ db: t.f.db, queueRepo: t.f.repo, now, resolveOrchestrator: () => null, unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false });
+    const finding = expect.objectContaining({ kind: "undelivered-wake", qitemId: t.qitemId });
+    expect((await sweep(new Date())).findings).not.toContainEqual(finding);
+    expect((await sweep(new Date(Date.now() + 61 * 60_000))).findings).toContainEqual(finding);
   });
 
   it.each(["claude-code", "codex"])("OpenRig's own paste left in the box isn't taken for a draft: the offer submits it, then the notice arrives (%s)", async runtime => {

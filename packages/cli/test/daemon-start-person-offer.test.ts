@@ -38,7 +38,7 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); process.exitCode = undefined; });
 
-const start = () => daemonCommand({} as never).parseAsync(["start"], { from: "user" });
+const start = () => daemonCommand({ readFile: () => null, exists: () => false } as never).parseAsync(["start"], { from: "user" });
 
 it("with nobody registered, daemon start ends with the offer to register the person, and registers no one", async () => {
   await start();

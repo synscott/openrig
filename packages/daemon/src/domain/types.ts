@@ -241,6 +241,11 @@ export type RigEvent =
   | { type: "seat.fresh_launch_failed"; rigId: string; nodeId: string; logicalId: string; sessionName: string; sessionId: string; supersededSessionIds: string[]; retiringGeneration: string | null; newGeneration: string | null; model: string | null; effort?: string | null; advisor?: string | null; startupPolicyHash: string; reason: string; operator: string | null; errors: string[] }
   | { type: "snapshot.created"; rigId: string; snapshotId: string; kind: string }
   | { type: "restore.started"; rigId: string; snapshotId: string; snapshotSelection?: RestoreSnapshotSelection; intendedRoster?: Array<{ nodeId: string; logicalId: string }>; excludedNodes?: RestoreExcludedNode[]; kernelRecovery?: import("./kernel-restore-recovery.js").KernelRestoreWitness }
+  /** A restore cleared the seat for its relaunch, in the same transaction (interruptedStartSession). `sessionId`: the
+   *  session whose conversation the relaunch resumes, or without one (`resuming` false) the newest it set aside.
+   *  `newestSessionId`: the seat's newest session then, so any newer one came after. An undone relaunch writes it again
+   *  with what held before it: null when the seat's own rows say it. */
+  | { type: "restore.seat_cleared"; rigId: string; nodeId: string; sessionId: string | null; resuming: boolean; newestSessionId: string | null }
   | { type: "restore.kernel_seat_cleared"; rigId: string; nodeId: string; attemptId: number }
   | { type: "restore.kernel_seat_compensated"; rigId: string; nodeId: string; attemptId: number }
   | { type: "restore.completed"; rigId: string; snapshotId: string; result: RestoreResult }
@@ -379,11 +384,11 @@ export type RigEvent =
   // AgentSpec reboot events — pods + startup + continuity
   | { type: "pod.created"; rigId: string; podId: string; namespace: string; label: string }
   | { type: "pod.deleted"; rigId: string; podId: string }
-  | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection }
+  | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection; /** No agent had been started in the session when this start began. Absent: one had, or not known. */ noAgentStarted?: true }
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
-  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
+  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; /** On record that this start failed before any agent was started in the session. Absent: not known. */ noAgentStarted?: true; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
       readinessCode?: string;
       /** The exact fresh launch that can continue automatically once sign-in succeeds. */
@@ -685,6 +690,8 @@ export interface RestoreNodeResult {
   nothingStopped?: true;
   nodeId: string;
   logicalId: string;
+  /** With `awaiting-decision`: the command that resumes this seat's latest conversation, when that conversation is known. */
+  resumeCommand?: string;
   /** Set by an explicit selected-history startup, and when an explicit relaunch followed the seat's current session
    *  (followedCurrentSession); these are runtime row IDs, not native tokens. */
   sourceSessionId?: string;

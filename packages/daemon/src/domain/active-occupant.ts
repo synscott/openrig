@@ -122,14 +122,19 @@ export function freshSeatLaunchCommand(logicalId: string, rigName: string): stri
   return `rig seat launch ${seatArgument(logicalId, rigName)} --fresh --reason "<why>"`;
 }
 
+/** The one-seat command that returns a seat to its own latest conversation, quoted for a shell. */
+export function resumeSeatCommand(logicalId: string, rigName: string): string {
+  return `rig launch ${[rigName, logicalId].map(word => `'${word.replace(/'/g, `'"'"'`)}'`).join(" ")}`;
+}
+
 /** The one-seat stop a restore reason names before that fresh launch, when the seat's own tmux session is still there. */
 export function seatStopCommand(logicalId: string, rigName: string): string {
   return `rig seat stop ${seatArgument(logicalId, rigName)} --reason "<why>"`;
 }
 
 /** The stop-for-decision explanation for such a seat, worded once for apply and preview. */
-export function absentSeatResumeHistoryError(logicalId: string, resumeType: string | null, rigName: string): string {
-  return `Original session not resumed: the seat had no running occupant when this snapshot was taken, but an earlier occupant left a '${resumeType}' resume token. No session was started. The recorded token has not been verified and may be stale or belong to another runtime. To deliberately start only this seat fresh, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
+export function absentSeatResumeHistoryError(logicalId: string, resumeType: string | null, rigName: string, resumeCommand?: string): string {
+  return `Original session not resumed: the seat had no running occupant when this snapshot was taken, but an earlier occupant left a '${resumeType}' resume token. No session was started. The recorded token has not been verified and may be stale or belong to another runtime.${resumeCommand ? ` To resume the seat's latest conversation, run: ${resumeCommand}.` : ""} To deliberately start only this seat fresh, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
 }
 
 /** One wording for the loud failure everywhere — divergent phrasings would be

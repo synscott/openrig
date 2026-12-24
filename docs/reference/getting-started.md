@@ -1078,6 +1078,16 @@ ends with kernel, so it cannot run that final command for you afterwards.
 If the daemon is already stopped, use `rig daemon start --no-kernel` to restore
 the lifecycle API without booting a new kernel, then stop the remaining rigs.
 
+To keep the daemon down during an install or a restore, stop it with
+`rig daemon stop --maintenance`. Otherwise the first `rig up` or `rig start` from any
+seat starts it again, with that seat's environment. While it's held, those commands
+refuse, and every command that needs the daemon says since when and by whom it was
+stopped. `rig daemon start` ends the hold once the daemon runs; from a seat it also
+needs `--end-maintenance`, so a seat that only wants its command to work doesn't end it.
+Nothing else ends it: it stays when the stop fails and after an ordinary `rig daemon stop`.
+If you give up the maintenance while the daemon still runs, the same `rig daemon start`
+ends the hold and says that the daemon is already running.
+
 ## Incomplete setup and restart
 
 | Observation | Next action |
@@ -1811,6 +1821,12 @@ listener doesn't answer), startup warns that ownership is unknown rather than re
 no conflict, in either setting.
 Selecting a database outside `OPENRIG_HOME` alone only warns; a confirmed live-daemon
 conflict there still stops when `daemon.db_conflict` is `stop`.
+
+One conflict stops a start in either setting: `rig` took the database from `OPENRIG_DB` in its
+environment, it's outside `OPENRIG_HOME`, and a live daemon is confirmed using it. Every seat has its own
+daemon's `OPENRIG_DB`, so a private daemon started from a seat with only another
+`OPENRIG_HOME` and port would otherwise run on that daemon's database. Unset `OPENRIG_DB`,
+or pass `--db <path>`.
 
 To proceed deliberately for one start, use
 `rig daemon start --allow-db-conflict` with the original start options.

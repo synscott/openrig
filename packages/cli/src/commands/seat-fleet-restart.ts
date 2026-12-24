@@ -4,6 +4,7 @@
  * ends the following, never the run.
  */
 import { requestMayHaveArrived, type DaemonClient } from "../client.js";
+import { endWhenStdoutCloses } from "../stdout-pipe.js";
 
 export interface FleetCliOptions {
   rig?: string[];
@@ -188,6 +189,7 @@ async function cancel(opts: FleetCliOptions, ctx: FleetCliContext): Promise<void
 
 /** Follow a run until it ends: each seat's result as it lands, and what the run is waiting for. */
 async function follow(opts: FleetCliOptions, ctx: FleetCliContext, handle: string): Promise<void> {
+  endWhenStdoutCloses(130);
   const printed = new Set<string>();
   let doing = "";
   const interrupt = ctx.signal ? null : interruptSignal();

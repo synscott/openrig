@@ -76,6 +76,10 @@ Never use `rig down`: it stops the seats.
 1. Let a running handover finish first. If the daemon stops during one, only a Claude successor whose launch gave its
    identity can be adopted afterwards (`rig seat handover <seat> --recover --reason "<why>"`); a Codex or other successor has to be
    started again. Then `rig daemon stop`. Go on only if it prints `Daemon stopped` and nothing listens on 7433 (`ss -ltn`).
+   If the running build has `--maintenance` (`rig daemon stop --help` shows it), stop with `rig daemon stop --maintenance`.
+   `rig up` and `rig start` then say that the daemon is stopped for maintenance instead of starting it. The switch in step 3
+   ends that hold. Any other start from a seat needs `--end-maintenance`. If the stop fails,
+   the hold stays: repeat the stop, or end the hold with `rig daemon start`, also while the daemon still runs.
 2. Back up **after** the stop, so nothing written is missing from it, then test the backup:
 
    ```
@@ -100,14 +104,14 @@ Never use `rig down`: it stops the seats.
    Go on only if its last line is `the plugin and skill copies are this build's own`. Otherwise:
 
    - **It stops because a daemon runs or something listens on 7433:** some seat started one. Don't install over it. Run
-     `rig daemon stop`, unless it's the daemon of a slow start: then see the next point. If the message says the new build is installed, keep the backup you have: a new one can hold a
+     the same stop as in step 1, unless it's the daemon of a slow start: then see the next point. If the message says the new build is installed, keep the backup you have: a new one can hold a
      database the new build has changed. Otherwise make the backup again. Then run the same command again; it skips what
      is done.
    - **It says the daemon is still starting:** a long migration may be running. Start nothing, and don't go back yet. Look at
      `~/.openrig/daemon.log`, and ask the address in the message with `curl -s`. `rig daemon status` isn't enough: it doesn't
      say which process answers.
      - Only if the answer has `"status":"ok"` and the process ID from the message, run `rig daemon start`. That finishes this
-       start.
+       start. From a seat, add `--end-maintenance` if the stop was made with `--maintenance`.
      - No such answer, and `ps -p <process ID>` still shows it: wait, and ask again.
      - `ps` no longer shows it: it ended before it was ready. Run the same switch command again. It starts with the
        environment you saved; `rig daemon start` would use your shell's.
@@ -151,8 +155,9 @@ The rehearsal's starts detached none.
 
 Start here in either case, in the shell with the variables from the top:
 
-1. **The new build runs:** save its environment again ([how](#the-daemons-environment)), then `rig daemon stop`. Go on only if
-   it prints `Daemon stopped`.
+1. **The new build runs:** save its environment again ([how](#the-daemons-environment)), then stop it as in step 1 of
+   [the switch](#the-switch). Go on only if it prints `Daemon stopped`. A build from before `--maintenance` doesn't know
+   the hold and starts anyway.
 
    **The new build doesn't run:** skip that. Use the environment you saved before the switch. `echo "$ENVF"` must still name
    that file; in a new shell, set it to the newest `$KEEP/env.*/daemon-env.bin`.

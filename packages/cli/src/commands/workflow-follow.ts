@@ -1,6 +1,7 @@
 import type { DaemonClient } from "../client.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
+import { endWhenStdoutCloses } from "../stdout-pipe.js";
 
 /**
  * OPR.0.4.6.WF3 FR-1 — the shared follow engine behind `rig workflow
@@ -191,6 +192,7 @@ export async function followInstance(
   instanceId: string,
   opts: FollowOptions,
 ): Promise<number> {
+  if (!opts.io) endWhenStdoutCloses(130);
   const io = opts.io ?? realFollowIo(daemonFetch(client.baseUrl));
   const maxReconnects = opts.maxReconnects ?? 3;
   const pollIntervalMs = opts.pollIntervalMs ?? 3000;
@@ -288,6 +290,7 @@ export async function followInstance(
       }
     }
   } finally {
+    if (!opts.io) endWhenStdoutCloses(); // the outcome is known, and the caller sets its code
     // Kill the SSE socket so the process exits promptly on outcome
     // (the walk-caught hang: an un-aborted keep-alive held the event
     // loop open for minutes after workflow.completed).

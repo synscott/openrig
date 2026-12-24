@@ -100,6 +100,8 @@ const EARLY_START_PARK_WARNING = "An older receiving daemon may save this row as
 const WORK_CANDIDATE_LIST_LIMIT = 50;
 /** Private request opt-in for CLI diagnostics; its response acknowledgement is never forwarded. */
 const CLI_HANDOFF_SCOPE_ADVISORY_HEADER = "X-OpenRig-CLI-Handoff-Scope-Advisory";
+/** On a by-id read that names its sender: this daemon's handoff finds that sender's item itself. The CLI's MCP server reads it. */
+const HANDOFF_BY_SENDER_HEADER = "X-OpenRig-Handoff-By-Sender";
 const HANDOFF_SCOPE_CHECK_ACKNOWLEDGED = "handoffScopeCheckAcknowledged";
 /** GET /list's page marker (#3572): the limit it applied, and "1" when more rows matched than it returned ("0" when not).
  *  Headers, so the body stays a bare array for readers that don't look. */
@@ -2826,10 +2828,17 @@ export function queueRoutes(opts: {
       return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody, createSuccessorInProcess(c), "in-process");
     }
 
-    const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
+    // #3269: as the update route's write. The handoff below runs to its commit before anything else does.
+    const sender = c.req.query("sender")?.trim();
+    const source = byIdWriteTarget(getRepo(c).db, qitemId, sender ? sender : c.req.query("senderUnknown") === "1" ? null : undefined);
+    if ("error" in source) {
+      const { status, ...refusal } = source;
+      return c.json(refusal, status);
+    }
+    const keptBefore = (() => { const row = getRepo(c).getById(source.qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     try {
       const result = await getRepo(c).handoff({
-        qitemId,
+        qitemId: source.qitemId,
         fromSession,
         toSession: body.toSession,
         body: body.body,
@@ -2855,8 +2864,8 @@ export function queueRoutes(opts: {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
-      return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
+      const advisories = [source.advisory ?? null, destination, scope, ...(keptBefore ? earlierHandoffAdvisories(source.qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      return c.json({ ...result, ...(source.qitemId !== qitemId ? { senderQitemId: qitemId } : {}), ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
       return errorResponse(c, err);
@@ -3679,6 +3688,7 @@ export function queueRoutes(opts: {
     // wait, so the answer says where that item is now.
     const sender = c.req.query("sender")?.trim();
     const own = sender ? senderLocalItem(repo.db, qitemId, sender) : null;
+    if (sender) c.header(HANDOFF_BY_SENDER_HEADER, "1");
     const elsewhere = own?.ambiguousWith ? null : own && own.localQitemId !== qitemId ? own.localQitemId : null;
     // The sender's item moved to another id here and since gone: the id is kept, so it can be reconciled.
     const where = elsewhere && own!.present ? `is ${elsewhere} on this host` : `was ${elsewhere} here and is no longer on this host`;

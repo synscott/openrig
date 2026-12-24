@@ -325,7 +325,7 @@ wait expires, check rig ps before deciding what to do next.
       // A plan is a preview. The daemon computes it, but starting a daemon here would also boot its kernel's agents and
       // spend their model turns, so --plan never starts one. Only a daemon the probe found absent is "not running"; a
       // blocked or unconfirmed probe keeps the status guard's own guidance below.
-      if (opts.plan && (status.state === "stopped" || status.state === "stale")) {
+      if (opts.plan && !status.hold && (status.state === "stopped" || status.state === "stale")) {
         const fact = "rig up --plan asks the daemon for the plan, and no daemon is running for this OpenRig home. A preview doesn't start one, because starting a daemon also starts its kernel's agents.";
         const how = "Start it with rig daemon start, as installation does: its kernel's agents start too, including the operator that helps the person "
           + "choose and start a team. Then run the plan again. rig daemon start --no-kernel starts it with no agents, for automation or when the person "
@@ -748,7 +748,7 @@ wait expires, check rig ps before deciding what to do next.
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
-        const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noConversation?: true; noStartupContext?: true; guidanceGaps?: string[]; restoreGaps?: string[] }>) ?? [];
+        const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noConversation?: true; noStartupContext?: true; resumeCommand?: string; guidanceGaps?: string[]; restoreGaps?: string[] }>) ?? [];
         for (const n of nodes) {
           // OPR.0.3.4.2 — the five-term vocabulary renders distinctly; the
           // awaiting-decision reason is part of the line (not a dead end), and so is a failed seat's (such as a seat held
@@ -799,6 +799,7 @@ wait expires, check rig ps before deciding what to do next.
         // A seat with no saved startup context can't start fresh (its reason says so), so it isn't offered one.
         const awaiting = nodes.filter((n) => n.status === "awaiting-decision" && !n.noStartupContext);
         if (awaiting.length > 0) {
+          for (const n of awaiting) if (n.resumeCommand) console.log(`  ${n.logicalId}: to resume its latest conversation: ${n.resumeCommand}`);
           const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) || Boolean(deps.promptYesNo);
           if (interactive) {
             const ask = deps.promptYesNo ?? defaultPromptYesNo;

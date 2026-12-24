@@ -31,7 +31,7 @@ it.each(["daemon", "start", "up"])("%s startup leaves file settings live and pre
   const file = join(home, "config.json");
   const cli = new ConfigStore(file);
   cli.set("transcripts.lines", "40"); cli.set("transcripts.poll_interval_seconds", "3");
-  const deps = { lifecycleDeps: {} as never, clientFactory: vi.fn() as never };
+  const deps = { lifecycleDeps: { readFile: () => null, exists: () => false } as never, clientFactory: vi.fn() as never };
   const command = entry === "daemon" ? daemonCommand(deps.lifecycleDeps) : entry === "start" ? startCommand(deps) : upCommand(deps);
   await command.parseAsync(entry === "daemon" ? ["start"] : entry === "start" ? ["--all"] : ["fixture.yaml"], { from: "user" });
   expect(startDaemon).toHaveBeenCalledTimes(1);
@@ -55,7 +55,7 @@ it.each(["daemon", "start", "up"])("%s startup leaves file settings live and pre
 it.each(["daemon", "start", "up"])("%s startup passes the resolved daemon.start_readiness_wait_seconds as the start's readiness wait", async (entry) => {
   vi.stubEnv("OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS", undefined);
   new ConfigStore(join(home, "config.json")).set("daemon.start_readiness_wait_seconds", "420");
-  const deps = { lifecycleDeps: {} as never, clientFactory: vi.fn() as never };
+  const deps = { lifecycleDeps: { readFile: () => null, exists: () => false } as never, clientFactory: vi.fn() as never };
   const command = entry === "daemon" ? daemonCommand(deps.lifecycleDeps) : entry === "start" ? startCommand(deps) : upCommand(deps);
   await command.parseAsync(entry === "daemon" ? ["start"] : entry === "start" ? ["--all"] : ["fixture.yaml"], { from: "user" });
   expect(startDaemon).toHaveBeenCalledTimes(1);
@@ -67,14 +67,26 @@ it.each(["daemon", "start", "up"])("%s startup passes the resolved daemon.start_
 
 it("daemon start --allow-db-conflict applies to its child only, not a later unflagged start", async () => {
   vi.stubEnv("OPENRIG_ALLOW_DB_CONFLICT", undefined);
-  await daemonCommand({} as never).exitOverride().parseAsync(["start", "--allow-db-conflict"], { from: "user" });
+  await daemonCommand({ readFile: () => null, exists: () => false } as never).exitOverride().parseAsync(["start", "--allow-db-conflict"], { from: "user" });
   const options = vi.mocked(startDaemon).mock.calls[0]![0];
   const base = { KEEP: "parent" };
   expect(buildDaemonEnv(base, { ...options, port: 7433, db: "fixture.sqlite" }).OPENRIG_ALLOW_DB_CONFLICT).toBe("1");
   expect(base).toEqual({ KEEP: "parent" });
   expect(process.env.OPENRIG_ALLOW_DB_CONFLICT).toBeUndefined();
   vi.mocked(startDaemon).mockClear();
-  await daemonCommand({} as never).parseAsync(["start"], { from: "user" });
+  await daemonCommand({ readFile: () => null, exists: () => false } as never).parseAsync(["start"], { from: "user" });
   const next = vi.mocked(startDaemon).mock.calls[0]![0];
   expect(buildDaemonEnv({}, { ...next, port: 7433, db: "fixture.sqlite" }).OPENRIG_ALLOW_DB_CONFLICT).toBeUndefined();
+});
+
+it.each([
+  ["taken from the shell's OPENRIG_DB", ["start"], "/live/openrig.sqlite", "1"],
+  ["named with --db, also when it's the same file", ["start", "--db", "/live/openrig.sqlite"], "/live/openrig.sqlite", undefined],
+  ["this home's own, with no OPENRIG_DB", ["start"], undefined, undefined],
+] as const)("daemon start tells its child whether the database was inherited: %s", async (_case, argv, shellDb, expected) => {
+  vi.stubEnv("OPENRIG_DB", shellDb);
+  await daemonCommand({ readFile: () => null, exists: () => false } as never).parseAsync([...argv], { from: "user" });
+  const options = vi.mocked(startDaemon).mock.calls[0]![0];
+  const child = buildDaemonEnv({ ...(shellDb ? { OPENRIG_DB: shellDb } : {}), OPENRIG_DB_INHERITED: "left over" }, { ...options, port: 7433, db: options.db! });
+  expect(child.OPENRIG_DB_INHERITED).toBe(expected);
 });

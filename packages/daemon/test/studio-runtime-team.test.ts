@@ -9,19 +9,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, createServer, type Server } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import { findFreePort as freePort } from "./helpers/free-port.js";
 import { startStudioRuntime } from "../src/domain/studio-runtime.js";
 import { readJsonLines } from "./helpers/read-json-lines.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const c of cleanups.splice(0).reverse()) await c().catch(() => {}); });
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve()));
-  return port;
-}
 const until = async (fn: () => boolean | Promise<boolean>, ms = 5_000) => {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (await fn()) return true; await delay(50); }

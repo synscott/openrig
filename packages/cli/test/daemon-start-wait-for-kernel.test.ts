@@ -39,7 +39,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(home, { recur
 
 async function startWaiting(result: Partial<KernelReadyResult>) {
   vi.mocked(waitForKernelReady).mockResolvedValue({ ok: false, kernelState: null, variant: null, detail: null, ...result });
-  await daemonCommand({} as never).parseAsync(["start", "--wait-for-kernel"], { from: "user" });
+  await daemonCommand({ readFile: () => null, exists: () => false } as never).parseAsync(["start", "--wait-for-kernel"], { from: "user" });
   return errors.join("\n");
 }
 
