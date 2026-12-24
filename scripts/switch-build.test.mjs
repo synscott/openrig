@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,6 +123,28 @@ test("a failed prepare leaves a mark that stops the switch", linuxOnly, (t) => {
   assert.match(s.run("switch", NEW).stderr, /didn't finish/);
 });
 
+test("refuses a standby that is the live build's place, inside it or around it, also through a link, and touches neither", linuxOnly, (t) => {
+  const s = setup(t);
+  // An npm that would show up in the live build, if it were ever reached.
+  mkdirSync(join(s.root, "fake"));
+  writeFileSync(join(s.root, "fake", "npm"), `#!/bin/sh\ntouch "${s.root}/npm-ran"\n`, { mode: 0o755 });
+  symlinkSync(s.live, join(s.root, "link"));
+  mkdirSync(join(s.root, "linked-lib"));
+  symlinkSync(join(s.live, "lib"), join(s.root, "linked-lib", "lib"));
+  for (const standby of [s.live, join(s.root, "link"), join(s.root, "link", "new"), join(s.live, "standby"), s.root, join(s.root, "linked-lib")]) {
+    for (const args of [["prepare", "build.tgz"], ["switch", NEW]]) {
+      const r = spawnSync(process.execPath, [script, ...args, "--prefix", s.live, "--standby", standby],
+        { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${join(s.root, "fake")}:${process.env.PATH}` } });
+      assert.equal(r.status, 1, standby);
+      assert.match(r.stderr, /share a place/);
+      assert.equal(existsSync(join(standby, "incomplete")), false, standby);
+    }
+  }
+  assert.equal(existsSync(join(s.root, "npm-ran")), false);
+  assert.deepEqual(readdirSync(s.live).sort(), ["bin", "lib"]);
+  assert.equal(s.build(s.live), OLD);
+});
+
 const COPIES = [".openrig/plugins/openrig-core", ".claude/skills/refocusing", ".agents/skills/rigs"];
 const ORIGINALS = ["plugins/openrig-core", "plugins/openrig-core/skills/refocusing", "skills/rigs"];
 
@@ -153,6 +175,9 @@ async function setupStart(t, { settings = {} } = {}) {
       mkdirSync(join(packageIn(prefix), "daemon", "assets", original), { recursive: true });
       writeFileSync(join(packageIn(prefix), "daemon", "assets", original, "made-by"), commit);
     }
+    const manifest = join(packageIn(prefix), "daemon", "assets", ORIGINALS[0], ".claude-plugin");
+    mkdirSync(manifest);
+    writeFileSync(join(manifest, "plugin.json"), JSON.stringify({ name: "openrig-core", version: "1.0.0" }));
   }
   const saved = join(s.root, "daemon-env.bin");
   const environment = { HOME: home, PATH: process.env.PATH, FROM: "the old daemon", OPENRIG_PORT: String(port), ...settings };
@@ -198,6 +223,32 @@ test("--start refuses to lose a setting of the saved daemon, and changes nothing
   assert.equal(r.status, 1);
   assert.match(r.stderr, /would lose .*OPENRIG_DB/);
   assert.deepEqual([s.build(s.live), ...s.copies(), s.keptFolders().length], [OLD, OLD, OLD, OLD, 0]);
+});
+
+test("--start refuses a plugin or skill copy that is a link or isn't OpenRig's, and changes nothing", linuxOnly, async (t) => {
+  const s = await setupStart(t);
+  await s.free();
+  const [plugin, skill] = [join(s.home, COPIES[0]), join(s.home, COPIES[1])];
+  const elsewhere = join(s.root, "elsewhere");
+  const refused = (why) => {
+    const r = s.start(NEW);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, why);
+    assert.deepEqual([s.build(s.live), s.build(s.standby), ...s.copies(), s.keptFolders().length], [OLD, NEW, OLD, OLD, OLD, 0]);
+  };
+  for (const copy of [plugin, skill]) {
+    renameSync(copy, elsewhere);
+    symlinkSync(elsewhere, copy);
+    refused(/is a link/);
+    assert.equal(readlinkSync(copy), elsewhere);
+    rmSync(copy);
+    renameSync(elsewhere, copy);
+  }
+  const manifest = join(plugin, ".claude-plugin", "plugin.json");
+  writeFileSync(manifest, JSON.stringify({ name: "someone-elses", version: "1.0.0" }));
+  refused(/isn't a copy OpenRig made/);
+  rmSync(manifest);
+  refused(/isn't a copy OpenRig made/);
 });
 
 test("--start refuses when something listens on the daemon's port, and changes nothing", linuxOnly, async (t) => {

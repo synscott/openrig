@@ -2271,6 +2271,9 @@ export interface SendOpts {
   onInputEffect?: (phase: "pasted" | "submitted", written?: { text: string }) => void;
   /** Internal managed lifecycle prerequisite; never accepted from HTTP send options. */
   beforeWrite?: () => void;
+  /** Internal: called once, when every check has passed and this send's own text goes in next. beforeWrite also runs
+   *  earlier, before steps that can still wait or refuse. Never accepted from HTTP send options. */
+  beforeOwnText?: () => void;
   /** Internal: an automatic retry of a message that's already held. Read under the delivery lease, before any input path
    *  is chosen, so a mode change, drain or restore that took effect while it waited is seen; false writes nothing and
    *  returns HELD_RETRY_NOT_ADMITTED, so the message stays held. Never accepted from HTTP send options. */
@@ -3539,6 +3542,7 @@ export class SessionTransport {
     if (primary?.guardBinding && JSON.stringify(primary.guardBinding) !== JSON.stringify(target))
       throw new DeliveryGuardError("guard_target_changed", "The retained native input belongs to another occupant; no input offered.");
     opts?.beforeWrite?.();
+    opts?.beforeOwnText?.();
     const receipt = this.runnerChannel.admit(target.nodeId, { outboxId: ids[0]!, senderSession: opts?.committedOutboxIds ? primary?.senderSession ?? "unknown" : opts?.actorSession ?? "unknown",
       destinationSession: sessionName, body: opts?.committedOutboxIds ? primary?.body ?? text : text, kind: opts?.nativeWake ? "wake" : "input", inputRoute: "native", payload: opts?.nativeWake ? { question: text } : { text },
       ...(ids.length > 1 ? { memberIds: ids } : {}),
@@ -4772,6 +4776,7 @@ export class SessionTransport {
         return observe({ ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "send_failed", outcome: "failed", error: (error as Error).message });
       }
     }
+    const ownText = opts?.beforeOwnText ? { onPaste: opts.beforeOwnText } : undefined;
     const textResult = await this.runStage(
       "session_transport.send_text",
       () => {
@@ -4781,13 +4786,14 @@ export class SessionTransport {
           if (checkOriginal) originalCheck?.assertCurrent();
           beforePaste?.();
         }, { beforeKeys: async () => { await checkOriginal?.(); await preserveInput?.(); } });
-        if (checkOriginal) return this.tmuxAdapter.sendText(sessionName, text, () => { beforeOriginalInput(); beforePaste?.(); }, {
+        if (checkOriginal) return this.tmuxAdapter.sendText(sessionName, text, () => { beforeOriginalInput(); beforePaste?.(); }, { ...ownText,
           ...(promptOverride ? { bracketed: false } : {}), ...(opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll ? { noAutomaticResubmit: true } : {}),
           beforePaste: async () => { await overrideBeforePaste?.(); await checkOriginal(); if (preserveInput) await preserveInput(); },
         });
-        if (promptOverride) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { bracketed: false,
+        if (promptOverride) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { ...ownText, bracketed: false,
           beforePaste: preserveInput ? async () => { await overrideBeforePaste?.(); await preserveInput(); } : overrideBeforePaste });
-        if (preserveInput) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { beforePaste: preserveInput });
+        if (preserveInput) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { ...ownText, beforePaste: preserveInput });
+        if (ownText) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, ownText);
         return beforePaste ? this.tmuxAdapter.sendText(sessionName, text, beforePaste) : this.tmuxAdapter.sendText(sessionName, text);
       },
       (result) => result.ok ? "ok" : "failed",
