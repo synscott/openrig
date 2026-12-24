@@ -60,6 +60,21 @@ function daemonsIn(packageDir) {
   });
 }
 
+/** The real path, also when the end of it doesn't exist yet. */
+function real(path) {
+  try { return realpathSync(path); } catch { return dirname(path) === path ? path : join(real(dirname(path)), basename(path)); }
+}
+
+/** An install into standby must not reach the live build, by its own path or through a link. */
+function refuseSamePlace(live, standby) {
+  for (const place of [(prefix) => prefix, packageIn]) {
+    const [a, b] = [real(place(live)), real(place(standby))];
+    if (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) {
+      throw new Refused(`${standby} and the live build in ${live} share a place (${a}, ${b}); name another folder with --standby. Nothing was changed.`);
+    }
+  }
+}
+
 function prepare(live, standby, tarball) {
   mkdirSync(standby, { recursive: true, mode: 0o700 });
   if (statSync(standby).dev !== statSync(live).dev) throw new Refused(`${standby} isn't on the same filesystem as ${live}; name another with --standby.`);
@@ -96,11 +111,20 @@ function readSaved(file, keep) {
 }
 
 const VENDOR_MARK = ".openrig-vendor-version";
-/** OpenRig's own copies that are there now: its plugin, and the skill folders it marked as its own. */
+const pluginName = (manifest) => { try { return JSON.parse(readFileSync(manifest, "utf8")).name; } catch { return undefined; } };
+const isOwnPlugin = (dir) => [".claude-plugin", ".codex-plugin"].some((folder) => pluginName(join(dir, folder, "plugin.json")) === "openrig-core");
+/** OpenRig's own copies that are there now: its plugin, and the skill folders it marked as its own. Refuses a link, and a
+ *  plugin folder that isn't OpenRig's: the daemon leaves such a folder alone, and moving it would put another in its place. */
 function copiesIn({ home, openrigHome }) {
   const skills = [".claude", ".agents"].map((dir) => join(home, dir, "skills")).filter((root) => existsSync(root))
     .flatMap((root) => readdirSync(root).map((name) => join(root, name)).filter((dir) => existsSync(join(dir, VENDOR_MARK))));
-  return [join(openrigHome, "plugins", "openrig-core"), ...skills].filter((dir) => lstatSync(dir, { throwIfNoEntry: false }));
+  const plugin = join(openrigHome, "plugins", "openrig-core");
+  const copies = [plugin, ...skills].filter((dir) => lstatSync(dir, { throwIfNoEntry: false }));
+  for (const copy of copies) {
+    const why = lstatSync(copy).isSymbolicLink() ? "is a link" : copy === plugin && !isOwnPlugin(copy) ? "isn't a copy OpenRig made" : undefined;
+    if (why) throw new Refused(`${copy} ${why}, so it isn't moved, and the start would use it as it is. Put it elsewhere yourself, or switch without --start.`);
+  }
+  return copies;
 }
 
 /** Where the build in this package folder has the original of a copy, or undefined when it doesn't ship it. */
@@ -205,6 +229,7 @@ async function main(argv) {
   // The real path: it's what the daemon's own command line names.
   const live = realpathSync(values.prefix ?? spawnSync("npm", ["prefix", "-g"], { encoding: "utf8" }).stdout.trim());
   const standby = resolve(values.standby ?? join(homedir(), "openrig-builds", "standby"));
+  refuseSamePlace(live, standby);
   if (command === "prepare") return prepare(live, standby, subject);
   const keep = (values.keep ?? "").split(",").filter(Boolean);
   return switchTo(live, standby, subject, values.start === undefined ? undefined : { ...readSaved(resolve(values.start), keep), keep });
