@@ -325,7 +325,7 @@ wait expires, check rig ps before deciding what to do next.
       // A plan is a preview. The daemon computes it, but starting a daemon here would also boot its kernel's agents and
       // spend their model turns, so --plan never starts one. Only a daemon the probe found absent is "not running"; a
       // blocked or unconfirmed probe keeps the status guard's own guidance below.
-      if (opts.plan && (status.state === "stopped" || status.state === "stale")) {
+      if (opts.plan && !status.hold && (status.state === "stopped" || status.state === "stale")) {
         const fact = "rig up --plan asks the daemon for the plan, and no daemon is running for this OpenRig home. A preview doesn't start one, because starting a daemon also starts its kernel's agents.";
         const how = "Start it with rig daemon start, as installation does: its kernel's agents start too, including the operator that helps the person "
           + "choose and start a team. Then run the plan again. rig daemon start --no-kernel starts it with no agents, for automation or when the person "

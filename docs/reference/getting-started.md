@@ -1078,6 +1078,13 @@ ends with kernel, so it cannot run that final command for you afterwards.
 If the daemon is already stopped, use `rig daemon start --no-kernel` to restore
 the lifecycle API without booting a new kernel, then stop the remaining rigs.
 
+To keep the daemon down during an install or a restore, stop it with
+`rig daemon stop --maintenance`. Otherwise the first `rig up` or `rig start` from any
+seat starts it again, with that seat's environment. While it's held, those commands
+refuse, and every command that needs the daemon says since when and by whom it was
+stopped. `rig daemon start` ends the hold once the daemon runs; from a seat it also
+needs `--end-maintenance`, so a seat that only wants its command to work doesn't end it.
+
 ## Incomplete setup and restart
 
 | Observation | Next action |

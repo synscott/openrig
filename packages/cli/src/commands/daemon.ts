@@ -1,4 +1,6 @@
 import { signalProbe, createProcessLiveness, readProcessState } from "../process-liveness.js";
+import { clearHold, holdMessage } from "../daemon-hold.js";
+import { readOpenRigEnv } from "../openrig-compat.js";
 import { Command } from "commander";
 import fs from "node:fs";
 import path from "node:path";
@@ -19,6 +21,7 @@ import {
   startDaemon,
   waitForStudioReady,
   stopDaemon,
+  stopDaemonForMaintenance,
   getDaemonStatus,
   pendingStartEndpoint,
   readLogs,
@@ -32,6 +35,9 @@ import {
   bearerChecksPhrase,
   statusBearerChecks,
 } from "../daemon-lifecycle.js";
+
+/** The seat this command runs in, or undefined outside one. */
+const callingSeat = (): string | undefined => readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim() || undefined;
 
 interface ProcessAliveDeps {
   signalCheck: (pid: number) => boolean;
@@ -238,7 +244,8 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     // weaker "daemon-ready". Default 60s; override with --wait-for-kernel-ms.
     .option("--wait-for-kernel", "After daemon binds, also wait for kernel-agent readiness (default timeout 60s)")
     .option("--wait-for-kernel-ms <ms>", "Override --wait-for-kernel timeout in milliseconds")
-    .action(async (opts: { port?: string; host?: string; db?: string; allowDbConflict?: boolean; kernel?: boolean; waitForKernel?: boolean; waitForKernelMs?: string }) => {
+    .option("--end-maintenance", "From a seat: start the daemon although it was stopped with --maintenance. Only for whoever does that maintenance")
+    .action(async (opts: { port?: string; host?: string; db?: string; allowDbConflict?: boolean; kernel?: boolean; waitForKernel?: boolean; waitForKernelMs?: string; endMaintenance?: boolean }) => {
       try {
         if (!depsOverride && process.platform === "win32" && process.env.OPENRIG_DAEMON_BREAKAWAY !== "1") {
           const { runWindowsBreakawayCommand, windowsDaemonJobNeedsBreakaway } = await import("../windows-daemon-detach.js");
@@ -323,6 +330,8 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             skipKernelBoot: skipKernel,
             allowDbConflict: opts.allowDbConflict,
             readinessWaitSeconds: config.daemon.startReadinessWaitSeconds,
+            // A person's start ends a hold. A seat has to say so: any seat may run this only because its command failed.
+            endsHold: opts.endMaintenance === true || callingSeat() === undefined,
           },
           getDeps(),
         );
@@ -418,11 +427,16 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
   cmd
     .command("stop")
     .description("Stop the daemon (10s shutdown budget; 12s process wait; incomplete drain exits nonzero)")
+    .option("--maintenance", "Keep it stopped, for an install or a restore: rig up and rig start then refuse to start it, until rig daemon start")
     .addHelpText("after", "\nSends at most one SIGTERM to a live target and verifies the original PID and listener. Repeated signals join shutdown.\nFor a recorded target, missing/stale receipts and incomplete drains exit nonzero, including retries.\nTarget state is retained until a matching clean receipt; status reads preserve unverified state.\nNo target is a distinct no-op, never clean-drain certification; unbound incomplete evidence stays unverified.\nInspect OPENRIG_HOME/daemon-shutdown.json and daemon.log for the phase and outcome.\nThe bound covers asynchronous shutdown; an event-loop wedge still requires operator recovery.\nWith no recorded target, the child of a start that ended pending is signalled only when its reservation still names it\n(same boot, launcher gone, same process, its endpoint checked) and its listener names it or does not answer in time.\n")
-    .action(async () => {
+    .action(async (opts: { maintenance?: boolean }) => {
       try {
-        const outcome = await stopDaemon(getDeps());
+        const deps = getDeps();
+        const outcome = opts.maintenance ? await stopDaemonForMaintenance(deps, callingSeat()) : await stopDaemon(deps);
+        // A hold from before this daemon ran is over: something started it without ending the hold (an older build, say).
+        if (!opts.maintenance && outcome === "stopped") clearHold(deps);
         console.log(outcome === "stopped" ? "Daemon stopped" : "No daemon target recorded; listener refused. Nothing to stop; prior drain not certified.");
+        if (opts.maintenance) console.log("Held for maintenance: rig up and rig start won't start it. rig daemon start ends the hold (from a seat: with --end-maintenance).");
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
         process.exitCode = 1;
@@ -467,10 +481,9 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           if (exposure.status === "warn") console.log(`  Warning: ${exposure.message} Fix: ${exposure.fix}`);
           break;
         case "stopped":
-          console.log("Daemon stopped");
-          break;
         case "stale":
-          console.log("Daemon PID is absent (stale state)");
+          console.log(status.state === "stopped" ? "Daemon stopped" : "Daemon PID is absent (stale state)");
+          if (status.hold) for (const line of Object.values(holdMessage(status.hold))) console.log(`  ${line}`);
           break;
         case "unverified":
           // T2: a live start reservation names a launch in progress (listener not up yet).
