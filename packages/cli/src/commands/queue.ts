@@ -782,10 +782,11 @@ interface QueueHostTarget extends QueueSender {
   entry?: string;
 }
 
-async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean): Promise<QueueHostTarget | { error: string; message: string }> {
+async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean, byId = true): Promise<QueueHostTarget | { error: string; message: string }> {
   const remote = remoteHostOf(hostId);
   if (!remote) return { client: local, options: {} };
-  const sender = await queueSenderFor(local, remote, write);
+  // Only a request that names a row needs its sender: a transfer names none, so an unreadable host id never stops it.
+  const sender = await queueSenderFor(local, remote, write && byId);
   if (sender === "local") return { client: local, options: {} };
   if ("error" in sender) return sender;
   const registry = (deps.hostRegistryLoader ?? loadHostRegistry)();
@@ -1865,7 +1866,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
   cmd.addCommand(queueTransferCommand(({ path, body, host }) => {
     const deps = getDeps();
     return withClient(deps, async local => {
-      const target = await queueHostTarget(deps, local, host, body !== undefined);
+      const target = await queueHostTarget(deps, local, host, body !== undefined, false);
       if ("error" in target) return { status: 400, data: target };
       const options = { ...target.options, headers: target.remote ? target.options.headers : operatorAuthHeaders() };
       return body === undefined ? target.client.get(path, options) : target.client.post(path, body, options);
