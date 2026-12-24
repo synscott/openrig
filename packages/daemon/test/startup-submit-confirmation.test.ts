@@ -468,8 +468,8 @@ describe("startup prompt submission", () => {
   });
   // Claude Code 2.1.330: a fresh seat's first paste stayed as a lone label whose count didn't match the
   // newlines sent, its Enter lost. With nobody having typed since the paste, that label is ours: Enter is pressed again.
-  const nobodyTyped = (f: ReturnType<typeof fixture>, last: number | null = null) =>
-    Object.assign(f.tmux, { lastClientActivity: vi.fn(async () => last) });
+  const nobodyTyped = (f: ReturnType<typeof fixture>, last = 0) =>
+    Object.assign(f.tmux, { lastTerminalActivity: vi.fn(async () => last) });
   const otherCount = (sent: string) => composerCrop(`[Pasted text #1 +${newlines(sent) + 1} lines]`);
   it("presses Enter again for a lone paste label of another count when nothing was typed since the paste", async () => {
     const f = fixture(1);

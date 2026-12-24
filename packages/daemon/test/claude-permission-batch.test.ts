@@ -424,5 +424,5 @@ describe("Claude tool-batch completion resolves its permission notification", ()
       if (originalNoKernel === undefined) delete process.env.OPENRIG_NO_KERNEL;
       else process.env.OPENRIG_NO_KERNEL = originalNoKernel;
     }
-  }, 10_000);
+  });
 });

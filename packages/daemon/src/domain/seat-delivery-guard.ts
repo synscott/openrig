@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { reusedStatement } from "../db/reused-statement.js";
-import { COMPOSER_COLLAPSED_PASTE_PATTERN, composerPasteUncertainty, composerContainsOwnedText, ownCollapsedPaste, type ComposerInput, type ComposerOwnership } from "./composer-prompts.js";
+import { collapsedPasteShowsText, composerPasteUncertainty, composerContainsOwnedText, ownCollapsedPaste, type ComposerInput, type ComposerOwnership } from "./composer-prompts.js";
 
 /** A binding is captured before waiting. Never rebind an old operation to a new occupant. */
 export interface GuardTarget {
@@ -24,7 +24,9 @@ interface Lease {
   config?: TypingGuardConfig;
   humanEpoch: number;
   inputFrame?: string;
-  /** `pastedAt`: when notePasted saw the paste go in (epoch ms). */
+  /** When the input was last seen empty, before this lease's paste (epoch ms). */
+  inputEmptyAt?: number;
+  /** `pastedAt`: from when a person at the terminal could have changed the input (epoch ms): when it was last seen empty before the paste. */
   staged?: { text: string; collapsedPaste: string | null; pastedAt?: number; noAutomaticResubmit?: boolean };
   /** #2429: the delivery's own check found the paste this guard left unsubmitted, then the adapter submitted it. */
   ownLeftover?: "recognized" | "submitted";
@@ -153,14 +155,17 @@ export class SeatDeliveryGuard {
   private readonly scope = new AsyncLocalStorage<Map<string, Lease>>();
   private readonly humanLeases = new Set<Lease>();
   private readonly humanEpochs = new Map<string, number>();
-  /** A paste this guard kept from being submitted because it couldn't read the input, per node (#2429). */
-  private readonly leftovers = new Map<string, { target: GuardTarget; humanEpoch: number; text: string; collapsedPaste: string | null }>();
+  /** A paste this guard kept from being submitted because it couldn't read the input or find its paste there, per node (#2429). */
+  private readonly leftovers = new Map<string, { target: GuardTarget; humanEpoch: number; text: string; collapsedPaste: string | null; pastedAt?: number }>();
 
   forgetLeftover(nodeId: string): void { this.leftovers.delete(nodeId); }
   private inspectInput?: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>;
   /** When a writable tmux client of the seat last had activity (epoch ms, whole seconds); null when no writable client
    *  is attached; a rejection when that can't be known. */
   private inputActivity?: (target: GuardTarget) => Promise<number | null>;
+  /** When anyone last used the seat's session from a terminal, also someone who has detached since (epoch ms, whole
+   *  seconds); a rejection when that can't be known. */
+  private terminalActivity?: (target: GuardTarget) => Promise<number>;
   private inputAbsent?: (target: GuardTarget) => Promise<boolean>;
   /** Leaves the tmux mode a seat's pane is in (copy mode, say), through the seat's address: the exit deliver() uses. */
   private leaveMode?: (target: GuardTarget) => Promise<unknown>;
@@ -175,11 +180,13 @@ export class SeatDeliveryGuard {
   }
 
   attachInputInspection(inspect: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>, absent: (target: GuardTarget) => Promise<boolean>,
-    activity?: (target: GuardTarget) => Promise<number | null>, leaveMode?: (target: GuardTarget) => Promise<unknown>): void {
+    activity?: (target: GuardTarget) => Promise<number | null>, leaveMode?: (target: GuardTarget) => Promise<unknown>,
+    terminalActivity?: (target: GuardTarget) => Promise<number>): void {
     this.inspectInput = inspect;
     this.inputAbsent = absent;
     this.inputActivity = activity;
     this.leaveMode = leaveMode;
+    this.terminalActivity = terminalActivity;
   }
 
   /** Startup-only, before exposing routes or starting writers. A stopped operation cannot
@@ -506,6 +513,7 @@ export class SeatDeliveryGuard {
     lease.target = this.target(nodeId);
     delete lease.staged;
     delete lease.inputFrame;
+    delete lease.inputEmptyAt;
   }
 
   /** Only a successful adapter creation/respawn may exempt its new shell from composer checks. */
@@ -585,19 +593,18 @@ export class SeatDeliveryGuard {
     }
     if (!input || input.state === "unknown") {
       // No Enter was sent, so the paste stays there unsubmitted, and the next delivery may recognize it as OpenRig's.
-      if (submit && lease.staged && !lease.staged.noAutomaticResubmit)
-        this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
+      if (submit) this.keepLeftover(target, lease);
       throw unknown(input);
     }
-    if (leftover === "recognize" && !submit && this.ownsLeftover(target, input)) { lease.ownLeftover = "recognized"; return; }
+    if (leftover === "recognize" && !submit && await this.ownsLeftover(target, input)) { lease.ownLeftover = "recognized"; return; }
     if (typeof leftover === "object" && lease.ownLeftover === "recognized") {
-      if (!this.ownsLeftover(target, input)) this.leftovers.delete(target.nodeId);
+      if (!await this.ownsLeftover(target, input)) this.leftovers.delete(target.nodeId);
       else {
         // The delivery's own checks come first; one that refuses leaves the record for the next delivery. Then the input
         // is read again, since the checks can wait, and the Enter goes only on the same paste.
         await leftover.checks();
         const still = await read();
-        const owned = !!still && this.ownsLeftover(target, still);
+        const owned = !!still && await this.ownsLeftover(target, still);
         if (!owned) this.leftovers.delete(target.nodeId);
         // `enter` repeats the synchronous checks before its key; one that refuses throws here and keeps the record.
         const entered = owned && await leftover.enter();
@@ -613,25 +620,24 @@ export class SeatDeliveryGuard {
     }
     if (submit) {
       // The TUI may render the collapsed label only after notePasted's read.
-      // If no label was recorded, recognize it in this same lease and original composer. A label without a line count
-      // (`[Pasted text #K]`, a single-line paste) says only its paste ID, and a person may have replaced our paste with
-      // their own single line by then: that one counts as ours only when notePasted recorded it (#2429).
+      // If no label was recorded, recognize it in this same lease and original composer.
       const late = lease.staged && !lease.staged.collapsedPaste && !!lease.inputFrame
         && lease.inputFrame === input.frame && ownCollapsedPaste(input, lease.staged.text);
-      const label = late ? COMPOSER_COLLAPSED_PASTE_PATTERN.exec(late) : null;
-      const collapsed = !!late && !(label && label[1] === undefined);
-      // Past the first re-read, a late counted label could be a person's own paste of the same line count, typed at the
-      // terminal where no OpenRig input shows it. It's ours only if no writable client was active since our paste;
-      // otherwise the paste stays, recorded as a leftover, with no Enter.
-      if (collapsed && rereads > 1 && await this.clientActiveSince(target, lease.staged!.pastedAt)) {
-        if (!lease.staged!.noAutomaticResubmit)
-          this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged! });
-        throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't confirm the collapsed paste is still its own: a terminal client was active since it was pasted. Automatic delivery is held.",
+      // A label that fits only by its line count could be a person's own paste, made at the terminal where no OpenRig
+      // input shows it, and past the first re-read so could any. It's ours only if nobody used the terminal since our
+      // paste; otherwise the paste stays, recorded as a leftover, with no Enter.
+      if (late && (rereads > 1 || !collapsedPasteShowsText(input, lease.staged!.text))
+        && !await this.terminalUnusedSince(target, lease.staged!.pastedAt)) {
+        this.keepLeftover(target, lease);
+        throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't confirm the collapsed paste is still its own: the terminal was used since it was pasted, or its last use can't be read. Automatic delivery is held.",
           inputReadDiagnostic("draft-aware", input, "client_activity_since_paste"));
       }
       const owned = lease.staged && (composerContainsOwnedText(input, lease.staged.text)
-        || !!collapsed || !!lease.staged.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === lease.staged.collapsedPaste);
-      if (!owned) throw new DeliveryGuardError("draft_input_changed", "The input no longer contains only this delivery's staged text. Enter was not sent.");
+        || !!late || !!lease.staged.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === lease.staged.collapsedPaste);
+      if (!owned) {
+        this.keepLeftover(target, lease);
+        throw new DeliveryGuardError("draft_input_changed", "The input no longer contains only this delivery's staged text. Enter was not sent.");
+      }
     } else if (input.state !== "empty") {
       throw new DeliveryGuardError("draft_input_busy", "The seat has an unsubmitted input. Automatic delivery is held.");
     } else {
@@ -648,6 +654,7 @@ export class SeatDeliveryGuard {
         throw new DeliveryGuardError("draft_input_unknown", message, inputReadDiagnostic("draft-aware", input, `paste_${uncertainty}`));
       }
       lease.inputFrame = input.frame;
+      lease.inputEmptyAt = Date.now();
     }
   }
 
@@ -682,22 +689,30 @@ export class SeatDeliveryGuard {
     }
   }
 
-  /** Whether a writable client of the seat was active since `since` (epoch ms). tmux reports whole seconds, so activity
-   *  in that second counts, and so does a time tmux can't report or a paste time that wasn't seen. With no activity
-   *  reader, as before a paste, there's nothing to check. */
-  private async clientActiveSince(target: GuardTarget, since: number | undefined): Promise<boolean> {
-    if (!this.inputActivity) return false;
-    if (since === undefined) return true;
-    const last = await this.inputActivity(target).then(at => ({ at }), () => null);
-    return !last || (last.at !== null && last.at + CLIENT_ACTIVITY_PRECISION_MS >= since);
+  /** Whether it's known that nobody used the seat's terminal since `since` (epoch ms), also someone who has detached. tmux
+   *  reports whole seconds, so activity in that second counts as a use. A time tmux can't report, or a paste time that
+   *  wasn't seen, proves nothing. */
+  private async terminalUnusedSince(target: GuardTarget, since: number | undefined): Promise<boolean> {
+    if (!this.terminalActivity || since === undefined) return false;
+    const last = await this.terminalActivity(target).catch(() => null);
+    return last !== null && last + CLIENT_ACTIVITY_PRECISION_MS < since;
+  }
+
+  /** Remembers this lease's paste, which gets no Enter now, so that a later delivery can recognize and submit it. */
+  private keepLeftover(target: GuardTarget, lease: Lease): void {
+    if (lease.staged && !lease.staged.noAutomaticResubmit)
+      this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
   }
 
   /** A leftover paste is OpenRig's only while it's exactly there: the same occupant, no person's input through OpenRig
-   * since, and its text or the label recorded for it. A label first seen later proves nothing (#1871). */
-  private ownsLeftover(target: GuardTarget, input: ComposerInput): boolean {
+   * since, and its text or the label recorded for it. With no label recorded, one that fits the text is its own only if
+   * nobody used the terminal since the paste: by itself, a label first seen later proves nothing (#1871). */
+  private async ownsLeftover(target: GuardTarget, input: ComposerInput): Promise<boolean> {
     const left = this.leftovers.get(target.nodeId);
-    return !!left && this.same(left.target, target) && left.humanEpoch === (this.humanEpochs.get(target.nodeId) ?? 0)
-      && (composerContainsOwnedText(input, left.text) || !!left.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste);
+    if (!left || !this.same(left.target, target) || left.humanEpoch !== (this.humanEpochs.get(target.nodeId) ?? 0)) return false;
+    if (composerContainsOwnedText(input, left.text)) return true;
+    if (left.collapsedPaste) return input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste;
+    return !!ownCollapsedPaste(input, left.text) && await this.terminalUnusedSince(target, left.pastedAt);
   }
 
   /** The preflight recognized our withheld-Enter paste. Transport must let it reach the adapter's existing recovery
@@ -726,9 +741,15 @@ export class SeatDeliveryGuard {
       if (!this.needsInputCheck(name)) return;
       const target = this.target(name);
       const lease = this.scope.getStore()!.get(target.nodeId)!;
-      lease.staged = { text, collapsedPaste: null, pastedAt: Date.now(), noAutomaticResubmit };
+      // Since the input was last seen empty: a person can use the terminal while the paste is still on its way.
+      const pastedAt = lease.inputEmptyAt ?? Date.now();
+      lease.staged = { text, collapsedPaste: null, pastedAt, noAutomaticResubmit };
+      // The input was empty before this paste, so an earlier leftover is gone; its record must not claim this one.
+      this.leftovers.delete(target.nodeId);
       const input = await this.inspectInput?.(target, lease.inputFrame ? { text, frame: lease.inputFrame } : undefined).catch(() => null) ?? null;
-      if (input) lease.staged.collapsedPaste = ownCollapsedPaste(input, text);
+      // By its line count alone the label could be a person's paste that took ours' place before this read.
+      const label = input && ownCollapsedPaste(input, text);
+      if (label && (collapsedPasteShowsText(input, text) || await this.terminalUnusedSince(target, pastedAt))) lease.staged.collapsedPaste = label;
     } catch { /* Observation cannot turn a completed paste into a claimed no-write failure. */ }
   }
 

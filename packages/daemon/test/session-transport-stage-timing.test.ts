@@ -119,6 +119,7 @@ describe("SessionTransport stage timing", () => {
     expect(timer.records.map((r) => r.site)).toEqual([
       "session_transport.pre_capture",
       "session_transport.send_text",
+      "session_transport.pre_submit_capture",
       "session_transport.submit",
       "session_transport.post_capture",
     ]);
@@ -175,6 +176,7 @@ describe("SessionTransport stage timing", () => {
       expect(timer.records.map((record) => record.site)).toEqual([
         "session_transport.pre_capture",
         "session_transport.send_text",
+        "session_transport.pre_submit_capture",
         "session_transport.submit",
         "session_transport.submit_confirm_capture",
         "session_transport.post_capture",
@@ -185,5 +187,5 @@ describe("SessionTransport stage timing", () => {
       if (oldNoKernel === undefined) delete process.env.OPENRIG_NO_KERNEL;
       else process.env.OPENRIG_NO_KERNEL = oldNoKernel;
     }
-  }, 10_000);
+  });
 });

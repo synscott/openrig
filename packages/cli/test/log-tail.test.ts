@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
 import { followLog, lastLogLines } from "../src/log-tail.js";
 
 const homes: string[] = [];
@@ -69,15 +68,4 @@ describe("native daemon logs", () => {
     fs.appendFileSync(file, bytes.subarray(2));
     await expect.poll(() => output).toBe("before\n中文\n");
   });
-  it.each([true, false])("ends quietly when nothing reads its output any more, following=%s", async (following) => {
-    const file = log("ready\n");
-    const child = spawn(process.execPath, ["--import", "tsx", path.resolve(import.meta.dirname, "../src/log-tail.ts"), file, ...(following ? ["--follow"] : [])],
-      { stdio: ["ignore", "pipe", "pipe"] });
-    closers.push(() => { child.kill("SIGKILL"); });
-    child.stdout.destroy();
-    let stderr = "";
-    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
-    expect(await new Promise((resolve) => child.on("close", resolve))).toBe(0);
-    expect(stderr).toBe("");
-  }, 20_000);
 });

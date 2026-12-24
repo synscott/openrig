@@ -55,7 +55,7 @@ describe.skipIf(process.platform === "win32")("provider-switch synthetic Claude 
       `-DFIXTURE_NODE=${JSON.stringify(process.execPath)}`,
       `-DFIXTURE_RELAY=${JSON.stringify(shippedRelay)}`,
     ]);
-  });
+  }, 60_000); // Compiling takes a second or two, but ran past the default 20 s when the host was short of processor.
 
   afterAll(() => {
     if (binRoot) fs.rmSync(binRoot, { recursive: true, force: true });

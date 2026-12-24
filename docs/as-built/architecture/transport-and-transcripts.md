@@ -127,7 +127,10 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    whole answer is still staged (`:1562`–`1570`). For a Claude Code or Codex seat
    without the typing guard's input check, the screen is read once more before
    Enter: a permission prompt or menu that opened after the paste gets no Enter,
-   and the send fails with `prompt_opened_before_enter`. A successful paste proves
+   and the send fails with `prompt_opened_before_enter`. A screen that can't be read, or is blank,
+   is tried again for up to 3 s, then gets no Enter either (`screen_unread_before_enter`).
+   A post-compaction restore sent over an unreadable pane (`allowUnknownWhileIdle`) keeps its Enter unless a prompt is seen.
+   Each Enter withheld is logged with its seat and reason. A successful paste proves
    transport execution, not runtime consumption.
    The transport's prompt reader uses the shared `composer-prompts.ts` matchers
    from Mr-Neutr0n's #635. Its cursor-aware extension preserves capture styling
@@ -139,7 +142,8 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    For draft-aware seats, `TmuxAdapter` checks the current composer after buffer
    preparation and again immediately before keys. The delivery lease records
    the pasted text and any observed collapsed-paste label; Enter requires that
-   owned input. Late human input or a changed recipient refuses further input or
+   owned input. A label that fits only by its line count is taken as OpenRig's only
+   while nobody has used the terminal since the input was last seen empty. Late human input or a changed recipient refuses further input or
    holds the message. A queue wake that stops applying is refused only until its
    paste; after that it is submitted. Ambiguous writes remain indeterminate. Nothing
    is retried automatically. Unicode cell widths use the daemon's direct
@@ -151,8 +155,8 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    after the send, both for an idle seat and for a message queued behind a running tool call. With no
    report within a second, `confirmTypedSubmission` looks at the input box. OpenRig's own text still
    there means the Enter never reached Claude: that text, or only Claude's collapsed
-   `[Pasted text #N +M lines]` label for its line count, in either case with no writable client active
-   since the paste (`ownTypedText`). The text compare ignores whitespace so that a wrapped row still
+   `[Pasted text #N +M lines]` label for its line count, in either case with nobody having used the
+   terminal since the paste, someone who has detached included (`ownTypedText`, `lastTerminalActivity`). The text compare ignores whitespace so that a wrapped row still
    matches, so the activity rule is what keeps a person's edit of only spaces from being pressed.
    Enter is then pressed on it again, at most twice, with the box read again just
    before each key; nothing is typed again. An empty box waits up to 8 s for the report. The result says
@@ -361,13 +365,18 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    the setting on it stays unconfirmed, whatever the default matcher would
    say.
    The readings decide the verification verdict, not whether Enter is sent:
-   the seat is read from the capture `--verify` already takes, and none of
-   the extra reads decides whether Enter is sent. Each has
+   the seat is read from the capture `--verify` already takes. One thing can
+   withhold Enter: the screen read just before it shows a prompt in place of
+   the input box. Each extra read has
    a 500 ms deadline, which is a budget, not a guarantee: the pre-Enter read
    comes after the existing 200 ms wait and can add about 500 ms before
    Enter, and the post-Enter process read can add about another 500 ms
-   before the reply. A read that misses its deadline reads `unavailable`, the
-   send stays unconfirmed, and Enter is still sent once. With a deliberately
+   before the reply. A read that misses its deadline reads `unavailable` and the
+   send stays unconfirmed. If the read before Enter fails, it's tried again for
+   up to 3 s in all, with or without this setting. With still no readable screen,
+   Enter is withheld, because a prompt could be there: the send ends with
+   `screen_unread_before_enter`, the log names the seat, and the next message to
+   the seat submits the text if it's still there unchanged. With a deliberately
    slowed screen read, review measured about 718 to 721 ms from paste to
    Enter, against about 216 to 219 ms on main under the same slowdown.
    Limits: the seat is read once, before the paste, and Enter

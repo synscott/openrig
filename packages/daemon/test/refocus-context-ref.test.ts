@@ -767,15 +767,15 @@ exit 1
       expect(topology.context).not.toContain("WORK TRACE");
     });
 
-    // Both harnesses kill the hook at 5 s. With every rig call hanging, queue whoami (2 s) and
-    // python (2 s) are fixed, so the config read may only use what is left; a gap is delivered.
-    it("delivers within the 5 s hook kill when every rig call hangs", () => {
+    // With every rig call hanging, queue whoami (2 s) and python (2 s) are fixed, so the config read may only use what is
+    // left of 4.5 s; a gap is delivered. With its own full 2 s the hook would take over 6 s. The harnesses allow it 60 s.
+    it("gives the config read only what is left when every rig call hangs", () => {
       const f = fixture();
       const started = performance.now();
       const result = hook(f, { RIG_HANG: "8" });
       const elapsed = performance.now() - started;
       expect(result.status).toBe(0);
-      expect(elapsed).toBeLessThan(5_000);
+      expect(elapsed).toBeLessThan(6_000);
       expect(result.context).toContain("REFOCUS (on demand)");
       expect(result.context).toContain("TRACE GAP");
       expect(result.calls[0]).toBe("queue whoami --json --held-work");

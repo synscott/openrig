@@ -23,6 +23,7 @@ function fixture(opts: { reading?: WatchdogUsageLimitState | null; observe?: boo
   const events: Array<Record<string, unknown>> = [];
   const tmux = {
     probeSession: vi.fn(async () => ({ state: "present" })),
+    capturePaneContent: vi.fn(async () => "❯ "), // a readable screen with no prompt
     sendText: vi.fn(async (_: string, text: string) => { writes.push(text); return { ok: !opts.pasteFails }; }),
     sendKeys: vi.fn(async () => { writes.push("ENTER"); return { ok: true }; }),
   };

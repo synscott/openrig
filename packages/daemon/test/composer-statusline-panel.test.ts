@@ -327,6 +327,7 @@ function delivery(snapshot: (body: string) => ComposerSnapshot) {
   let body = "", staged = "";
   const writes: string[] = [], submissions: string[] = [];
   const tmux = new TmuxAdapter(async command => {
+    if (command.includes("#{session_activity}")) return "1\n"; // tmux always knows it: nobody has used this terminal
     if (command.includes("paste-buffer")) { writes.push(`paste:${staged}`); body = staged; }
     if (command.includes("send-keys")) {
       writes.push(`keys:${command}`);

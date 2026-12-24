@@ -660,6 +660,21 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(s.writes).toEqual([]);
   });
 
+  it("holds a draft-held retry the bridge took while the seat owes a restore; afterwards the waiter gets it once", async () => {
+    const s = await seat();
+    const { id, armId } = await heldRetryInBridge(s, queueOn(s));
+    s.restoreOwed.add(s.sessionName);
+    expect(s.bridge.poll(s.nodeId, armId)).toEqual({ action: "wait" });
+    s.advance(HOOK_BRIDGE_TURN_BOUND_MS + 1);
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes).toEqual([]);
+    s.restoreOwed.clear();
+    const polled = s.bridge.poll(s.nodeId, armId) as { action: string; messages: Array<{ outboxId: string }> };
+    expect(polled.action).toBe("deliver");
+    expect(polled.messages.map((m) => m.outboxId)).toEqual([id]);
+    expect(s.writes).toEqual([]);
+  });
+
   it("doesn't hand back a draft-held retry whose rig's drain began after the sweep selected it, before the final handback (#3991 r5)", async () => {
     const s = await seat();
     const repo = queueOn(s);

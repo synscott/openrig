@@ -72,7 +72,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
       getPanePid: async () => null,
       isPaneInMode: async () => false,
       cancelPaneMode: async () => ({ ok: true as const }),
-      lastClientActivity: async () => clientActivity(),
+      lastTerminalActivity: async () => clientActivity() ?? 0,
       sendText: vi.fn(async (_target: string, text: string) => {
         calls.push(`paste:${text.split("\n")[0]}`);
         state.composer += text;
@@ -212,6 +212,70 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(await send(s, "second message")).toMatchObject({ ok: true, ownPasteSubmitted: true });
     expect(s.submitted).toEqual(["hello there", "second message"]);
   });
+
+  /** From the paste on, the first `failures` reads of the seat's screen go wrong as `how` says. */
+  const failReadsAfterPaste = (s: ReturnType<typeof seat>, failures: number, how: "throws" | "returns nothing" | "returns empty lines" | "takes 700 ms") => {
+    const capture = vi.mocked(s.tmux.capturePaneContent), original = capture.getMockImplementation()!;
+    let failed = 0;
+    capture.mockImplementation(async (...args) => {
+      if (!s.state.pastes || failed >= failures) return original(...args);
+      failed++;
+      if (how === "throws") throw new Error("no screen");
+      if (how === "returns nothing") return null;
+      if (how === "returns empty lines") return "\n  \n\n";
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return original(...args);
+    });
+    return { recover: () => { failures = 0; }, failed: () => failed };
+  };
+
+  it.each([["claude-code", "throws"], ["claude-code", "returns nothing"], ["claude-code", "returns empty lines"], ["codex", "throws"]] as const)(
+    "%s: a prompt opens after the paste and the screen can't be read (it %s): a few tries, then no Enter, and the next message submits the first", async (runtime, how) => {
+    const s = seat({ runtime });
+    s.at.pasted = () => { s.state.dialog = runtime === "codex" ? CODEX_APPROVAL : CLAUDE_DIALOGS.bash339!; };
+    const reads = failReadsAfterPaste(s, Infinity, how);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there"]);
+    expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "screen_unread_before_enter" });
+    expect(result.error).toContain("Enter was not sent");
+    expect(result.error).toContain("may still be in the input box");
+    expect(reads.failed()).toBeGreaterThan(2);
+    expect(s.slept()).toBeLessThanOrEqual(3_200);
+    expect(warn.mock.calls.flat().filter(line => String(line).includes("Enter withheld"))).toEqual([
+      "[transport] Enter withheld for dev-impl@my-rig: screen_unread_before_enter; the pasted message may still be in its input box"]);
+    warn.mockRestore();
+
+    s.at.pasted = undefined; s.state.dialog = ""; reads.recover();
+    expect(await send(s, "second message")).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    expect(s.submitted).toEqual(["hello there", "second message"]);
+  });
+
+  it.each([["throws", 3], ["returns nothing", 3], ["returns empty lines", 3], ["takes 700 ms", 1]] as const)("a busy machine: a read before Enter that %s first and then succeeds still gets its one Enter", async (how, failures) => {
+    const s = seat();
+    failReadsAfterPaste(s, failures, how);
+    expect(await send(s, "hello there")).toMatchObject({ ok: true });
+    expect(s.calls).toEqual(["paste:hello there", "enter"]);
+  });
+
+  it.each(["throws", "returns empty lines"] as const)("a prompt first seen on a later try, when the first %s, gets no Enter", async (how) => {
+    const s = seat();
+    s.at.pasted = () => { s.state.dialog = CLAUDE_DIALOGS.bash339!; };
+    failReadsAfterPaste(s, 2, how);
+    expect(await send(s, "hello there")).toMatchObject({ sent: true, reason: "prompt_opened_before_enter" });
+    expect(s.calls).toEqual(["paste:hello there"]);
+  });
+
+  // #2818: a restore after a compaction goes out over a pane that stayed unreadable, so an unreadable screen doesn't stop it.
+  it.each([["a prompt is seen", "", ["paste:hello there"]], ["the screen can't be read", "throws", ["paste:hello there", "enter"]]] as const)(
+    "a send that accepts an unreadable pane, when %s after the paste", async (_seen, fails, calls) => {
+      const s = seat();
+      s.at.pasted = () => { s.state.dialog = CLAUDE_DIALOGS.bash339!; };
+      if (fails) failReadsAfterPaste(s, Infinity, fails);
+      const result = await send(s, "hello there", { allowUnknownWhileIdle: true, waitForIdleMs: 1_000 });
+      expect(s.calls.slice(0, 2)).toEqual(calls);
+      if (!fails) expect(result).toMatchObject({ ok: false, sent: true, reason: "prompt_opened_before_enter" });
+    });
 
   it("Codex: a message that quotes a whole approval is submitted: it's in the input box, not an open prompt", async () => {
     const s = seat({ runtime: "codex" });
@@ -455,7 +519,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const capture = vi.mocked(s.tmux.capturePaneContent);
     const original = capture.getMockImplementation()!;
     capture.mockImplementation(async (...args) => {
-      if (s.state.pastes > 0 && view === "unreadable") throw new Error("capture unavailable after paste");
+      if (view === "unreadable" && s.calls.includes("enter")) throw new Error("capture unavailable after Enter");
       const pane = await original(...args);
       return s.state.pastes > 0
         ? pane.replace(CODEX_0171_STATUS, CODEX_0171_STATUS + "\n  third status row\n  fourth status row")

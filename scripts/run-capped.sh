@@ -7,7 +7,8 @@
 # 137 with a "MEMORY CAP HIT" line when the cap killed one of its processes: that is a leak to find, not a test to rerun.
 # When the command ends, or this script gets HUP, INT or TERM, whatever still runs in the scope is stopped too.
 # Without systemd user scopes it warns and caps each Node process's heap instead (NODE_OPTIONS=--max-old-space-size),
-# which does not bound the total. With --require-hard-cap before <max>, it refuses instead (exit 2).
+# which does not bound the total, and stops nothing the command leaves running. With --require-hard-cap before <max>, it
+# refuses instead (exit 2).
 # While a gate runs it doesn't start the command (exit 3), or only warns when that names a few test files
 # (scripts/beside-gate.mjs). OPENRIG_BESIDE_GATE=1 starts it anyway.
 # OPENRIG_RUN_CAPPED_CPUS=<cores> also holds the command to that many CPU cores (scripts/slow-suites.sh).
@@ -46,11 +47,11 @@ node "$(dirname "$0")/beside-gate.mjs" run-capped "$@"
 # What runs inside has been let through, so a run it starts in turn isn't asked again.
 export OPENRIG_BESIDE_GATE=1
 
-# Some daemon tests load the built daemon. Without a build they fail with ENOENT on dist and don't say why.
+# Daemon and CLI tests load the built daemon. Without a build none of them starts, and the error doesn't say why.
 case " $* " in *vitest*)
   for daemon in packages/daemon ../daemon; do
     if [ -d "$daemon" ] && [ ! -d "$daemon/dist" ]; then
-      echo "run-capped: packages/daemon/dist is missing, so tests that load the built daemon will fail. Build first:" >&2
+      echo "run-capped: packages/daemon/dist is missing, so daemon and CLI tests will fail. Build first:" >&2
       echo "run-capped:   npm run build -w packages/work-rules && npm run build -w packages/daemon" >&2
     fi
   done ;;
@@ -81,7 +82,7 @@ fi
 
 if [ -n "$require_hard_cap" ]; then
   echo "run-capped: REFUSING to run without the hard $max memory cap: no systemd user scope here ($why)." >&2
-  echo "run-capped: a leak could take the machine down. To run a gate anyway: OPENRIG_GATE_ALLOW_SOFT_CAP=1" >&2
+  echo "run-capped: a leak could take the machine down." >&2
   exit 2
 fi
 

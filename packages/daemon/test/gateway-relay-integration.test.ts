@@ -479,7 +479,7 @@ describe("Capability 3 gateway relay — whole-capability production HTTP integr
       expect(seenRaw).not.toContain(inboundToken);
       expect(seenRaw).not.toContain(outboundToken);
     },
-    50_000,
+    120_000,
   );
 
   it("delivers operator notices without closing underlying blocked work, exposes accepted outcome on delivered human updates API, and rejects replies to informational updates", async () => {

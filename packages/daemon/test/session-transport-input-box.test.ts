@@ -353,9 +353,6 @@ describe("SessionTransport with transport.verify_input_box", () => {
       { prePaste: idle, afterPaste: editLine(claude("staged-short.raw"), (line) => line.includes("bypass permissions on"), "  some new footer"),
         afterEnter: claude("after-enter-0.4s.J") },
       null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
-    ["T31 Claude picker appears after the paste", "claude-code", texts.short,
-      { prePaste: idle, afterPaste: picker.picker160!, afterEnter: claude("after-enter-0.4s.J") },
-      null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
     ["T32 Codex footer that is not a status line", "codex", texts.short,
       { prePaste: codex("idle"), afterPaste: codexUpdate, afterEnter: codex("after-enter-0.4s.J") },
       null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
@@ -794,8 +791,6 @@ describe("SessionTransport with transport.verify_input_box", () => {
     const frames = { prePaste: idle, afterPaste: claude("submit-staged.J"), afterEnter: claude("after-enter-0.4s.J") };
 
     it.each([
-      ["T22 the pre-Enter capture returns null", { ...frames, afterPaste: null }, {}, { before: "unavailable", after: "empty", sameProcess: true }],
-      ["T23 the pre-Enter capture throws", { ...frames, afterPaste: new Error("capture failed") }, {}, { before: "unavailable", after: "empty", sameProcess: true }],
       ["T26 the post capture returns null", { ...frames, afterEnter: null }, {}, { before: "exact", after: "unavailable", sameProcess: true }],
       ["T33 the pane process changed", frames, { afterPaste: 4242, afterEnter: 4343 }, { before: "exact", after: "empty", sameProcess: false }],
       ["T34 the pane process is unknown", frames, { afterPaste: null, afterEnter: null }, { before: "exact", after: "empty", sameProcess: false }],
@@ -806,6 +801,26 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(result).toMatchObject({ ok: true, verified: false, outcome: "rendered-unconfirmed" });
     });
 
+    it.each([["T22", "returns null", null], ["T22", "returns a blank screen", "\n\n"], ["T23", "throws", new Error("capture failed")]] as const)(
+      "%s the pre-Enter capture %s once and the next one succeeds: unconfirmed, Enter once", async (_id, _how, first) => {
+        seedCanonicalRig("claude-code");
+        let reads = 0;
+        const script: Script = { frames: { ...frames, afterPaste: first }, onAfterPasteCapture: () => { if (++reads === 2) script.frames = frames; } };
+        const { result, log } = await run(script, texts.submit, true);
+        expectOnePasteOneEnter(result, log);
+        expect(reads).toBe(2);
+        expect(result).toMatchObject({ ok: true, verified: false, outcome: "rendered-unconfirmed" });
+      });
+
+    it.each([["T22", "returns null", null], ["T22", "returns a blank screen", "\n\n"], ["T23", "throws", new Error("capture failed")]] as const)(
+      "%s the pre-Enter capture %s each time: a prompt could be there, so no Enter, and the send says so", async (_id, _how, afterPaste) => {
+        seedCanonicalRig("claude-code");
+        const { result, log } = await run({ frames: { ...frames, afterPaste } }, texts.submit, true);
+        expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "screen_unread_before_enter" });
+        expect(log.filter((call) => call === "sendText")).toHaveLength(1);
+        expect(log.some((call) => call.startsWith("sendKeys"))).toBe(false);
+      });
+
     it("T27 the post capture throws: the existing catch branch, with the before reading kept", async () => {
       seedCanonicalRig("claude-code");
       const { result, log } = await run({ frames: { ...frames, afterEnter: new Error("capture failed") } }, texts.submit, true);
@@ -813,13 +828,24 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(result).toMatchObject({ verified: false, outcome: "rendered-unconfirmed" });
     });
 
-    it.each([
-      ["T24 the pre-Enter capture never settles", { frames: { ...frames, afterPaste: "never" } } as Script],
-      ["T25 the pre-Enter pid read never settles", { frames, pids: { afterPaste: "never" } } as Script],
-    ])("%s: Enter waits at most 500 ms, then goes once; the late read is ignored", async (_id, script) => {
+    it("T24 the pre-Enter capture never settles: after 3 s in all the send ends without Enter", async () => {
       vi.useFakeTimers();
       seedCanonicalRig("claude-code");
-      const { tmux, log } = phasedTmux(script);
+      const { tmux, log } = phasedTmux({ frames: { ...frames, afterPaste: "never" } });
+      let settled = false;
+      const pending = transport(tmux, true).send(SESSION, texts.submit, { verify: true }).finally(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ ok: false, sent: true, reason: "screen_unread_before_enter" });
+      expect(log).toContain("sendText");
+      expect(log.some((call) => call.startsWith("sendKeys"))).toBe(false);
+    });
+
+    it("T25 the pre-Enter pid read never settles: Enter waits at most 500 ms, then goes once; the late read is ignored", async () => {
+      vi.useFakeTimers();
+      seedCanonicalRig("claude-code");
+      const { tmux, log } = phasedTmux({ frames, pids: { afterPaste: "never" } });
       const pending = transport(tmux, true).send(SESSION, texts.submit, { verify: true });
       await vi.advanceTimersByTimeAsync(499);
       expect(log).toContain("sendText");
@@ -872,6 +898,16 @@ describe("SessionTransport with transport.verify_input_box", () => {
     });
   });
 
+  it.each([true, false])("T31 Claude: a picker appears after the paste, so Enter would answer it: no Enter (setting on: %s)", async (setting) => {
+    seedCanonicalRig("claude-code");
+    const { result, log } = await run({
+      frames: { prePaste: idle, afterPaste: picker.picker160!, afterEnter: claude("after-enter-0.4s.J") },
+    }, texts.short, setting);
+    expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "prompt_opened_before_enter" });
+    expect(log.filter((call) => call === "sendText")).toHaveLength(1);
+    expect(log.some((call) => call.startsWith("sendKeys"))).toBe(false);
+  });
+
   describe("scope", () => {
     const claudeFrames = { prePaste: idle, afterPaste: claude("submit-staged.J"), afterEnter: claude("after-enter-0.4s.J") };
 
@@ -891,13 +927,13 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(result).toEqual(withoutDep.result);
     });
 
-    it("T39 without --verify: the setting is never read, no extra calls, no inputBox", async () => {
+    it("T39 without --verify: the setting is never read, no inputBox, and only the one look for a prompt before Enter", async () => {
       seedCanonicalRig("claude-code");
       const setting = vi.fn(() => true);
       const { tmux, log } = phasedTmux({ frames: claudeFrames });
       const result = await transport(tmux, setting).send(SESSION, texts.submit);
       expect(setting).not.toHaveBeenCalled();
-      expect(log.some((call) => call.startsWith("pid:") || call.startsWith("capture:afterPaste"))).toBe(false);
+      expect(log.filter((call) => call.startsWith("pid:") || call.startsWith("capture:afterPaste"))).toEqual(["capture:afterPaste:50"]);
       expect(result.ok).toBe(true);
     });
 
@@ -1172,9 +1208,9 @@ describe("transport.verify_input_box production wiring", () => {
       const enter = commands.findIndex((command) => command.includes("send-keys") && command.includes("Enter"));
       const between = commands.slice(paste + 1, enter);
       if (setting === "0") {
-        // Off: today's transcript verdict, no box read, no pid read, no new stage.
+        // Off: today's transcript verdict, no box read and no pid read, only the look for a prompt before Enter.
         expect(result).toMatchObject({ verified: true, outcome: "delivered" });
-        expect(between.filter((command) => !command.includes("list-panes"))).toEqual([]);
+        expect(between.filter((command) => !command.includes("list-panes"))).toEqual([expect.stringMatching(/capture-pane -p -t \S+ -S -50$/)]);
         // After Enter: one look at the box (#14; this seat's hooks don't report, so it's the only look and no report is
         // waited for), then the existing post capture (the existing Claude recipient check reads the pid before the paste).
         expect(commands.slice(enter + 1).map((command) => command.includes("capture-pane") ? "capture" : command.includes("#{pane_pid}") ? "pid" : "other"))
@@ -1182,6 +1218,7 @@ describe("transport.verify_input_box production wiring", () => {
         expect(timer.records.map((record) => record.site)).toEqual([
           "session_transport.pre_capture",
           "session_transport.send_text",
+          "session_transport.pre_submit_capture",
           "session_transport.submit",
           "session_transport.submit_confirm_capture",
           "session_transport.post_capture",

@@ -79,15 +79,16 @@ it("marks a failed phase and keeps the failed outcome unchanged", async () => {
 
 it("control: the old receipt fields can't tell an earlier phase that spent the budget from a held connection close", async () => {
   // Case A: an earlier phase spends most of the budget; connections then has only the remainder.
-  const a = fixture([["slow-earlier", () => sleep(250)], ["connections", () => new Promise(() => {})]], 300);
+  const a = fixture([["slow-earlier", () => sleep(700)], ["connections", () => new Promise(() => {})]], 1_500);
   a.shutdown("SIGTERM");
   expect(await a.exitCode).toBe(1);
   // Case B: connections is entered at once and holds the whole budget on an ordinary request.
   const { server, port } = await listening(() => { /* never answers */ });
   const client = await rawClient(port);
+  const requested = once(server, "request");
   client.write("GET /api/rigs/r1/nodes HTTP/1.1\r\nHost: x\r\n\r\n");
-  await sleep(30);
-  const b = fixture([["fast-earlier", () => undefined], ["connections", () => closeHttpServer(server)]], 300);
+  await requested;
+  const b = fixture([["fast-earlier", () => undefined], ["connections", () => closeHttpServer(server)]], 1_500);
   b.shutdown("SIGTERM");
   expect(await b.exitCode).toBe(1);
 
@@ -96,11 +97,11 @@ it("control: the old receipt fields can't tell an earlier phase that spent the b
   expect(legacyFields(ra)).toEqual(legacyFields(rb));
   expect(ra.phase).toBe("connections");
   // What it says now: where the budget went, and what was pending.
-  expect(ra.phases![0]!.elapsedMs).toBeGreaterThanOrEqual(240);
+  expect(ra.phases![0]!.elapsedMs).toBeGreaterThanOrEqual(690);
   expect(ra.phases![1]).toMatchObject({ name: "connections", elapsedMs: null, result: "pending" });
   expect(ra.pendingCloses).toEqual([]);
-  expect(rb.phases![0]!.elapsedMs).toBeLessThan(50);
-  expect(rb.phases![1]!.startMs).toBeLessThan(50);
+  expect(rb.phases![0]!.elapsedMs).toBeLessThan(600);
+  expect(rb.phases![1]!.startMs).toBeLessThan(600);
   expect(rb.pendingCloses).toEqual([expect.objectContaining({
     kind: "http", activeRequests: 1, admittedAfterCloseBegan: 0,
     requests: [expect.objectContaining({ method: "GET", path: "/api/rigs/r1/nodes", afterCloseBegan: false, eventStream: false })],

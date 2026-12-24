@@ -24,13 +24,18 @@ if (args[0] === "--version") console.log("1.0.0 (${commit})");
 else if (command === "daemon start") {
   const copy = at("plugins/openrig-core");
   if (!fs.existsSync(copy)) fs.cpSync(path.join(root, "daemon/assets/plugins/openrig-core"), copy, { recursive: true });
-  const child = spawn(process.execPath, [path.join(root, "daemon/dist/index.js")], { detached: true, stdio: "ignore" });
-  fs.writeFileSync(at("pid"), String(child.pid));
-  child.unref();
+  const child = spawn(process.execPath, [path.join(root, "daemon/dist/index.js")], { detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  child.once("exit", () => { console.error("the daemon exited"); process.exit(1); });
+  child.once("message", () => {
+    fs.writeFileSync(at("daemon.json"), JSON.stringify({ pid: child.pid }));
+    console.log("Daemon started on port " + process.env.OPENRIG_PORT + " (pid " + child.pid + ")");
+    process.exit(0);
+  });
 } else if (command === "daemon stop") {
-  const pid = Number(fs.readFileSync(at("pid"), "utf8"));
+  if (!fs.existsSync(at("daemon.json"))) return console.log("No daemon target recorded");
+  const { pid } = JSON.parse(fs.readFileSync(at("daemon.json"), "utf8"));
   process.kill(pid);
-  const wait = setInterval(() => { if (!alive(pid)) { clearInterval(wait); console.log("Daemon stopped"); } }, 20);
+  const wait = setInterval(() => { if (!alive(pid)) { clearInterval(wait); fs.rmSync(at("daemon.json")); console.log("Daemon stopped"); } }, 20);
 } else if (args[0] === "up" && ${Boolean(upHangs)}) { fs.writeFileSync(at("up-hangs"), ""); setInterval(() => {}, 1000); }
 else if (args[0] === "up") execFileSync("tmux", ["new-session", "-d", "-s", "dev-worker@scn-baton", "sleep 600"]);
 else if (args[0] === "ps") console.log(JSON.stringify([{ canonicalSessionName: "dev-worker@scn-baton" }]));
@@ -49,10 +54,11 @@ function pack(root, commit, options) {
   const plugin = join(dir, "daemon", "assets", "plugins", "openrig-core");
   mkdirSync(join(dir, "dist"), { recursive: true });
   mkdirSync(join(dir, "daemon", "dist"), { recursive: true });
-  mkdirSync(plugin, { recursive: true });
+  mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "1.0.0", bin: { rig: "dist/rig.cjs" } }));
   writeFileSync(join(dir, "dist", "rig.cjs"), standInRig(commit, options), { mode: 0o755 });
-  writeFileSync(join(dir, "daemon", "dist", "index.js"), "setInterval(() => {}, 1000);\n");
+  writeFileSync(join(dir, "daemon", "dist", "index.js"), "process.send('up'); process.disconnect(); setInterval(() => {}, 1000);\n");
+  writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "openrig-core" }));
   writeFileSync(join(plugin, "made-by"), commit);
   const packed = spawnSync("npm", ["pack", "--pack-destination", dir], { cwd: dir, encoding: "utf8" });
   assert.equal(packed.status, 0, packed.stderr);
@@ -80,7 +86,7 @@ function drill(t, oldBuild) {
 test("goes to the new build and back, and leaves nothing behind", linuxOnly, (t) => {
   const result = drill(t);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /DRILL PASSED: aaaaaaaa to bbbbbbbb and back/);
+  assert.match(result.stdout, /DRILL PASSED: aaaaaaaa to bbbbbbbb and back, also when bbbbbbbb doesn't start/);
   assert.deepEqual(result.left, []);
 });
 
@@ -104,7 +110,7 @@ for (const signal of ["SIGTERM", "SIGHUP"]) {
       assert.equal(child.exitCode, null, stderr);
       await sleep(20);
     }
-    const daemon = Number(readFileSync(inHome("pid"), "utf8"));
+    const daemon = JSON.parse(readFileSync(inHome("daemon.json"), "utf8")).pid;
     t.after(() => { try { process.kill(daemon, "SIGKILL"); } catch { /* already gone */ } });
 
     child.kill(signal);

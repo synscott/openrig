@@ -5,13 +5,14 @@
 //
 // Run it from a checkout with its packages installed (npm ci). It takes the steps of fork/runbooks/upgrade-0.8.4.md, with
 // scripts/switch-build.mjs, and checks at each build that `rig` is that build, every queue row written so far can be read,
-// the stand-in seat kept its process, and OpenRig's plugin copy is that build's. It stops at the first check that fails.
+// the stand-in seat kept its process, and OpenRig's plugin and skill copies are that build's. It then goes to a new build whose
+// daemon can't start, made by breaking the private copy, and back. It stops at the first check that fails.
 // Exit 0 passed, 1 failed or stopped. Ctrl-C, TERM or a closed terminal ends the command that runs, and the private daemon
 // is still stopped. Not covered: the backup and its restore (scripts/restore-test.mjs), real Claude and Codex
-// seats, Codex's own plugin copy, the skill copies, and the installed fleet, which it never touches.
+// seats, Codex's own plugin copy, and the installed fleet, which it never touches.
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, renameSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,7 +63,7 @@ async function run(command, args, { timeout = 180_000, mustFinish = false } = {}
   }
 }
 const rig = (...args) => run(join(live, "bin", "rig"), args);
-const switchBuild = (...args) => run(process.execPath, [join(REPO, "scripts", "switch-build.mjs"), ...args, "--prefix", live, "--standby", standby], { timeout: 600_000 });
+const switchBuild = (args, options) => run(process.execPath, [join(REPO, "scripts", "switch-build.mjs"), ...args, "--prefix", live, "--standby", standby], { timeout: 600_000, ...options });
 const buildIn = async (prefix) => {
   const text = await run(join(prefix, "bin", "rig"), ["--version"]);
   const { commit, dirty } = parseRigVersion(text);
@@ -80,11 +81,11 @@ async function migrations() {
 }
 
 const plugin = join(scaffold.openrigHome, "plugins", "openrig-core");
-const keptPlugin = (commit) => join(scaffold.root, "copies", commit);
-/** With the daemon stopped: move this build's plugin copy aside, as the runbook does. */
-function setPluginAside(commit) {
-  mkdirSync(dirname(keptPlugin(commit)), { recursive: true });
-  renameSync(plugin, keptPlugin(commit));
+const savedEnv = join(scaffold.root, "daemon-env.bin");
+/** Keeps the running daemon's environment, as the runbook does before a stop. */
+function saveEnvironment() {
+  const { pid: daemonPid } = JSON.parse(readFileSync(join(scaffold.openrigHome, "daemon.json"), "utf8"));
+  writeFileSync(savedEnv, readFileSync(`/proc/${daemonPid}/environ`), { mode: 0o600 });
 }
 
 const daemon = (...args) => run(join(live, "bin", "rig"), ["daemon", ...args], { mustFinish: true });
@@ -96,6 +97,13 @@ async function start() {
 async function stop() {
   await daemon("stop");
   started = false;
+}
+
+/** The switch, the move of the copies and the start, in one command. It includes a start, so it's never cut off. */
+async function switchAndStart(commit) {
+  stopped.signal.throwIfAborted();
+  started = true;
+  await switchBuild(["switch", commit, "--start", savedEnv, "--keep", "OPENRIG_HOME,OPENRIG_PORT,OPENRIG_NO_KERNEL"], { mustFinish: true });
 }
 
 const rows = [];
@@ -136,22 +144,28 @@ try {
   pid = await seatPid();
   await check(old);
 
-  await switchBuild("prepare", tarballs[1]);
+  await switchBuild(["prepare", tarballs[1]]);
   const next = await buildIn(standby);
   if (next === old) throw new Error(`Both tarballs are build ${old}.`);
+  saveEnvironment();
   await stop();
-  await switchBuild("switch", next);
-  setPluginAside(old);
-  await start();
+  await switchAndStart(next);
   await check(next);
 
+  saveEnvironment();
   await stop();
-  await switchBuild("switch", old);
-  setPluginAside(next);
-  renameSync(keptPlugin(old), plugin);
-  await start();
+  await switchAndStart(old);
   await check(old);
-  console.log(`DRILL PASSED: ${old} to ${next} and back`);
+
+  // The new build doesn't start: the only saved environment is the one from before the switch.
+  writeFileSync(join(standby, "lib", "node_modules", "@openrig", "cli", "daemon", "dist", "index.js"), "process.exit(1);\n");
+  saveEnvironment();
+  await stop();
+  const failure = await switchAndStart(next).then(() => null, (error) => error);
+  if (!/didn't start/.test(failure?.message)) throw new Error(`A daemon that can't start gave: ${failure?.message ?? "a successful switch"}`);
+  await switchAndStart(old);
+  await check(old);
+  console.log(`DRILL PASSED: ${old} to ${next} and back, also when ${next} doesn't start`);
 } catch (error) {
   console.error(`DRILL FAILED: ${error.message}`);
   process.exitCode = 1;

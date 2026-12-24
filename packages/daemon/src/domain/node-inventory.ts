@@ -1826,7 +1826,8 @@ const NEEDS_INPUT_RUNGS: readonly EvidenceRungId[] = ["needs-input-chrome", "lif
  *   - a fresh Claude authentication or billing failure (`providerFailureNeedsAttention`, #3571). It keeps the
  *     hook's `unknown` state, so it is never a `needs_input` request and an arbitrated clear doesn't cancel it.
  *   - a held seat, except an unlaunched hold with no assigned work and no recorded
- *     launch or restore result (`isUnlaunchedHeldWithoutWork`)
+ *     launch or restore result (`isUnlaunchedHeldWithoutWork`), and except a seat someone stopped on purpose or one on
+ *     standby: launching other seats holds every seat that isn't running, and that adds nothing to a stop
  *   - a recorded startup error (`latestError` present)
  *   - an occupant a handover started without a required startup file (`startedWithoutRequired`, #2456)
  */
@@ -1841,7 +1842,8 @@ export function seatNeedsAttention(
     || entry.startupStatus === "failed"
     || (arbitratedNeedsInput ?? activity?.state === "needs_input")
     || providerFailureNeedsAttention(activity, entry.runtime)
-    || (entry.heldReason != null && !isUnlaunchedHeldWithoutWork(entry, assignedWorkCount))
+    || (entry.heldReason != null && !entry.intentionallyStopped && !entry.standbyStopped
+      && !isUnlaunchedHeldWithoutWork(entry, assignedWorkCount))
     || entry.latestError != null
     || (entry.startedWithoutRequired?.length ?? 0) > 0;
 }

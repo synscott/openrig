@@ -59,6 +59,24 @@ describe("TmuxAdapter.listSessionClientTerminals", () => {
   });
 });
 
+describe("TmuxAdapter.lastTerminalActivity", () => {
+  const activity = (clients: string, session: string) => adapterFor(mockExec({ "list-clients": { stdout: clients },
+    "display-message": { stdout: session } })).lastTerminalActivity("op@kernel");
+
+  it("is the session's own time when the client that used it has detached, or another idle client is still there", async () => {
+    expect(await activity("", "1790000300\n")).toBe(1790000300000);
+    expect(await activity("0|1790000100\n", "1790000300\n")).toBe(1790000300000);
+  });
+
+  it("is a client's time when that is later", async () => {
+    expect(await activity("0|1790000400\n", "1790000300\n")).toBe(1790000400000);
+  });
+
+  it("throws when either time can't be read, so the caller holds", async () => {
+    for (const [clients, session] of [["", ""], ["", "abc\n"], ["0|abc\n", "1790000300\n"]] as const) await expect(activity(clients, session)).rejects.toThrow();
+  });
+});
+
 describe("TmuxAdapter.lastClientActivity (#3076)", () => {
   const activity = (stdout: string) => adapterFor(mockExec({ "list-clients": { stdout } })).lastClientActivity("op@kernel");
 

@@ -205,10 +205,12 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     // moved clock, or regular tries that outlast a short interval). It's told unless its seat was stopped on purpose.
     if (selected.length === 1) {
       const entry = entries[0], read0 = entry ? read(selected[0]!.id) : undefined;
-      if (entry?.deliveryState === "failed" && read0?.dueAt && !read0.ended && read0.owedUntil && Date.parse(read0.owedUntil) <= now().getTime()) {
+      // Pending: a try that typed nothing was given back (an abandoned claim, a changed recipient).
+      if ((entry?.deliveryState === "failed" || entry?.deliveryState === "pending") && read0?.dueAt && !read0.ended && read0.owedUntil && Date.parse(read0.owedUntil) <= now().getTime()) {
         const receipt = { ...read0, missed: read0.missed || !stoppedOnPurpose(entry.destinationSession) };
         const nextAction = `Inspect outbox ${entry.outboxId}: this scheduled duty wasn't delivered before ${receipt.owedUntil}, when its next regular occurrence is due, so this occurrence was missed. Nothing was typed into the seat.`;
         const accounting = dutyAccounting(selected[0]!.occurrenceId, receipt, "missed", now().toISOString());
+        outbox.markFailed(entry.outboxId); // a pending one; a failed one stays as it is
         save(entry.outboxId, { ...receipt, ended: true, nextAction, ...(accounting.missedDuty ? { notice: accounting.missedDuty } : {}) });
         return { status: "failed", occurrenceTracked: true, targetSession: entry.destinationSession, outboxIds: [entry.outboxId],
           error: receipt.error ?? "service day ended", occurrenceComplete: true, nextAction, ...accounting };

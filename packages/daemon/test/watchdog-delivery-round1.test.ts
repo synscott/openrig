@@ -361,7 +361,7 @@ it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
 
 it.each([[false, "may have typed"], [true, "may have typed"], [false, "was an older version"], [true, "was an older version"]] as const)(
   "a claimed wake stays uncertain and isn't sent again when the stopped daemon could have sent it (digest=%s, it %s)", async (digest, why) => {
-  const { next, send, rows, states } = await stoppedDuringSend(digest, false, opts => { if (why === "may have typed") opts!.beforeWrite!(); });
+  const { next, send, rows, states } = await stoppedDuringSend(digest, false, opts => { if (why === "may have typed") opts!.beforeOwnText!(); });
   // An older version's claim carries no mark either way.
   if (why === "was an older version") next.db.prepare("UPDATE outbox_entries SET guard_delivery=json_remove(guard_delivery,'$.watchdog.unsent')").run();
   reconcileAbandonedWatchdogClaims(next.outbox);
@@ -369,6 +369,24 @@ it.each([[false, "may have typed"], [true, "may have typed"], [false, "was an ol
   await next.scheduler.runTickNow();
   expect(send).not.toHaveBeenCalled();
   for (const row of rows) expect(next.repo.getParkWakeStatus(row.qitemId)).toMatchObject({ phase: "fired", deliveryStatus: "failed", live: false });
+});
+
+it.each([["before its next one is due", 1800, 1], ["after its next one is due", 3600, 0]] as const)(
+  "a scheduled reminder the stopped daemon had claimed but not typed, when the next daemon starts %s", async (_when, seconds, sends) => {
+  let image: Buffer | undefined;
+  const f = fixture(async () => { image = f.db.serialize(); return delivered; });
+  const job = f.reminder();
+  later(3600); await f.scheduler.runTickNow();
+  const send = vi.fn(async () => delivered), next = fixture(send, image!);
+  const [claimed] = next.outbox.listForSender("watchdog@system");
+  reconcileAbandonedWatchdogClaims(next.outbox);
+  later(seconds); await next.scheduler.runTickNow();
+  expect(send).toHaveBeenCalledTimes(sends);
+  expect(next.outbox.getById(claimed!.outboxId)?.deliveryState).toBe(sends ? "delivered" : "failed");
+  expect(next.history.listForJob(job.jobId)[0]).toMatchObject({ deliveryStatus: sends ? "ok" : "failed" });
+  // Either way the schedule goes on.
+  later(3600); await next.scheduler.runTickNow();
+  expect(send).toHaveBeenCalledTimes(sends + 1);
 });
 
 it("a claimed reminder that may have become a queue row stays uncertain: its next pass looks for that row", async () => {

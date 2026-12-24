@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { RunnerChannelError } from "../src/domain/runner-channel.js";
 import { Hono } from "hono";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +17,8 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
+import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { reconcileAbandonedWatchdogClaims } from "../src/domain/watchdog-delivery-receipts.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { DeliveryGuardError, SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
@@ -49,7 +52,7 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
       INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('ga','a',1,'g1','fresh'),('gb','b',1,'g2','fresh');`);
   }
   const hooks: { load?: () => void | Promise<void>; paste?: () => void | Promise<void>; sleep?: (ms: number) => void | Promise<void>;
-    settle?: (ms: number) => void | Promise<void>; clients?: () => string } = {};
+    settle?: (ms: number) => void | Promise<void>; clients?: () => string; sessionActivity?: () => string } = {};
   // The guard's own waits (its re-reads) go to `settle`, kept apart from the transport's `sleep`; none is real time.
   const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name), async ms => { await hooks.settle?.(ms); });
   guard.recoverActivation();
@@ -63,6 +66,8 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
     ? `${body}\n` : `${body.split("\n").map((row, i) => (i ? "  " : opts.draftDelivery && opts.runtime === "codex" ? "› " : "❯ ") + row).join("\n")}\n`;
   const tmux = new TmuxAdapter(async command => {
     if (command.includes("list-clients")) return hooks.clients?.() ?? "";
+    // The session's own last use, which outlives the client that made it. By default nobody used it since the test began.
+    if (command.includes("#{session_activity}")) return hooks.sessionActivity?.() ?? "1\n";
     if (command.includes("load-buffer")) await hooks.load?.();
     const node = command.includes("%2") ? "b" : "a";
     if (command.includes("paste-buffer")) {
@@ -471,7 +476,7 @@ describe("current draft-aware delivery through the real transport", () => {
   });
 
   // #4084: the managed compaction requests are long. Claude Code collapses a long one-line paste to a count-less label,
-  // which #3462 holds when it is first drawn at submit; a multi-line request draws the counted label that #1871 accepts.
+  // which is held when it is first drawn at submit after client activity; a multi-line request draws the counted label that #1871 accepts.
   it("submits a managed restore request whose collapsed label is drawn late", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = buildPostCompactRestorePrompt({ sessionName: "worker@test", openrigHome: "/tmp/openrig-home" });
@@ -771,10 +776,67 @@ describe("current draft-aware delivery through the real transport", () => {
     // A person attached directly replaces the paste, or types through OpenRig.
     if (condition === "a different label") f.bodies.a = other;
     if (condition === "human input") await f.guard.humanInput("worker@test", async () => {});
+    // Someone at the terminal was active since the paste, so the label could be theirs.
+    if (condition === "an unrecorded label") f.hooks.clients = () => `0|${Math.floor(Date.now() / 1000)}\n`;
     expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
     expect(f.submissions).toEqual([]);
     expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
     expect(f.bodies.a).toBe(condition === "a different label" ? other : text);
+  });
+
+  // The paste got no Enter because the input couldn't be read, or showed something else, when it was looked at.
+  it.each([["couldn't be read", "draft_input_unknown"], ["showed something else", "draft_input_changed"]])(
+    "submits its own leftover before the next wake when its label is first seen then and no terminal client was active (the input %s)", async (_seen, reason) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = "first line\nsecond line\nlast line";
+      let settled = false;
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => {
+        if (f.bodies.a !== text || settled) return frame(f.bodies.a === text ? "[Pasted text #1 +2 lines]" : f.bodies.a ?? "");
+        return reason === "draft_input_unknown" ? redrawing() : frame("first li");
+      });
+      expect(await f.send("stranded-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason });
+      expect(f.submissions).toEqual([]);
+      settled = true;
+      expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ ok: true, sent: true });
+      expect(f.submissions).toEqual([text, "next work"]);
+      expect(f.bodies.a).toBe("");
+    });
+
+  // Someone cleared our paste, pasted two long lines of their own, left them as a draft and closed the terminal: no client
+  // is left to ask, and the label fits our paste. tmux's session time still says someone was there.
+  it.each([["was used and left", () => `${Math.floor(Date.now() / 1000)}\n`], ["can't say when it was used", () => "\n"]])(
+    "holds a fitting label first seen by the next wake when the terminal %s since the paste", async (_case, sessionActivity) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = "header\nour reminder", theirs = "their first line\ntheir second line";
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => f.bodies.a === text ? redrawing()
+        : frame(f.bodies.a === theirs ? "[Pasted text #2 +1 line]" : f.bodies.a ?? ""));
+      expect(await f.send("stranded-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+      f.bodies.a = theirs;
+      f.hooks.clients = () => ""; // nobody attached any more
+      f.hooks.sessionActivity = sessionActivity;
+      expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ sent: false, reason: "draft_input_busy" });
+      expect(f.submissions).toEqual([]);
+      expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
+      expect(f.bodies.a).toBe(theirs);
+    });
+
+  it("doesn't take a later paste for an earlier leftover that is gone", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const first = "first line\nsecond line", second = "other first\nother second";
+    let readable = false;
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () =>
+      f.bodies.a === first || f.bodies.a === second ? readable ? frame("[Pasted text #1 +1 line]") : redrawing() : frame(f.bodies.a ?? ""));
+    expect(await f.send("stranded-paste", first, { verify: false })).toMatchObject({ sent: true, reason: "draft_input_unknown" });
+    f.bodies.a = ""; // cleared
+    // This one's paste asks for no automatic resubmit, as a send bound to one conversation does, so it stays for a person.
+    const sendText = f.tmux.sendText.bind(f.tmux);
+    vi.spyOn(f.tmux, "sendText").mockImplementationOnce((session, text, before, options) => sendText(session, text, before, { ...options, noAutomaticResubmit: true }));
+    expect(await f.send("no-resubmit", second, { verify: false })).toMatchObject({ sent: true, reason: "draft_input_unknown" });
+    expect(f.bodies.a).toBe(second);
+    readable = true;
+    expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ sent: false, reason: "draft_input_busy" });
+    expect(f.submissions).toEqual([]);
+    expect(f.bodies.a).toBe(second);
   });
 
   it("tries a current request after the person's draft clears, without replaying a saved prerequisite", async () => {
@@ -2633,6 +2695,23 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
     expect(f.submissions).toEqual([text]);
   });
 
+  // Between our paste and the guard's first look at it, a person clears it, pastes two lines of their own and closes the
+  // terminal. The label's line count fits ours; only tmux's session time says someone was there.
+  it.each([["was used and left", () => `${Math.floor(Date.now() / 1000)}\n`], ["can't say when it was used", () => "\n"]])(
+    "never takes a person's paste of the same line count for its own, at the first read or later, when the terminal %s", async (_case, sessionActivity) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = "header\nour reminder", theirs = "their first line\ntheir second line";
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => {
+        if (f.bodies.a === text) { f.bodies.a = theirs; f.hooks.sessionActivity = sessionActivity; }
+        return frame(f.bodies.a === theirs ? "[Pasted text #2 +1 line]" : f.bodies.a ?? "");
+      });
+      expect(await f.send("replaced", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+      expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ sent: false, reason: "draft_input_busy" });
+      expect(f.submissions).toEqual([]);
+      expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
+      expect(f.bodies.a).toBe(theirs);
+    });
+
   it("submits its own single-line paste collapsed to [Pasted text #1], with no line count", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = `reminder: ${"x".repeat(1190)}`;
@@ -2643,20 +2722,41 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
     expect(f.bodies.a).toBe("");
   });
 
-  // The label carries only its paste ID, so one drawn after notePasted's read could be a person's replacement single
-  // line: it is held, as on main, while a counted label drawn late is still recognized (the delayed-label test above).
-  it("holds a count-less label first drawn after notePasted's read, with no Enter", async () => {
+  // The scheduler puts a header line above every reminder, so a one-paragraph reminder over 800 characters is two lines.
+  // Claude Code 2.1.357 labels it `+1 line` (captured from a pane), without the plural.
+  it("submits a long watchdog reminder, a header and one paragraph, collapsed to [Pasted text #1 +1 line]", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
-    const text = `reminder: ${"x".repeat(1190)}`;
-    let readsAfterPaste = 0;
-    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () =>
-      frame(f.bodies.a === text ? (readsAfterPaste++ === 0 ? "" : "[Pasted text #1]") : f.bodies.a ?? ""));
-    const result = await f.send("late-count-less", text, { verify: false });
-    expect(result, JSON.stringify(result)).toMatchObject({ ok: false, sent: true, reason: "draft_input_changed" });
-    expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
-    expect(f.submissions).toEqual([]);
-    expect(f.bodies.a).toBe(text);
+    const text = `[OpenRig watchdog scheduler · policy: periodic-reminder · job: 01TEST]\n${"Check the usage. ".repeat(75).trim()}`;
+    collapsedUnder(f, text, "[Pasted text #1 +1 line]");
+    const result = await f.send("long-reminder", text, { verify: false });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, sent: true });
+    expect(f.submissions).toEqual([text]);
+    expect(f.bodies.a).toBe("");
   });
+
+  // The label carries only its paste ID, so one drawn after notePasted's read could be a person's replacement single
+  // line. Nobody can have pasted it at the terminal when no writable client was active since our paste.
+  it.each([["submits", false], ["holds", true]] as const)(
+    "%s a count-less label first drawn after notePasted's read (a terminal client was active since the paste: %s)", async (_result, active) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = `reminder: ${"x".repeat(1190)}`;
+      let readsAfterPaste = 0;
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => {
+        if (f.bodies.a !== text) return frame(f.bodies.a ?? "");
+        if (active) f.hooks.clients = () => `0|${Math.floor(Date.now() / 1000)}\n`;
+        return frame(readsAfterPaste++ === 0 ? "" : "[Pasted text #1]");
+      });
+      const result = await f.send("late-count-less", text, { verify: false });
+      if (!active) {
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true, sent: true });
+        expect(f.submissions).toEqual([text]);
+        return;
+      }
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+      expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
+      expect(f.submissions).toEqual([]);
+      expect(f.bodies.a).toBe(text);
+    });
 
   // A count-less label beside literal text is a person's single-line paste, not ours: our own single line collapses to the
   // bare label, and an inline paste draws no label. The text after it matching our head proves nothing, whether the
@@ -2772,7 +2872,7 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
     });
     const result = await f.send("active-client", reminder, { verify: false });
     expect(result, JSON.stringify(result)).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
-    expect(result.error).toContain("a terminal client was active since it was pasted");
+    expect(result.error).toContain("the terminal was used since it was pasted");
     // The hold says its own reason: the input was read, and the client activity is why it isn't taken as ours.
     expect(result).toMatchObject({ inputReadFailure: { check: "draft-aware", status: "text", confidence: null, reason: "client_activity_since_paste",
       timedOut: null, cursor: { present: true, valid: true, atEnd: true } } });
@@ -2834,6 +2934,26 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
 // A plain message held only for a draft in the input goes once the input is clear,
 // through the same guarded delivery, each message with its own outcome and in order. Only messages first held under this
 // behaviour qualify: older held messages, hold-mode messages and system senders' messages stay as they were.
+describe("a watchdog wake whose daemon stops during its send, through the real adapter", () => {
+  it.each([["loading the text", "pending"], ["reading the input box before the paste", "pending"], ["pasting", "indeterminate"]] as const)(
+    "stopped while %s, the wake reads %s to the next daemon", async (moment, state) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      let image: Buffer | undefined, loaded = false;
+      const at = (now: typeof moment) => { if (now === moment) image ??= f.db.serialize(); };
+      f.hooks.load = () => { at("loading the text"); loaded = true; };
+      const snapshot = vi.mocked(f.tmux.captureComposerSnapshot).getMockImplementation()!;
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async (...args) => { if (loaded) at("reading the input box before the paste"); return snapshot(...args); });
+      f.hooks.paste = () => { loaded = false; at("pasting"); };
+      const deliver = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox, now: () => new Date(), retryIntervalSeconds: 300, retryCap: 3 });
+      await deliver({ targetSession: "worker@test", message: "Check work" }, { jobId: "job", policy: "periodic-reminder", occurrenceId: "one" });
+      expect(f.submissions).toHaveLength(1);
+      const next = fixture(image!, { runtime: "claude-code" });
+      expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe("sending");
+      reconcileAbandonedWatchdogClaims(next.outbox);
+      expect(next.outbox.getById("watchdog-occurrence-one")?.deliveryState).toBe(state);
+    });
+});
+
 describe("plain messages held for a draft", () => {
   const held = (f: ReturnType<typeof fixture>, sender = "pm@test") => f.db.prepare(
     "SELECT outbox_id, delivery_state, tags FROM outbox_entries WHERE sender_session = ? ORDER BY ts_dispatched, rowid",
@@ -3610,7 +3730,8 @@ describe("draft-held order across routes and refusals", () => {
     // Past the quiet window, the next offer meets A's own paste refusal, which withdraws A; the same pass goes on to B.
     f.hooks.clients = () => `0|${nowSec() - 10}\n`;
     for (let i = 0; i < 4; i++) { clock += 4_500; await sweep(); }
-    expect(f.outbox.getById(idB)!.deliveryState).toBe("delivered");
+    // B went in once. This fixture's screen shows no Codex input box after Enter, so nothing confirms it: uncertain.
+    expect(f.outbox.getById(idB)!.deliveryState).toBe("indeterminate");
     expect(f.submissions.filter(s => s.includes("plain follow-up"))).toHaveLength(1);
     expect(f.outbox.getById(idA)!.deliveryState).toBe("retained"); expect(eligible(idA)).toBe(false);
     expect(f.submissions.some(s => s.includes("tab"))).toBe(false);
@@ -3744,6 +3865,17 @@ describe("draft-held queue wake offers: the terminal's quiet window, a paused of
     expect(announced()).toEqual(ids);
     await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");
     expect(announced()).toEqual(ids);
+  });
+
+  it("leaves a folded wake folded while another wake of its row is on its way", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    const [folded, newest] = [await heldWake(f), await heldWake(f)];
+    f.outbox.record({ outboxId: "wake-intent-blocker-1", senderSession: "sender@test", destinationSession: "worker@test", body: "unparked", auditPointer: folded });
+    expect(f.outbox.claimForDelivery("wake-intent-blocker-1")).toBe(true);
+    f.bodies.a = "";
+    await f.repo.retryDraftHeldWakesOnIdle("worker@test", "idle");
+    expect(f.submissions.filter(s => s.includes(folded!))).toEqual([]);
+    expect(f.submissions.filter(s => s.includes(newest!))).toHaveLength(1);
   });
 
   it("leaves a held wake that someone retired by hand retired", async () => {
@@ -3958,9 +4090,11 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
       loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
     repo.attachOutbox(f.outbox);
     f.bodies.a = "a person's draft";
-    let id = "plain-message";
+    let id: string;
     if (kind === "held message") {
-      expect(await f.transport.send("dev-impl@test", "the work", { deliveryId: id, actorSession: "pm@test", verify: true })).toMatchObject({ outcome: "retained" });
+      const sent = await f.transport.send("dev-impl@test", "the work", { actorSession: "pm@test", verify: true });
+      expect(sent.outcome).toBe("retained");
+      id = sent.outboxIds![0]!;
     } else {
       id = "wake-intent-" + (await repo.create({ sourceSession: "pm@test", destinationSession: "dev-impl@test", body: "the work" })).qitemId;
       await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe(kind === "held wake" ? "retained" : "failed"));
@@ -4016,15 +4150,20 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
   });
 
   // The daemon stops while a retry holds its claim: the image of the database is what the next daemon starts from.
-  const stoppedDuring = async (t: Awaited<ReturnType<typeof refusedOnce>>, at: "waiting to be typed" | "being typed", by: "offer" | "clear pass") => {
-    let image: Buffer | undefined;
-    const send = t.f.transport.send.bind(t.f.transport);
-    vi.spyOn(t.f.transport, "send").mockImplementationOnce(async (session, text, opts) => {
-      if (at === "being typed") opts?.beforeWrite?.();
-      image = t.f.db.serialize();
-      return send(session, text, opts);
-    });
+  type Moment = "waiting for the seat" | "loading the text" | "reading the input box before the paste" | "pasting";
+  const stoppedDuring = async (t: Awaited<ReturnType<typeof refusedOnce>>, at: Moment, by: "offer" | "clear pass") => {
+    let image: Buffer | undefined, loaded = false;
+    const stopsAt = (moment: Moment) => { if (at === moment) image ??= t.f.db.serialize(); };
+    const { tmux, transport, hooks } = t.f;
+    const send = transport.send.bind(transport);
+    vi.spyOn(transport, "send").mockImplementationOnce((session, text, opts) => { stopsAt("waiting for the seat"); return send(session, text, opts); });
+    hooks.load = () => { stopsAt("loading the text"); loaded = true; };
+    const cursor = vi.mocked(tmux.getPaneCursorPosition).getMockImplementation()!;
+    vi.mocked(tmux.getPaneCursorPosition).mockImplementation((...args) => { if (loaded) stopsAt("reading the input box before the paste"); return cursor(...args); });
+    hooks.paste = () => { stopsAt("pasting"); loaded = false; };
+    t.f.bodies.a = ""; // the draft is gone, so this retry gets as far as the paste
     await (by === "offer" ? t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : t.f.repo.retryPromptWakesOnClear("worker@test", "idle"));
+    expect(image, `the retry got to: ${at}`).toBeDefined();
     const next = fixture(image!, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
     const wake = () => next.outbox.getById("wake-intent-" + t.qitemId)!;
     expect(wake().deliveryState).toBe("sending");
@@ -4032,10 +4171,11 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     return { next, wake };
   };
 
-  it.each(["offer", "clear pass"] as const)("a daemon stopped before a retry typed anything leaves the notice owed as it was, and it arrives once when the draft goes (%s)", async by => {
+  it.each([["waiting for the seat", "offer"], ["waiting for the seat", "clear pass"], ["loading the text", "offer"], ["loading the text", "clear pass"],
+    ["reading the input box before the paste", "offer"]] as const)("a daemon stopped while a retry is %s leaves the notice owed as it was, and it arrives once when the draft goes (%s)", async (at, by) => {
     const t = await refusedOnce();
     const before = t.f.outbox.getById("wake-intent-" + t.qitemId)!;
-    const { next, wake } = await stoppedDuring(t, "waiting to be typed", by);
+    const { next, wake } = await stoppedDuring(t, at, by);
     expect(wake()).toMatchObject({ deliveryState: "failed", tags: before.tags });
     next.bodies.a = "a person's draft";
     await next.repo.drainPendingWakeIntents(); // startup's own try meets the same draft
@@ -4047,13 +4187,96 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(next.submissions).toHaveLength(1);
   });
 
-  it.each(["offer", "clear pass"] as const)("a daemon stopped once a retry may have typed leaves the notice uncertain, and no retry sends it again (%s)", async by => {
-    const { next, wake } = await stoppedDuring(await refusedOnce(), "being typed", by);
+  it("a daemon stopped before a retry's paste keeps the proof that the notice was never typed", async () => {
+    const t = await refusedOnce(), proof = "queue:wake-pre-input-failure";
+    t.f.db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify([proof]), "wake-intent-" + t.qitemId);
+    const { wake } = await stoppedDuring(t, "waiting for the seat", "offer");
+    expect(wake()).toMatchObject({ deliveryState: "failed", tags: [proof] });
+  });
+
+  it.each(["offer", "clear pass"] as const)("a daemon stopped at a retry's paste leaves the notice uncertain, and no retry sends it again (%s)", async by => {
+    const { next, wake } = await stoppedDuring(await refusedOnce(), "pasting", by);
     expect(wake().deliveryState).toBe("indeterminate");
     next.bodies.a = "";
     await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
     await next.repo.retryPromptWakesOnClear("worker@test", "idle");
     expect(next.submissions).toEqual([]);
+  });
+
+  it("a retry for a native runner drops its claim mark before the runner can take the notice", async () => {
+    const t = await refusedOnce();
+    t.f.db.prepare("UPDATE nodes SET input_route = 'native' WHERE id = 'a'").run();
+    const tags: string[] = [];
+    (t.f.transport as unknown as { runnerChannel: unknown }).runnerChannel = { admit: () => {
+      tags.push((t.f.db.prepare("SELECT tags FROM outbox_entries WHERE outbox_id = ?").pluck().get("wake-intent-" + t.qitemId) as string | null) ?? "");
+      throw new RunnerChannelError("runner_unavailable", "no runner");
+    } };
+    t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).not.toContain("unsent-claim");
+  });
+
+  /** What a restart finds after each commit that changes the notices, from the claim to the end of the pass. */
+  const restartAfterEachCommit = async (t: Awaited<ReturnType<typeof refusedOnce>>, pass: () => Promise<unknown>) => {
+    const { db } = t.f;
+    const rows = db.prepare("SELECT outbox_id, delivery_state, tags FROM outbox_entries ORDER BY outbox_id");
+    const images: Buffer[] = [];
+    let last = JSON.stringify(rows.all());
+    const committed = () => {
+      if (db.inTransaction) return;
+      const now = JSON.stringify(rows.all());
+      if (now !== last) { last = now; images.push(db.serialize()); }
+    };
+    const after = <F extends (...args: never[]) => unknown>(fn: F): F => new Proxy(fn, { apply: (target, self, args) => {
+      try { return Reflect.apply(target, self, args); } finally { committed(); }
+    } });
+    const prepare = db.prepare.bind(db), transaction = db.transaction.bind(db);
+    const spies = [
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => { const s = prepare(sql); s.run = after(s.run.bind(s)); return s; }) as never),
+      vi.spyOn(db, "transaction").mockImplementation(((fn: never) => after(transaction(fn) as never)) as never),
+    ];
+    try { await pass(); } finally { for (const spy of spies) spy.mockRestore(); }
+    return images.map(image => {
+      const next = fixture(image, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+      next.repo.reconcileAbandonedWakeIntents();
+      return { next, entries: (next.db.prepare("SELECT delivery_state AS state, tags FROM outbox_entries WHERE audit_pointer IS NOT NULL ORDER BY outbox_id")
+        .all() as { state: string; tags: string | null }[]) };
+    });
+  };
+  const offerAgain = (t: Awaited<ReturnType<typeof refusedOnce>>) => t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+
+  it.each(["a draft typed after the text was loaded", "the same draft"] as const)("a daemon stopped at any commit of a retry that %s stopped leaves the notice owed, and it arrives once", async why => {
+    const t = await refusedOnce();
+    if (why !== "the same draft") {
+      t.f.bodies.a = "";
+      t.f.hooks.load = () => { t.f.bodies.a = "a new draft"; };
+    }
+    const restarts = await restartAfterEachCommit(t, () => offerAgain(t));
+    expect(t.f.writes).toEqual([]);
+    expect(restarts.length).toBeGreaterThan(1); // the claim, and its settling
+    for (const { next, entries } of restarts) {
+      expect(entries).toEqual([{ state: "failed", tags: entries[0]!.tags }]);
+      expect(entries[0]!.tags ?? "").not.toContain("unsent-claim");
+      await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+      expect(next.submissions).toHaveLength(1);
+    }
+  });
+
+  it("a daemon stopped at any commit of two notices' one paste finds both owed or both uncertain", async () => {
+    const t = await refusedOnce();
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    await vi.waitFor(() => expect(t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState).toBe("failed"));
+    t.f.db.prepare("UPDATE outbox_entries SET tags = ?").run(JSON.stringify(["queue:return:common"]));
+    t.f.bodies.a = "";
+    let atPaste: string[] = [];
+    t.f.hooks.paste = () => { atPaste = (t.f.db.prepare("SELECT tags FROM outbox_entries").all() as { tags: string }[]).map(row => row.tags); };
+    const restarts = await restartAfterEachCommit(t, () => offerAgain(t));
+    expect(t.f.submissions).toHaveLength(1);
+    expect(atPaste.join()).not.toContain("unsent-claim");
+    const found = restarts.map(({ entries }) => entries.map(entry => entry.state).join());
+    expect(found.slice(0, 2)).toEqual(["failed,failed", "indeterminate,indeterminate"]);
+    for (const { entries } of restarts) expect(JSON.stringify(entries)).not.toContain("unsent-claim");
   });
 
   it("two refused notices: the first refusal ends the pass, and both arrive in order when the draft goes", async () => {

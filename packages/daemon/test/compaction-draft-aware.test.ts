@@ -43,6 +43,7 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
   // counted label, "[Pasted text #N +M lines]" with M the paste's newlines (composer-prompts.ts).
   let body = "", shown = "", staged = "", pastes = 0;
   let onStage: (() => void) | undefined;
+  let terminalUsedAt = 1; // when anyone last used the seat's terminal (epoch seconds): long ago
   let onPaste: (() => void) | undefined;
   let onEnter: (() => void) | undefined;
   const snapshot = () => {
@@ -53,6 +54,7 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
   };
   const writes: string[] = [];
   const tmux = new TmuxAdapter(async command => {
+    if (command.includes("#{session_activity}")) return `${terminalUsedAt}\n`; // tmux always knows it
     if (command.includes("paste-buffer")) {
       writes.push(`paste:${staged}`); body += staged;
       const breaks = staged.split("\n").length - 1;
@@ -94,7 +96,7 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
   const effects = () => ({ compactPastes: writes.filter((w) => w.startsWith("paste:/compact")).length, prepPastes: writes.filter((w) => w.startsWith("paste:") && !w.startsWith("paste:/compact")).length, enters: writes.filter((w) => w === "enter").length });
   const compactRows = (state?: string) => (db.prepare("SELECT outbox_id AS id, delivery_state AS state FROM outbox_entries WHERE body LIKE '/compact%'").all() as Array<{ id: string; state: string }>)
     .filter((r) => !state || r.state === state);
-  return { db, e, transport, tmux, home, writes, onEnter: (fn: () => void) => { onEnter = fn; }, compactRows, rows, effects, stageMap, onPaste: (fn: () => void) => { onPaste = fn; }, recover: () => {
+  return { db, e, transport, tmux, home, writes, onEnter: (fn: () => void) => { onEnter = fn; }, compactRows, rows, effects, stageMap, useTerminal: () => { terminalUsedAt = Math.floor(Date.now() / 1000); }, onPaste: (fn: () => void) => { onPaste = fn; }, recover: () => {
     const next = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => policy } as any, transport,
       { openrigHome: home, now: () => clock, daemonInstance: "fixture-restart", resolveOccupantGeneration: () => "g1" });
     next.recoverSeat(input); return next;
@@ -715,7 +717,7 @@ describe("managed compact leftover recovery (#4887)", () => {
     return f;
   }
 
-  it.each((["text", "recorded-label"] as const).flatMap(shown => [false, true].flatMap(refuseDraft =>
+  it.each((["text", "recorded-label", "late-label"] as const).flatMap(shown => [false, true].flatMap(refuseDraft =>
     [false, true].map(promptDraft => ({ shown, refuseDraft, promptDraft })))))
     ("ordinary delivery recovers $shown (refuse=$refuseDraft, promptDraft=$promptDraft)", async ({ shown, refuseDraft, promptDraft }) => {
       const f = await uncertainCompact(shown, refuseDraft);
@@ -732,6 +734,7 @@ describe("managed compact leftover recovery (#4887)", () => {
   it.each(["late-label", "changed-text", "changed-before-paste", "preserve-input", "binding-changed"] as const)("keeps input when recovery is not justified: %s", async condition => {
     const f = await uncertainCompact(condition === "late-label" ? "late-label" : "text", condition !== "changed-before-paste");
     const compact = f.body();
+    if (condition === "late-label") f.useTerminal(); // the label could be that person's paste
     if (condition === "changed-text") f.draft("a person's unsent words");
     if (condition === "changed-before-paste") f.onStage(() => f.draft("a person's unsent words"));
     if (condition === "binding-changed") f.db.exec("UPDATE bindings SET tmux_pane = '%2' WHERE id = 'ba'");

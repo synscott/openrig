@@ -1612,7 +1612,8 @@ export class TmuxAdapter {
       if (probe.state !== "present") return false;
       const panes = await this.listSessionPanes(target.session);
       return panes.length === 1 && panes[0]!.id === target.pane && await this.isPaneDead(target.pane);
-    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session));
+    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session),
+      target => this.lastTerminalActivity(target.session));
   }
 
   /** When a writable tmux client attached to this session last had activity (epoch ms, whole seconds), or null when no
@@ -1635,6 +1636,19 @@ export class TmuxAdapter {
       if (readonly === "0") latest = Math.max(latest ?? 0, Number(activity) * 1000);
     }
     return latest;
+  }
+
+  /** When anyone last used this session from a terminal (epoch ms, whole seconds), also someone who has detached since:
+   *  the later of its writable clients' activity and tmux's session_activity, which keeps the time of a client's last key
+   *  or attach. OpenRig's own pastes and keys and the pane's output don't move it (tmux 3.4). An attach counts, a
+   *  read-only one too. A time that can't be read throws, so a caller asking whether text is OpenRig's holds. */
+  async lastTerminalActivity(session: string): Promise<number> {
+    const exact = exactTarget(session);
+    const clients = await this.lastClientActivity(session);
+    const output = (await this.run(["tmux", "display-message", "-p", "-t", exact, "#{session_activity}"],
+      `tmux display-message -p -t ${shellQuote(exact)} '#{session_activity}'`)).trim();
+    if (!/^[1-9]\d*$/.test(output)) throw new Error(`tmux display-message: unreadable activity for ${session}`);
+    return Math.max(clients ?? 0, Number(output) * 1000);
   }
   protected readonly freshProbes = new Map<string, string>();
   protected readonly freshManaged = new Map<string, {nodeId: string; pane: string}>();
@@ -2472,6 +2486,8 @@ export class TmuxAdapter {
    */
   async sendText(target: string, text: string, beforeInput?: () => void, options?: {
     bracketed?: boolean; beforePaste?: (pane: string) => Promise<void>; noAutomaticResubmit?: boolean;
+    /** Called once, when every check has passed and this text goes in next. A throw stops it, with nothing pasted. */
+    onPaste?: () => void;
   }): Promise<TmuxResult> {
     return this.guardedInput(target, (pane, beforeWrite) => {
       const guard = this.deliveryGuard;
@@ -2492,7 +2508,7 @@ export class TmuxAdapter {
         },
         afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text, options?.noAutomaticResubmit); },
       } : undefined;
-      return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy);
+      return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy, options?.onPaste);
     }, false, "text");
   }
 
@@ -2506,7 +2522,7 @@ export class TmuxAdapter {
   }
 
   protected async sendTextUnchecked(target: string, text: string, beforeWrite: () => void, bracketed = true,
-    policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult> {
+    policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }, onPaste?: () => void): Promise<TmuxResult> {
     const path = this.fileOps.tmpName();
     const buffer = this.fileOps.bufferName();
     let bufferLoaded = false;
@@ -2515,7 +2531,7 @@ export class TmuxAdapter {
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
-      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy);
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { onPaste?.(); inputIssued = true; }, policy);
       if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
         `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);
@@ -2525,6 +2541,7 @@ export class TmuxAdapter {
       // Explicit prompt answers need key input, not bracketed-paste framing.
       // Keep their bytes in the file: tmux command parsing and argv limits must
       // not alter semicolons or reject long answers (#519, #602).
+      onPaste?.();
       inputIssued = true;
       await this.run(["tmux", "paste-buffer", "-t", target, "-b", buffer, "-d", "-r", ...(bracketed ? ["-p"] : [])],
         `tmux paste-buffer -t ${shellQuote(target)} -b ${shellQuote(buffer)} -d -r${bracketed ? " -p" : ""}`);

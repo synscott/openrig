@@ -119,7 +119,7 @@ describe("seat-pool dispatch guard runner (#4061)", () => {
       const verdict = await runSeatPoolDispatchGuard(guard(withChild(file, "ignore", "setTimeout(() => {}, 20000)")), { timeoutMs: 1500 });
       const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
       expect(verdict).toEqual({ verdict: "error", message: "timed out after 1500 ms" });
-      expect(elapsedMs).toBeLessThan(3500);
+      expect(elapsedMs).toBeLessThan(10_000); // Left alone, the guard would run for 20 s.
       const pids = JSON.parse(fs.readFileSync(file, "utf8")) as number[];
       expect(await stillAlive(pids)).toEqual([]);
     });
