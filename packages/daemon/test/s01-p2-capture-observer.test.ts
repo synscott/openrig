@@ -128,7 +128,7 @@ describe("S01/S02 P2 capture observer", () => {
       expect(obs!.pre).toEqual({ state: "not_requested" });
       expect(obs!.post).toEqual({ state: "not_requested" });
       expect(obs!.regexResult).toEqual({ ok: true });
-      expect(t.calls.capture).toBe(1); // only the pre-existing readiness-probe capture; P2 adds none
+      expect(t.calls.capture).toBe(2); // the send's own readiness check and its look for a prompt before Enter; P2 adds none
     });
 
     it("a failed paste leaves the post capture not_reached", async () => {

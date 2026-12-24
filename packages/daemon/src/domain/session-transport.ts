@@ -4886,8 +4886,10 @@ export class SessionTransport {
       }
 
       // The readiness check ran before the paste, and a busy seat can open a prompt since. With the typing guard's input check
-      // on, the guard reads the box itself before this Enter. A screen that can't be read keeps the Enter, as before.
-      if (boxRuntime && !promptOverride && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName)) {
+      // on, the guard reads the box itself before this Enter. A screen that can't be read keeps the Enter, as before. Like the
+      // readiness check, it reads dialogs only where the program is declared to have a reader for them.
+      if (boxRuntime && !promptOverride && declaredCapabilities("typed", boxRuntime).observe.dialog === "supported"
+        && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName)) {
         // The setting's read above, also one that failed, isn't repeated: a second one could hold Enter for another 500 ms.
         const screen = boxBefore ? boxBefore.pane
           : await this.readWithinDeadline("session_transport.pre_submit_capture", () => this.tmuxAdapter.capturePaneContent(readTarget, 50));
