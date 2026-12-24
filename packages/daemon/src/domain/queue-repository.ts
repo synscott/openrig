@@ -847,7 +847,7 @@ function isPromptOwnedWakeRefusal(result: string | null | undefined): boolean {
 }
 
 /** Of those, a refusal for a draft in the seat's input (transport.draft_delivery = refuse): SessionTransport names it. */
-function isDraftWakeRefusal(result: string | null | undefined): boolean {
+export function isDraftWakeRefusal(result: string | null | undefined): boolean {
   return isPromptOwnedWakeRefusal(result) && result!.includes("(prompt_draft)");
 }
 
