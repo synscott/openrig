@@ -199,11 +199,8 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
     expect(states()).toEqual(["pending", "done"]);
   });
 
-  describe.each([
-    ["rig_queue_update", { state: "done", closureReason: "no-follow-on" }, "done"],
-    ["rig_queue_handoff", { to: "next@rig" }, "handed-off"],
-  ])("MCP %s with host, by an id another sender's item has on a real receiver", (tool, args, closed) => {
-    const call = async (qitemId = "qitem-taken-1") => {
+  describe("MCP tools with host, by an id another sender's item has on a real receiver", () => {
+    const callTool = async (tool: string, args: Record<string, unknown>) => {
       const { clientFactory } = deps();
       const server = createMcpServer(clientFactory("http://forwarder.test"), { seat: "dev@fabrica", clientFactory,
         hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "edge", transport: "http", url: EDGE_URL, bearer_env: "EDGE_BEARER" }] } }),
@@ -213,7 +210,7 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
       await server.connect(serverTransport);
       await mcp.connect(clientTransport);
       try {
-        const result = await mcp.callTool({ name: tool, arguments: { qitemId, host: "edge", ...args } });
+        const result = await mcp.callTool({ name: tool, arguments: { host: "edge", ...args } });
         return { failed: result.isError === true, data: result.structuredContent as Record<string, unknown> };
       } finally {
         await mcp.close();
@@ -227,26 +224,63 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
       recordPushReceipt(edge.db, "qitem-own-1", "qitem-taken-1", "host-forwarder", "sha256:test");
     });
 
-    it("reaches this sender's own item, and says which id that is", async () => {
-      const { failed, data } = await call();
-      expect(failed).toBe(false);
-      expect(states()).toEqual(["pending", closed]);
-      expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
-        advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+    describe.each([
+      ["rig_queue_update", { state: "done", closureReason: "no-follow-on" }, "done"],
+      ["rig_queue_handoff", { to: "next@rig" }, "handed-off"],
+    ])("%s", (tool, args, closed) => {
+      const call = (qitemId = "qitem-taken-1") => callTool(tool, { qitemId, ...args });
+
+      it("reaches this sender's own item, and says which id that is", async () => {
+        const { failed, data } = await call();
+        expect(failed).toBe(false);
+        expect(states()).toEqual(["pending", closed]);
+        expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
+          advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+      });
+
+      it("changes nothing while the local daemon can't say which host it is", async () => {
+        forwarderHealth = 503;
+        const { failed, data } = await call();
+        expect(failed).toBe(true);
+        expect(data).toMatchObject({ code: "sender_host_unconfirmed" });
+        expect(states()).toEqual(["pending", "pending"]);
+      });
+
+      it("reaches the row under the id when this sender has no other item there", async () => {
+        await edge.repo.create({ qitemId: "qitem-plain-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "plain", nudge: false });
+        expect((await call("qitem-plain-1")).failed).toBe(false);
+        expect(edge.repo.getById("qitem-plain-1")?.state).toBe(closed);
+      });
     });
 
-    it("changes nothing while the local daemon can't say which host it is", async () => {
+    const revise = () => callTool("rig_queue_create", { qitemId: "qitem-revision-1", destination: "worker@rig", body: "Also cover the README.", revises: "qitem-taken-1" });
+
+    it("rig_queue_create records a revision of this sender's own item", async () => {
+      expect((await revise()).failed).toBe(false);
+      const revision = edge.repo.getById("qitem-revision-1");
+      expect(revision?.chainOfRecord).toEqual(["qitem-own-1"]);
+      expect(revision?.body).toContain("Revision of qitem-own-1.");
+    });
+
+    it("rig_queue_create with revises creates nothing while the local daemon can't say which host it is", async () => {
       forwarderHealth = 503;
-      const { failed, data } = await call();
+      const { failed, data } = await revise();
       expect(failed).toBe(true);
       expect(data).toMatchObject({ code: "sender_host_unconfirmed" });
-      expect(states()).toEqual(["pending", "pending"]);
+      expect(edge.repo.getById("qitem-revision-1")).toBeNull();
     });
 
-    it("reaches the row under the id when this sender has no other item there", async () => {
-      await edge.repo.create({ qitemId: "qitem-plain-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "plain", nudge: false });
-      expect((await call("qitem-plain-1")).failed).toBe(false);
-      expect(edge.repo.getById("qitem-plain-1")?.state).toBe(closed);
+    it("rig_queue_show says the item shown is other work, and which one is this sender's", async () => {
+      const { data } = await callTool("rig_queue_show", { qitemId: "qitem-taken-1" });
+      expect(data.item).toMatchObject({ qitemId: "qitem-taken-1", senderLocalQitemId: "qitem-own-1",
+        advisories: [expect.objectContaining({ code: "qitem_id_reassigned" })] });
+    });
+
+    it("rig_queue_show still shows the item while the local daemon can't say which host it is", async () => {
+      forwarderHealth = 503;
+      const { failed, data } = await callTool("rig_queue_show", { qitemId: "qitem-taken-1" });
+      expect(failed).toBe(false);
+      expect(data.item).toMatchObject({ qitemId: "qitem-taken-1" });
     });
   });
 
