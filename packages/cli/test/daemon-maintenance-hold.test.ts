@@ -138,6 +138,22 @@ it("a seat's plain rig daemon start beside a running daemon doesn't end the hold
   expect(readHold(deps)).toBeDefined();
 });
 
+// daemon.json outlived its daemon: its PID is another process now, and something else listens on its port.
+it.each([
+  ["another process's PID", { pid: 999 }], ["no PID", { status: "ok" }], ["no health at all", undefined],
+])("rig daemon start leaves the hold when what answers on the recorded port gives %s", async (_name, body) => {
+  deps.processLiveness = () => "unknown";
+  await rig(["daemon", "stop", "--maintenance"]);
+  delete deps.processLiveness;
+  deps.fetch = vi.fn(async () => (body ? { ok: true, json: async () => body } : { ok: false, status: 404, json: async () => { throw new Error("not JSON"); } }) as never);
+  const said = await rig(["daemon", "start"]);
+  expect(said).toMatch(/isn't shown to be this home's daemon.*Nothing was started, and the maintenance hold stays/s);
+  expect(said).not.toContain("already running");
+  expect(process.exitCode).toBeGreaterThan(0);
+  expect(readHold(deps)).toBeDefined();
+  expect(deps.spawn).not.toHaveBeenCalled();
+});
+
 it("a repeated stop for maintenance that fails keeps the first one's hold", async () => {
   await rig(["daemon", "stop", "--maintenance"], { seat: "operator-agent@kernel" });
   vi.mocked(deps.fetch).mockRejectedValueOnce(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }));
@@ -283,4 +299,23 @@ it("of two stops for maintenance at once, the one that fails leaves the other's 
   expect(running).toBe(false);
   await rig(["up", "some-rig"], { seat: SEAT });
   expect(deps.spawn).not.toHaveBeenCalled();
+});
+
+it("a stop for maintenance that gives up on a start under way says that the hold it wrote stays", async () => {
+  const lockFile = path.join(path.dirname(STATE_FILE), "daemon-start.lock");
+  deps.writeFile(lockFile, `${JSON.stringify({ launcherPid: 11, startedAt: "2026-01-01T00:00:00Z" })}\n${JSON.stringify({ childPid: 12 })}\n`);
+  deps.acquireStartLock = () => { throw new Error("Daemon startup is already reserved"); };
+  deps.isProcessAlive = (pid) => pid === 12;
+  // The earlier start is finished right after the hold is written, and another start takes the lock.
+  const { writeFile } = deps;
+  deps.writeFile = (file, content) => { writeFile(file, content); if (file === HOLD_FILE) deps.removeFile(lockFile); };
+  vi.useFakeTimers();
+  try {
+    const failed = stopDaemonForMaintenance(deps, SEAT).then(() => "stopped", (error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await failed).toMatch(/nothing was stopped\. The maintenance hold is placed and stays/);
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(readHold(deps)).toBeDefined();
 });

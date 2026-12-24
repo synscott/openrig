@@ -973,8 +973,10 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
   return startReservedDaemon(opts, deps, hold);
 }
 
-/** This home's recorded daemon runs, so there is nothing to start. */
-class DaemonAlreadyRunningError extends Error {}
+/** Something answers where the recorded daemon listened and its PID lives, so nothing is started. */
+class DaemonAlreadyRunningError extends Error {
+  constructor(readonly state: DaemonState) { super(`Daemon already running (pid ${state.pid} on port ${state.port})`); }
+}
 
 function heldError(hold: DaemonHold): Error {
   const { fact, action } = holdMessage(hold);
@@ -1016,8 +1018,14 @@ async function startReservedDaemon(opts: StartOptions, deps: LifecycleDeps, know
     preserve = error instanceof StartupChildPendingError;
     // A stop for maintenance that failed left its hold on a daemon that still runs: this start has nothing to start, and ends it.
     if (known && error instanceof DaemonAlreadyRunningError) {
+      const { state } = error;
+      const check = `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}/healthz`;
+      const shown = await recordedPidCheck(deps, state, check, true);
+      if (shown !== true) {
+        throw new Error(`Something answers at ${check}, but it isn't shown to be this home's daemon: ${shown ?? `the answer doesn't name PID ${state.pid}`}. Nothing was started, and the maintenance hold stays.`);
+      }
       clearHold(deps, known);
-      throw new DaemonAlreadyRunningError(`${error.message}. The maintenance hold is ended`);
+      throw new Error(`${error.message}. The maintenance hold is ended.`);
     }
     throw error;
   } finally {
@@ -1050,7 +1058,7 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     }
     if (pidState === "openrig") {
       // Our daemon is running (possibly unhealthy, but alive on our port)
-      throw new DaemonAlreadyRunningError(`Daemon already running (pid ${existing.pid} on port ${existing.port})`);
+      throw new DaemonAlreadyRunningError(existing);
     }
     if (pidState === "unresponsive") {
       throw new Error(`Existing daemon process (pid ${existing.pid} on port ${existing.port}) is unresponsive — recover it before starting a new daemon.`);
@@ -1667,17 +1675,18 @@ async function readHealthPid(deps: LifecycleDeps, check: string): Promise<unknow
   }
 }
 
-/** Why daemon.json's PID isn't shown to be the daemon that answers at `check`, or undefined when nothing says so. daemon.json
+/** Whether daemon.json's PID is the daemon that answers at `check`: true when the answer names it, why not when something says
+ *  so, undefined when nothing says either. daemon.json
  *  can outlive its daemon (a power loss, a start that never published), and its number can then belong to any process: a
  *  seat's agent, or the tmux server. An answer that names no PID, or none in time, says nothing either way, so then the
  *  process must write this home's log, as every daemon a start launched does. Where that can't be read, the record stands. */
-async function recordedPidMismatch(deps: LifecycleDeps, state: DaemonState, check: string, answers: boolean): Promise<string | undefined> {
+async function recordedPidCheck(deps: LifecycleDeps, state: DaemonState, check: string, answers: boolean): Promise<true | string | undefined> {
   const own = deps.pidNamespace?.();
   if (state.pidNamespace && own && own !== state.pidNamespace) {
     return `daemon.json's PID ${state.pid} was recorded in another PID namespace, so that number is another process here`;
   }
   const answered = answers ? await readHealthPid(deps, check).catch(() => undefined) : undefined;
-  if (answered === state.pid) return undefined;
+  if (answered === state.pid) return true;
   if (Number.isSafeInteger(answered) && (answered as number) > 0) {
     return `daemon.json names PID ${state.pid}, but the daemon at ${check} says it is PID ${answered as number}`;
   }
@@ -1775,8 +1784,8 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
     throw new Error(`Cannot stop safely: PID ${state.pid} is present but identity is not confirmed at ${check}; no signal sent, ${preserved}.`);
   }
   if (pidState !== "dead" && !identified) {
-    const mismatch = await recordedPidMismatch(deps, state, check, pidState === "openrig");
-    if (mismatch) {
+    const mismatch = await recordedPidCheck(deps, state, check, pidState === "openrig");
+    if (typeof mismatch === "string") {
       throw new Error(`Cannot stop safely: ${mismatch}; no signal sent, ${preserved}. `
         + `If the one that answers is this home's daemon, move ${stateFile} aside and run rig daemon stop again: it then finds the daemon by its log.`);
     }
@@ -1848,10 +1857,11 @@ function pendingStartChild(deps: LifecycleDeps): number | undefined {
 }
 
 /** Places the hold while owning the launch lock, so a start either ended before it (the stop then finds its daemon) or
- *  sees it. A start under way is given the time a stop is; after that nothing is placed. */
+ *  sees it. A start under way is given the time a stop is; after that it gives up, and says whether a hold is there. */
 async function placeHoldBetweenStarts(deps: LifecycleDeps, by: string | undefined): Promise<void> {
   if (!deps.acquireStartLock) throw new Error("A stop for maintenance requires a local launch reservation");
   const deadline = Date.now() + DAEMON_STOP_WAIT_MS;
+  let placed = false;
   for (;;) {
     let lock: DaemonStartLock;
     try {
@@ -1861,10 +1871,11 @@ async function placeHoldBetweenStarts(deps: LifecycleDeps, by: string | undefine
       // start which finishes it can only compare the hold afterwards.
       if (pendingStartChild(deps) !== undefined) {
         placeHold(deps, by);
+        placed = true;
         if (pendingStartChild(deps) !== undefined) return;
       }
       if (Date.now() >= deadline) {
-        throw new Error(`A start of the daemon is under way, so nothing was stopped and no maintenance hold was placed. Try again when it has ended. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+        throw new Error(`A start of the daemon is under way, so nothing was stopped${placed && readHold(deps) ? ". The maintenance hold is placed and stays" : " and no maintenance hold was placed"}. Try again when it has ended. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
       continue;
