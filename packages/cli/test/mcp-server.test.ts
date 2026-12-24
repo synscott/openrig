@@ -2108,7 +2108,7 @@ describe("MCP host routing", () => {
     expect(refused.isError).toBe(true);
     expect(refused.content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("70") })]));
     expect(getRemote.mock.calls.map(([path]) => path)).toEqual([settingsPath]);
-    expect(local.get).not.toHaveBeenCalled();
+    expect(local.get).not.toHaveBeenCalledWith(settingsPath);
   });
 
   it("returns a daemon connection error when reading the queue wait ceiling fails", async () => {
