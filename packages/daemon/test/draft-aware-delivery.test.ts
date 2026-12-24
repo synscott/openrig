@@ -471,7 +471,7 @@ describe("current draft-aware delivery through the real transport", () => {
   });
 
   // #4084: the managed compaction requests are long. Claude Code collapses a long one-line paste to a count-less label,
-  // which #3462 holds when it is first drawn at submit; a multi-line request draws the counted label that #1871 accepts.
+  // which is held when it is first drawn at submit after client activity; a multi-line request draws the counted label that #1871 accepts.
   it("submits a managed restore request whose collapsed label is drawn late", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     const text = buildPostCompactRestorePrompt({ sessionName: "worker@test", openrigHome: "/tmp/openrig-home" });
@@ -771,10 +771,47 @@ describe("current draft-aware delivery through the real transport", () => {
     // A person attached directly replaces the paste, or types through OpenRig.
     if (condition === "a different label") f.bodies.a = other;
     if (condition === "human input") await f.guard.humanInput("worker@test", async () => {});
+    // Someone at the terminal was active since the paste, so the label could be theirs.
+    if (condition === "an unrecorded label") f.hooks.clients = () => `0|${Math.floor(Date.now() / 1000)}\n`;
     expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
     expect(f.submissions).toEqual([]);
     expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
     expect(f.bodies.a).toBe(condition === "a different label" ? other : text);
+  });
+
+  // The paste got no Enter because the input couldn't be read, or showed something else, when it was looked at.
+  it.each([["couldn't be read", "draft_input_unknown"], ["showed something else", "draft_input_changed"]])(
+    "submits its own leftover before the next wake when its label is first seen then and no terminal client was active (the input %s)", async (_seen, reason) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = "first line\nsecond line\nlast line";
+      let settled = false;
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => {
+        if (f.bodies.a !== text || settled) return frame(f.bodies.a === text ? "[Pasted text #1 +2 lines]" : f.bodies.a ?? "");
+        return reason === "draft_input_unknown" ? redrawing() : frame("first li");
+      });
+      expect(await f.send("stranded-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason });
+      expect(f.submissions).toEqual([]);
+      settled = true;
+      expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ ok: true, sent: true });
+      expect(f.submissions).toEqual([text, "next work"]);
+      expect(f.bodies.a).toBe("");
+    });
+
+  it("doesn't take a later paste for an earlier leftover that is gone", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const first = "first line\nsecond line", second = "other first\nother second";
+    let readable = false;
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () =>
+      f.bodies.a === first || f.bodies.a === second ? readable ? frame("[Pasted text #1 +1 line]") : redrawing() : frame(f.bodies.a ?? ""));
+    expect(await f.send("stranded-paste", first, { verify: false })).toMatchObject({ sent: true, reason: "draft_input_unknown" });
+    f.bodies.a = ""; // cleared
+    // This one asks for no automatic resubmit, so its paste stays for a person.
+    expect(await f.send("now-or-never", second, { verify: false, deliverNowOrNotAtAll: true })).toMatchObject({ ok: false });
+    expect(f.bodies.a).toBe(second);
+    readable = true;
+    expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ sent: false, reason: "draft_input_busy" });
+    expect(f.submissions).toEqual([]);
+    expect(f.bodies.a).toBe(second);
   });
 
   it("tries a current request after the person's draft clears, without replaying a saved prerequisite", async () => {
@@ -2643,20 +2680,41 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
     expect(f.bodies.a).toBe("");
   });
 
-  // The label carries only its paste ID, so one drawn after notePasted's read could be a person's replacement single
-  // line: it is held, as on main, while a counted label drawn late is still recognized (the delayed-label test above).
-  it("holds a count-less label first drawn after notePasted's read, with no Enter", async () => {
+  // The scheduler puts a header line above every reminder, so a one-paragraph reminder over 800 characters is two lines.
+  // Claude Code 2.1.357 labels it `+1 line` (captured from a pane), without the plural.
+  it("submits a long watchdog reminder, a header and one paragraph, collapsed to [Pasted text #1 +1 line]", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
-    const text = `reminder: ${"x".repeat(1190)}`;
-    let readsAfterPaste = 0;
-    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () =>
-      frame(f.bodies.a === text ? (readsAfterPaste++ === 0 ? "" : "[Pasted text #1]") : f.bodies.a ?? ""));
-    const result = await f.send("late-count-less", text, { verify: false });
-    expect(result, JSON.stringify(result)).toMatchObject({ ok: false, sent: true, reason: "draft_input_changed" });
-    expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
-    expect(f.submissions).toEqual([]);
-    expect(f.bodies.a).toBe(text);
+    const text = `[OpenRig watchdog scheduler · policy: periodic-reminder · job: 01TEST]\n${"Check the usage. ".repeat(75).trim()}`;
+    collapsedUnder(f, text, "[Pasted text #1 +1 line]");
+    const result = await f.send("long-reminder", text, { verify: false });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, sent: true });
+    expect(f.submissions).toEqual([text]);
+    expect(f.bodies.a).toBe("");
   });
+
+  // The label carries only its paste ID, so one drawn after notePasted's read could be a person's replacement single
+  // line. Nobody can have pasted it at the terminal when no writable client was active since our paste.
+  it.each([["submits", false], ["holds", true]] as const)(
+    "%s a count-less label first drawn after notePasted's read (a terminal client was active since the paste: %s)", async (_result, active) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = `reminder: ${"x".repeat(1190)}`;
+      let readsAfterPaste = 0;
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => {
+        if (f.bodies.a !== text) return frame(f.bodies.a ?? "");
+        if (active) f.hooks.clients = () => `0|${Math.floor(Date.now() / 1000)}\n`;
+        return frame(readsAfterPaste++ === 0 ? "" : "[Pasted text #1]");
+      });
+      const result = await f.send("late-count-less", text, { verify: false });
+      if (!active) {
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true, sent: true });
+        expect(f.submissions).toEqual([text]);
+        return;
+      }
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+      expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
+      expect(f.submissions).toEqual([]);
+      expect(f.bodies.a).toBe(text);
+    });
 
   // A count-less label beside literal text is a person's single-line paste, not ours: our own single line collapses to the
   // bare label, and an inline paste draws no label. The text after it matching our head proves nothing, whether the
