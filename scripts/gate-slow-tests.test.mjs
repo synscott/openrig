@@ -50,7 +50,7 @@ test("without the times of passed files, the slow tests seen are still listed, a
 });
 
 test("output that still arrives after the command ended is read to its end", () => {
-  const late = `let n = 0; const t = setInterval(() => { console.log(++n < 4 ? "still printing" : " ✓ test/late.test.ts (1 test) 30000ms\\n   ✓ came late 30000ms"); if (n === 4) clearInterval(t); }, 1000)`;
+  const late = `let n = 0; const t = setInterval(() => { console.log(++n < 6 ? "still printing" : " ✓ test/late.test.ts (1 test) 30000ms\\n   ✓ came late 30000ms"); if (n === 6) clearInterval(t); }, 500)`;
   const r = run(`require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(late)}], { stdio: ["ignore", "inherit", "ignore"], detached: true }).unref()`);
   assert.match(r.stdout, /1 test\(s\) took longer than 20 s.*\n  30\.0 s  test\/late\.test\.ts > came late/);
 });
