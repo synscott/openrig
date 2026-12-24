@@ -9,6 +9,7 @@ import type { StatusDeps } from "./status.js";
 import { spawnSync } from "node:child_process";
 import { reportTmuxServerLimit, tmuxServerStartCommand } from "@openrig/daemon/tmux-server-start";
 import { shellWord } from "../cross-host-executor.js";
+import { endWhenStdoutCloses } from "../stdout-pipe.js";
 
 /** tmux's arguments for the session that runs `rig chatroom watch`. The watcher goes to tmux as separate arguments, so
  *  tmux runs it without a shell and the rig name arrives as one argument; `--` keeps a name that starts with `-` from
@@ -223,6 +224,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       }
 
       // Direct SSE watch
+      endWhenStdoutCloses();
       const url = `${client.baseUrl}/api/rigs/${encodeURIComponent(rigId)}/chat/watch`;
       try {
         await client.assertLocalOwner();

@@ -415,6 +415,25 @@ describe("rig stream CLI", () => {
     expect(logs).toEqual(["[2026-08-03T09:00:00.000Z alice@rig] noticed"]);
   });
 
+  it("watch ends quietly once nothing reads its output any more", async () => {
+    const { deps } = makeDeps();
+    let feed!: ReadableStreamDefaultController<Uint8Array>;
+    deps.fetchImpl = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { feed = controller; } }), { status: 200 })) as typeof fetch;
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    const program = createProgram({ streamDeps: deps });
+    program.exitOverride();
+    const watching = program.parseAsync(["node", "rig", "stream", "watch"]);
+    await vi.waitFor(() => expect(deps.fetchImpl).toHaveBeenCalled());
+    try {
+      process.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      expect(exit).toHaveBeenCalledWith(0);
+    } finally {
+      exit.mockRestore();
+      feed.close();
+      await watching;
+    }
+  });
+
   it("watch names HTTP, missing-body, and transport failures without reconnecting", async () => {
     const runWatch = async (fetchImpl: ReturnType<typeof vi.fn>) => {
       const { deps } = makeDeps();

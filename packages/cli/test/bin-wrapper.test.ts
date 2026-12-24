@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import ts from "typescript";
 import fs from "node:fs";
 import os from "node:os";
@@ -37,6 +37,28 @@ export function reportCache() { console.log(JSON.stringify({ enabled: !!getCompi
     fs.writeFileSync(path.join(dist, "root-help.js"), report + "export { reportCache as outputRootHelp };\n");
     return wrapper;
   }
+
+  // `rig … | head -1`: the reader leaves while the command still has work and output of its own.
+  it("a command whose reader has gone finishes its work and keeps its own exit code, with no stack", async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-bin-pipe-"));
+    const wrapper = stageWrapper(tempDir);
+    const finished = path.join(tempDir, "finished");
+    fs.writeFileSync(path.join(tempDir, "dist", "lazy-program.js"), `import fs from "node:fs";
+export async function createLazyProgram() { return {}; }
+export async function runProgram() {
+  for (let i = 0; i < 3; i++) { process.stdout.write("line\\n"); await new Promise((resolve) => setTimeout(resolve, 50)); }
+  fs.writeFileSync(${JSON.stringify(finished)}, "");
+  process.exitCode = 3;
+}
+`);
+    const child = spawn(process.execPath, [wrapper, "queue"], { env: cacheEnv(tempDir, tempDir), stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.destroy();
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    expect({ code, stderr }).toEqual({ code: 3, stderr: "" });
+    expect(fs.existsSync(finished)).toBe(true);
+  });
 
   function cacheEnv(root: string, home: string): NodeJS.ProcessEnv {
     const env = { ...process.env, TMPDIR: root, OPENRIG_HOME: home };
