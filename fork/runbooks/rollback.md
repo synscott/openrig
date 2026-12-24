@@ -43,6 +43,16 @@ Run it from a checkout of this repository that has fetched `main`.
    database. Once they are applied, the old build runs against a schema it doesn't know. Between `0dcfc208` and
    `6937d3c3` the count was 0.
 
+4. Rehearse the move and the way back with both tarballs, on a private daemon and home. Use a checkout with its packages
+   installed (`npm ci`), and don't run it beside a gate:
+
+   ```
+   scripts/run-capped.sh 4G node --import tsx scripts/rollback-drill.mjs <running build's tarball> <new build's tarball>
+   ```
+
+   Go on only if it prints `DRILL PASSED`. The top of the script says what it checks and what it doesn't. Not run on real
+   builds yet.
+
 ## Roll back
 
 Follow the `openrig-upgrade` skill ("Agent-led continuity upgrade", then "Rollback is also agent-led"). It owns the stop,
