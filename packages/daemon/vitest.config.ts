@@ -34,7 +34,7 @@ export default defineConfig({
     // A generous ceiling makes these deterministic; fast tests still finish in ms,
     // so the only cost is a slower surfacing of a genuine hang.
     // 60 s, not 20: when the host is short of processor for a few minutes, tests that load the whole daemon run past
-    // 20 s (gate of 2026-12-24). A gate run by scripts/gate-clean-env.sh lists every test over 20 s.
+    // 20 s (gate of 2026-12-24). A gate run by scripts/gate-clean-env.sh lists the tests over 20 s when Vitest prints test times.
     testTimeout: 60000,
     hookTimeout: 20000,
     // The macOS CI job (CI=true on darwin) also records its CPU, Vitest worker settings and the files its workers held

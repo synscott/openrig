@@ -34,7 +34,7 @@ Run it from a checkout of this repository that has fetched `main`.
    ```
 
    On 2026-12-10 the tarball for `0dcfc208` was `~/openrig-stage/openrig-cli-0.7.30.tgz` (SHA-256 `f7d95199…`), and
-   the tarball for `6937d3c3` was `packages/cli/openrig-cli-0.7.30.tgz` in the build worktree `~/code/openrig-run`.
+   the tarball for `6937d3c3` is `~/openrig-builds/6937d3c3/openrig-cli-0.7.30.tgz`.
 2. Back up the home: `node scripts/backup-openrig.mjs --target <backup target>`
    ([backup and restore](backup-restore.md)). Then run `node scripts/restore-test.mjs --backup <the new folder>` and
    write down the folder. Run the restore test from a checkout of the new build with a built daemon

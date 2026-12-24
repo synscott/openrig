@@ -109,6 +109,11 @@ test("a gate log is read per suite: its HEAD, each suite's summary, and each fai
     { package: "daemon", file: "test/startup.test.ts", test: "createDaemon startup composition > the omp/0 launch" },
     { package: "cli", file: "test/doctor.test.ts", test: "runDoctorChecks > settles a held body" },
   ]);
+  // In colour, Vitest prints the project as " parallel " on a background, not as |parallel|.
+  const coloured = "\u001b[31m\u001b[1m\u001b[7m FAIL \u001b[27m\u001b[22m\u001b[39m \u001b[30m\u001b[46m parallel \u001b[49m\u001b[39m test/startup.test.ts\u001b[2m > \u001b[22mcreateDaemon startup composition\u001b[2m > \u001b[22mthe omp/0 launch";
+  assert.deepEqual(parseGateLog(gateLog([suite("daemon", [coloured])])).failures, [log.failures[0]]);
+  const passed = "     ✓ terminal FAIL releases the wake barrier without an answer 753ms";
+  assert.equal(parseGateLog(gateLog([suite("daemon", [passed], { failed: 0 })])).failures.length, 0);
   const broken = parseGateLog(gateLog([suite("daemon", [" FAIL  test/broken.test.ts [ test/broken.test.ts ]"])]));
   assert.deepEqual(broken.failures, [{ package: "daemon", file: "test/broken.test.ts", test: null }]);
   assert.equal(parseGateLog(gateLog([suite("tui")])).failures.length, 0, "the gate's own trailer after the last suite isn't a failure");
