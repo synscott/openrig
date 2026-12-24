@@ -154,10 +154,17 @@ function startInstalled(live, saved, keepIn, wayBack) {
   moveAside(before, saved, keepIn);
   const run = spawnSync(join(live, "bin", "rig"), ["daemon", "start"], { cwd: saved.home, env: saved.env, encoding: "utf8" });
   const said = `${run.stdout ?? ""}${run.stderr ?? ""}${run.error?.message ?? ""}`.trim();
-  // Going back now could stop a long migration halfway, so this isn't named as a failed start.
-  if (said.includes("startup reservation retained")) {
-    throw new Refused(`${versionIn(live)} is installed, and its daemon is still starting: ${said}\n`
-      + "Don't go back yet: wait, and check rig daemon status. Once it no longer says the daemon is starting, run rig daemon start: that finishes this start, and starts no second daemon beside it.\n"
+  // The start gave up waiting, and its daemon still runs. Going back now could stop a long migration halfway. rig daemon start
+  // finishes that start only while the same process answers; otherwise it could start another, without the saved environment.
+  const pending = /pending after the readiness deadline \(child PID (\d+)\).*Launch endpoint: (\S+\/healthz)/s.exec(said)
+    ?? /Daemon child (\d+) responds at (\S+\/healthz), but/.exec(said);
+  if (pending) {
+    const [, pid, url] = pending;
+    throw new Refused(`${versionIn(live)} is installed, and its daemon (pid ${pid}) is still starting: ${said}\n`
+      + `Start nothing, and don't go back yet. Look at ${join(saved.openrigHome, "daemon.log")}, and ask that daemon itself: curl -s ${url}\n`
+      + `- Only if it answers with "status":"ok" and "pid":${pid}, run rig daemon start. That finishes this start.\n`
+      + `- No such answer, and ps -p ${pid} still shows it: wait, and ask again.\n`
+      + `- ps -p ${pid} no longer shows it: it ended before it was ready. Run this same command again; it starts with the saved environment.\n`
       + "The plugin and skill copies weren't compared with the build's own.");
   }
   // Not the exit code: that's also 1 when only Studio failed, and 0 when it finished a start someone else began.

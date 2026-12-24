@@ -98,14 +98,20 @@ Never use `rig down`: it stops the seats.
    Go on only if its last line is `the plugin and skill copies are this build's own`. Otherwise:
 
    - **It stops because a daemon runs or something listens on 7433:** some seat started one. Don't install over it. Run
-     `rig daemon stop`. If the message says the new build is installed, keep the backup you have: a new one can hold a
+     `rig daemon stop`, unless it's the daemon of a slow start: then see the next point. If the message says the new build is installed, keep the backup you have: a new one can hold a
      database the new build has changed. Otherwise make the backup again. Then run the same command again; it skips what
      is done.
-   - **It says the daemon is still starting:** don't go back; a long migration may be running. Wait, and check
-     `rig daemon status`. Once it no longer says the daemon is starting, run `rig daemon start`: that finishes this start, and
-     starts no second daemon beside it. If the daemon ended instead, read `~/.openrig/daemon.log`. The switch hasn't compared the copies then, so do it yourself:
+   - **It says the daemon is still starting:** a long migration may be running. Start nothing, and don't go back yet. Look at
+     `~/.openrig/daemon.log`, and ask the address in the message with `curl -s`. `rig daemon status` isn't enough: it doesn't
+     say which process answers.
+     - Only if the answer has `"status":"ok"` and the process ID from the message, run `rig daemon start`. That finishes this
+       start.
+     - No such answer, and `ps -p <process ID>` still shows it: wait, and ask again.
+     - `ps` no longer shows it: it ended before it was ready. Run the same switch command again. It starts with the
+       environment you saved; `rig daemon start` would use your shell's.
+
+     After `rig daemon start`, compare the plugin copy yourself, because the switch hasn't. This must print nothing:
      `diff -rq -x .openrig-vendor-version "$(npm prefix -g)/lib/node_modules/@openrig/cli/daemon/assets/plugins/openrig-core" ~/.openrig/plugins/openrig-core`
-     prints nothing.
    - **It says the build is installed, but didn't start:** read `~/.openrig/daemon.log`, then [go back](#go-back).
    - **The swap itself fails, and no daemon runs:** `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz` does the swap, with
      `rig` missing for about 30 s. Then run the same command again for the rest.

@@ -153,7 +153,8 @@ const startingRig = (commit) => `#!/bin/sh
 package=$(dirname "$(dirname "$(readlink -f "$0")")")
 if [ "$1 $2" != "daemon start" ]; then echo "1.0.0 (${commit})"; exit; fi
 [ ! -e "$package/broken" ] || { echo "the daemon exited"; exit 1; }
-[ ! -e "$package/slow" ] || { echo "Daemon startup is pending after the readiness deadline (child PID 1). Readiness is not confirmed; child left running and startup reservation retained." >&2; exit 1; }
+[ ! -e "$package/slow" ] || { echo "Daemon startup is pending after the readiness deadline (child PID 1). Readiness is not confirmed; child left running and startup reservation retained. Last probe: fetch failed. Launch endpoint: http://127.0.0.1:$OPENRIG_PORT/healthz. Inspect that URL." >&2; exit 1; }
+[ ! -e "$package/stuck" ] || { echo "The start failed. Child PID 1 exit is unconfirmed; startup reservation retained. Inspect daemon-start.lock and daemon.log before recovery." >&2; exit 1; }
 env > "$HOME/started-with"
 copy() { [ -e "$HOME/$2" ] || { mkdir -p "$(dirname "$HOME/$2")"; cp -r "$package/daemon/assets/$1" "$HOME/$2"; }; }
 ${ORIGINALS.map((original, i) => `copy ${original} ${COPIES[i]}`).join("\n")}
@@ -300,14 +301,30 @@ test("--start names the way back when the new build doesn't start, and that way 
   assert.deepEqual([s.build(s.live), ...s.copies()], [OLD, OLD, OLD, OLD]);
 });
 
-test("--start says to wait, not to go back, while the new build's daemon is still starting", linuxOnly, async (t) => {
+test("--start names the daemon that is still starting and doesn't say to go back; the same command starts it once it's gone", linuxOnly, async (t) => {
   const s = await setupStart(t);
   await s.free();
+  const slow = join(packageIn(s.live), "slow");
   writeFileSync(join(packageIn(s.standby), "slow"), "");
   const r = s.start(NEW);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /still starting: Daemon startup is pending.*Don't go back yet.*rig daemon status/s);
+  assert.match(r.stderr, /daemon \(pid 1\) is still starting: Daemon startup is pending.*don't go back yet\. Look at \S+daemon\.log.*curl -s http:\/\/127\.0\.0\.1:\d+\/healthz\n.*"pid":1, run rig daemon start/s);
   assert.doesNotMatch(r.stderr, /To go back:/);
+
+  rmSync(slow);
+  const again = s.start(NEW);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(readFileSync(join(s.home, "started-with"), "utf8"), /^FROM=the old daemon$/m);
+  assert.deepEqual(s.copies(), [NEW, NEW, NEW]);
+});
+
+test("--start doesn't call a start that failed still starting", linuxOnly, async (t) => {
+  const s = await setupStart(t);
+  await s.free();
+  writeFileSync(join(packageIn(s.standby), "stuck"), "");
+  const r = s.start(NEW);
+  assert.match(r.stderr, /didn't start: The start failed\. Child PID 1 exit is unconfirmed/);
+  assert.doesNotMatch(r.stderr, /still starting/);
 });
 
 test("--start moves each copy once when one skills folder is a link to the other", linuxOnly, async (t) => {
