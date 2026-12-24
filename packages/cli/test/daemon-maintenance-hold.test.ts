@@ -154,6 +154,16 @@ it.each([
   expect(deps.spawn).not.toHaveBeenCalled();
 });
 
+it.each([["a 404", { ok: false, status: 404, json: async () => ({ error: "not found" }) }], ["a health answer without a PID", { ok: true, json: async () => ({ status: "ok" }) }]])(
+  "rig daemon start leaves the hold when daemon.json has lost its PID and its port gives %s", async (_name, answer) => {
+    deps.processLiveness = () => "unknown";
+    await rig(["daemon", "stop", "--maintenance"]);
+    deps.writeFile(STATE_FILE, JSON.stringify({ port: 7433, host: "127.0.0.1", db: "fixture.sqlite" }));
+    deps.fetch = vi.fn(async () => answer as never);
+    expect(await rig(["daemon", "start"])).toMatch(/isn't shown to be this home's daemon.*the maintenance hold stays/s);
+    expect(readHold(deps)).toBeDefined();
+  });
+
 it("a repeated stop for maintenance that fails keeps the first one's hold", async () => {
   await rig(["daemon", "stop", "--maintenance"], { seat: "operator-agent@kernel" });
   vi.mocked(deps.fetch).mockRejectedValueOnce(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }));

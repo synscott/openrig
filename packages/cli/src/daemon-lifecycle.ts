@@ -1686,8 +1686,9 @@ async function recordedPidCheck(deps: LifecycleDeps, state: DaemonState, check: 
     return `daemon.json's PID ${state.pid} was recorded in another PID namespace, so that number is another process here`;
   }
   const answered = answers ? await readHealthPid(deps, check).catch(() => undefined) : undefined;
-  if (answered === state.pid) return true;
+  // A damaged daemon.json can lack its PID too: two missing PIDs are no match.
   if (Number.isSafeInteger(answered) && (answered as number) > 0) {
+    if (answered === state.pid) return true;
     return `daemon.json names PID ${state.pid}, but the daemon at ${check} says it is PID ${answered as number}`;
   }
   const log = resolveLifecycleFile(deps, "daemon.log");
