@@ -317,6 +317,23 @@ describe("a stop while a seat is being started", () => {
     expect(f.resumed()).toEqual([NEWER]);
   });
 
+  it.each(["rig up", "rig launch"])("%s returns to the latest conversation when the launch of an older one was cut off after a rig down", async (command) => {
+    const f = fixture();
+    const { node, name } = f.seats["dev.b"]!;
+    const older = f.rows["dev.b"]!;
+    f.lose("dev.b");
+    f.sessionRegistry.markSuperseded(older.id);
+    const latest = f.run("dev.b", NEWER);
+    await f.down();
+    // What launching the older conversation from history leaves when it's cut off after its session was registered.
+    f.db.prepare("INSERT INTO events(rig_id,node_id,type,payload) VALUES (?,?,'restore.seat_cleared',?)").run(f.rig.id, node.id,
+      JSON.stringify({ type: "restore.seat_cleared", rigId: f.rig.id, nodeId: node.id, sessionId: older.id, resuming: true, newestSessionId: latest.id }));
+    const empty = f.sessionRegistry.registerSession(node.id, name);
+    f.sessionRegistry.markDetached(empty.id);
+    await (command === "rig up" ? f.up() : f.launch("dev.b"));
+    expect(f.resumed()).toEqual(command === "rig up" ? [conversationOf(0), conversationOf(2), NEWER].sort() : [NEWER]);
+  });
+
   it("a deliberate fresh launch after the cut-off one leaves the earlier conversation", async () => {
     const f = await cutOffRegistered();
     const fresh = f.sessionRegistry.registerSession(f.nodeId, f.seats["dev.b"]!.name, "fresh");
