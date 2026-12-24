@@ -46,11 +46,11 @@ node "$(dirname "$0")/beside-gate.mjs" run-capped "$@"
 # What runs inside has been let through, so a run it starts in turn isn't asked again.
 export OPENRIG_BESIDE_GATE=1
 
-# Some daemon tests load the built daemon. Without a build they fail with ENOENT on dist and don't say why.
+# Daemon and CLI tests load the built daemon. Without a build none of them starts, and the error doesn't say why.
 case " $* " in *vitest*)
   for daemon in packages/daemon ../daemon; do
     if [ -d "$daemon" ] && [ ! -d "$daemon/dist" ]; then
-      echo "run-capped: packages/daemon/dist is missing, so tests that load the built daemon will fail. Build first:" >&2
+      echo "run-capped: packages/daemon/dist is missing, so daemon and CLI tests will fail. Build first:" >&2
       echo "run-capped:   npm run build -w packages/work-rules && npm run build -w packages/daemon" >&2
     fi
   done ;;
