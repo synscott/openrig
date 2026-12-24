@@ -70,6 +70,12 @@ describe("asking to be woken when handed-out work is finished", () => {
       expect(errors.join("\n")).not.toContain("won't be woken");
     });
 
+  it("doesn't offer the command for work on another machine, where it can't wake anyone", async () => {
+    await run(create("--host", "other"), [{ status: 201, data: row() }]);
+    expect(errors.join("\n")).toContain("only work on this machine can wake you");
+    expect(errors.join("\n")).not.toContain("rig queue wake-me");
+  });
+
   it("keeps the created work and says so when the waiting row is refused or its answer is lost", async () => {
     for (const second of [{ status: 409, data: { error: "blocker_not_found", message: "no such qitem here" } }, new Error("socket hang up")]) {
       sent = []; errors = [];
