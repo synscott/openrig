@@ -140,20 +140,44 @@ describe.concurrent("refocus: the time budget", () => {
     expect(stateOf(f, "s1")).toMatchObject({ pendingOn: "PostCompact" });
   }, 40_000);
 
-  it("keeps today's 2 s trace cap when no budget is selected", async ({ expect, onTestFinished }) => {
+  it("keeps the 2 s trace cap outside a compaction when no budget is selected", async ({ expect, onTestFinished }) => {
     const f = fixture(onTestFinished);
-    await hook(f, "PostCompact", "s1");
-    const r = await hook(f, "UserPromptSubmit", "s1", { STUB_TRACE_MS: "2500" }, 5_000);
+    const r = await hook(f, "UserPromptSubmit", "s1", { OPENRIG_REFOCUS_NOW: "1", STUB_TRACE_MS: "2500" }, 5_000);
     expect(r.killed).toBe(false);
     expect(r.ms).toBeLessThan(3_500);
     expect(context(r)).toMatch(/TRACE GAP — spawnSync .* ETIMEDOUT/);
-    expect(stateOf(f, "s1")).toMatchObject({ pendingOn: "PostCompact" });
+    expect(stateOf(f, "s1")).toMatchObject({ pendingOn: "UserPromptSubmit" });
   }, 20_000);
 
-  it("with no budget selected, gives main's result: each lookup keeps its 2 s cap, unclipped, inside the 60 s bound", async ({ expect, onTestFinished }) => {
-    // Lookups each under their own 2 s cap (with room for a slow runner's process start-up) that together pass the 4.5 s lookup budget: on
-    // main's 5 s registration this was killed; now it completes as main's code does. The hook itself starts 3 s late, so each
-    // lookup stays 1.4 s under its cap and a pause of the machine doesn't end one.
+  it("gives the first refocus after a compaction longer lookups, so a busy machine doesn't cost the seat its context", async ({ expect, onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    await hook(f, "PostCompact", "s1");
+    const r = await hook(f, "UserPromptSubmit", "s1", { STUB_WHOAMI_MS: "2500", STUB_TRACE_MS: "2500", OPENRIG_REFOCUS_WORK_NODE: "" });
+    expect(r.killed).toBe(false);
+    expect(context(r)).toContain("Role file: no-record");
+    expect(context(r)).toContain("TRACE OK: work and topology");
+    expect(context(r)).not.toContain("ETIMEDOUT");
+    expect(stateOf(f, "s1")["pendingOn"]).toBeUndefined();
+  }, 30_000);
+
+  it("ends that first refocus inside 13.5 s, and gives the retry on the next prompt only the usual 2 s cap", async ({ expect, onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    await hook(f, "PostCompact", "s1");
+    const slow = { STUB_WHOAMI_MS: "30000", STUB_TRACE_MS: "30000", OPENRIG_REFOCUS_WORK_NODE: "" };
+    const first = await hook(f, "UserPromptSubmit", "s1", slow);
+    expect(first.killed).toBe(false);
+    expect(first.ms).toBeGreaterThan(9_000);
+    expect(first.ms).toBeLessThan(16_000);
+    expect(context(first)).toMatch(/TRACE GAP — spawnSync .* ETIMEDOUT/);
+    expect(stateOf(f, "s1")).toMatchObject({ pendingOn: "PostCompact" });
+    const retry = await hook(f, "UserPromptSubmit", "s1", { STUB_TRACE_MS: "2500" });
+    expect(retry.ms).toBeLessThan(3_500);
+    expect(context(retry)).toMatch(/TRACE GAP — spawnSync .* ETIMEDOUT/);
+  }, 40_000);
+
+  it("with no budget selected, completes lookups that together pass 4.5 s, inside the 60 s bound", async ({ expect, onTestFinished }) => {
+    // Lookups that together pass 4.5 s: a 5 s registration killed this. The hook itself starts 3 s late, so each lookup stays
+    // well under its cap and a pause of the machine doesn't end one.
     const lateStart = { NODE_OPTIONS: "--import data:text/javascript,await%20new%20Promise(r=>setTimeout(r,3000))" };
     const f = fixture(onTestFinished);
     const slow = { ...lateStart, STUB_WHOAMI_MS: "600", STUB_TRACE_MS: "600", STUB_CONTEXT_MS: "600", OPENRIG_REFOCUS_CONTENT_REF: "refocus/team.md",
@@ -164,7 +188,7 @@ describe.concurrent("refocus: the time budget", () => {
     expect(context(r)).toContain("TRACE OK: work and topology");
     expect(context(r)).toContain("CONFIGURED REFOCUS CONTENT");
     expect(stateOf(f, "s1")).toMatchObject({ firedOn: "UserPromptSubmit" });
-    // A content-REF seat with a slow whoami gets main's full 2 s trace, not a shorter one (completes on main in ~4.5 s).
+    // A content-REF seat with a slow whoami still gets a full trace, not a shortened one.
     const g = fixture(onTestFinished);
     await hook(g, "PostCompact", "s1");
     const ref = await hook(g, "UserPromptSubmit", "s1", { ...lateStart, STUB_WHOAMI_MS: "600", STUB_TRACE_MS: "600", STUB_CONTEXT_MS: "300",
@@ -174,10 +198,11 @@ describe.concurrent("refocus: the time budget", () => {
   }, 40_000);
 
   it("with no budget selected, still files the issue report after three slow failed attempts that ran past 4.5 s", async ({ expect, onTestFinished }) => {
-    // Default lookups keep their fixed 2 s caps, so a failed default attempt can end around 6 s. Its report gets its
-    // own window after that (the stub answers a report after 200 ms), so the third failure is reported and confirmed.
+    // The first attempt has the longer post-compaction budget. The retries keep the fixed 2 s caps, so each can end around
+    // 6 s. A report gets its own window after that (the stub answers one after 200 ms), so the third failure is reported
+    // and confirmed.
     const f = fixture(onTestFinished);
-    const slow = { STUB_WHOAMI_MS: "1900", STUB_TRACE_MS: "2500", STUB_CONTEXT_MS: "1900", OPENRIG_REFOCUS_CONTENT_REF: "refocus/team.md",
+    const slow = { STUB_WHOAMI_MS: "1900", STUB_TRACE_MS: "30000", STUB_CONTEXT_MS: "1900", OPENRIG_REFOCUS_CONTENT_REF: "refocus/team.md",
       OPENRIG_REFOCUS_WORK_NODE: "", OPENRIG_REFOCUS_TREES: "both" };
     await hook(f, "PostCompact", "s1");
     for (let attempt = 1; attempt <= 3; attempt++) {
