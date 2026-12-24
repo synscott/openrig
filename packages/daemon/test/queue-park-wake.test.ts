@@ -1382,6 +1382,14 @@ describe("S03 R25 — a park records its wake on the append-only transition", ()
       expect(wakesSent[0]!.text).toContain(`It ended as ${outcome}. Read it: rig queue show ${work.qitemId} --full --json`);
     });
 
+  it("quotes an id with a space in the command that reads the work", async () => {
+    const work = await repo.create({ qitemId: "qitem-review notes", sourceSession: "asker@rig", destinationSession: "gate@rig", body: "review it", nudge: false });
+    await repo.create({ sourceSession: "asker@rig", destinationSession: "asker@rig", body: "wait", blockedOn: work.qitemId, nudge: false });
+    repo.update({ qitemId: work.qitemId, actorSession: "gate@rig", state: "done", closureReason: "no-follow-on" });
+    await vi.waitFor(() => expect(sent.filter((call) => call.session === "asker@rig")).toHaveLength(1));
+    expect(sent.find((call) => call.session === "asker@rig")!.text).toContain("rig queue show 'qitem-review notes' --full --json");
+  });
+
   it("follows the work when it's handed on, and wakes the asker when the next seat finishes it", async () => {
     const work = await repo.create({ sourceSession: "asker@rig", destinationSession: "gate@rig", body: "review it", nudge: false });
     const wait = await repo.create({ sourceSession: "asker@rig", destinationSession: "asker@rig", body: "wait", blockedOn: work.qitemId, nudge: false });

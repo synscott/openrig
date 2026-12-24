@@ -2458,7 +2458,7 @@ export class QueueRepository {
         fromSession: input.fromSession,
         toSession: input.destinationSession,
         identityProvenance: input.identityProvenance,
-        bareBody: `${autoUnparkLine(input.blockerQitemId, input.qitemId)} It ended as ${input.blockerEndedAs}. Read it: rig queue show ${input.blockerQitemId} --full --json`,
+        bareBody: `${autoUnparkLine(input.blockerQitemId, input.qitemId)} It ended as ${input.blockerEndedAs}. Read it: rig queue show ${commandArgument(input.blockerQitemId)} --full --json`,
         tags: [AUTO_UNPARK_WAKE_TAG, WAKE_TRIGGER_OPENRIG_TAG, `${AUTO_UNPARK_BLOCKER_TAG_PREFIX}${input.blockerQitemId}`, `queue:return:${input.blockerQitemId}`],
       }))();
     } catch (err) {
