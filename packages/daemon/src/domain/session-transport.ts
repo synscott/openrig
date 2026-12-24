@@ -4120,7 +4120,7 @@ export class SessionTransport {
     };
     // #14: OpenRig's own earlier message still in the box is submitted before this one, so this one neither joins it nor,
     // under transport.draft_delivery refuse, is refused as if it were a person's draft. Only exactly that text, for the
-    // same occupant, counts (a collapsed label only with no writable client active since its paste); anything else is
+    // same occupant, counts (a collapsed label only if nobody used the terminal since its paste); anything else is
     // left alone and the draft rules apply as before.
     // A caller that cancels before the leftover's Enter gets none: the leftover stays OpenRig's for a later send.
     // Draft-aware preflight can also recognize a paste whose Enter was withheld. That record belongs to the guard,
@@ -4756,7 +4756,7 @@ export class SessionTransport {
     } : undefined;
     // Set once the text write has been handed to the adapter: from then on a throw is not "nothing sent".
     let writeIssued = false;
-    // #14: when OpenRig's paste went in, so a writable client active since then rules a collapsed label out as its own.
+    // #14: when OpenRig's paste went in, so use of the terminal since then rules a collapsed label out as its own.
     const pastedAt = this.now().getTime();
     const tagIssued = (error: unknown): never => {
       if (writeIssued && error && typeof error === "object") (error as { inputAttempted?: boolean }).inputAttempted = true;
@@ -5091,7 +5091,7 @@ export class SessionTransport {
 
   /** Where OpenRig's own typed text stands in a Claude seat's input box (#14): `full` (this text), `collapsed` (only
    *  Claude's collapsed label for a paste of its line count), `clear`, `other` (anything else, a person's paste of the
-   *  same shape included) or `unreadable`. `full` and `collapsed` also need no writable client active since the paste,
+   *  same shape included) or `unreadable`. `full` and `collapsed` also need nobody to have used the terminal since the paste,
    *  the draft-aware guard's rule for a late label (#1871/#2429): the text compare ignores whitespace so a wrapped row
    *  still matches, so a person's edit of only spaces or line breaks reads the same, and a label shows no text at all. */
   private async ownTypedText(sessionName: string, pane: string | null, text: string, pastedAt: number,
@@ -5120,11 +5120,11 @@ export class SessionTransport {
       shown = state === "staged" ? "full" : startupOwnCollapsedPaste(pane, text, "claude-code") ? "collapsed" : null;
       if (!shown) return startupNoInputLine(pane, "claude-code") ? "unreadable" : "other";
     }
-    if (typeof this.tmuxAdapter.lastClientActivity !== "function") return "other";
+    if (typeof this.tmuxAdapter.lastTerminalActivity !== "function") return "other";
     try {
-      const last = await this.tmuxAdapter.lastClientActivity(sessionName);
+      const last = await this.tmuxAdapter.lastTerminalActivity(sessionName);
       // tmux reports whole seconds, so activity in the paste's own second counts as after it.
-      return last === null || last + 1000 < pastedAt ? shown : "other";
+      return last + 1000 < pastedAt ? shown : "other";
     } catch {
       return "other";
     }

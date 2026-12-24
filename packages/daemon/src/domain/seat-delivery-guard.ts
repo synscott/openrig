@@ -161,6 +161,9 @@ export class SeatDeliveryGuard {
   /** When a writable tmux client of the seat last had activity (epoch ms, whole seconds); null when no writable client
    *  is attached; a rejection when that can't be known. */
   private inputActivity?: (target: GuardTarget) => Promise<number | null>;
+  /** When anyone last used the seat's session from a terminal, also someone who has detached since (epoch ms, whole
+   *  seconds); a rejection when that can't be known. */
+  private terminalActivity?: (target: GuardTarget) => Promise<number>;
   private inputAbsent?: (target: GuardTarget) => Promise<boolean>;
   /** Leaves the tmux mode a seat's pane is in (copy mode, say), through the seat's address: the exit deliver() uses. */
   private leaveMode?: (target: GuardTarget) => Promise<unknown>;
@@ -175,11 +178,13 @@ export class SeatDeliveryGuard {
   }
 
   attachInputInspection(inspect: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>, absent: (target: GuardTarget) => Promise<boolean>,
-    activity?: (target: GuardTarget) => Promise<number | null>, leaveMode?: (target: GuardTarget) => Promise<unknown>): void {
+    activity?: (target: GuardTarget) => Promise<number | null>, leaveMode?: (target: GuardTarget) => Promise<unknown>,
+    terminalActivity?: (target: GuardTarget) => Promise<number>): void {
     this.inspectInput = inspect;
     this.inputAbsent = absent;
     this.inputActivity = activity;
     this.leaveMode = leaveMode;
+    this.terminalActivity = terminalActivity;
   }
 
   /** Startup-only, before exposing routes or starting writers. A stopped operation cannot
@@ -618,13 +623,13 @@ export class SeatDeliveryGuard {
       const label = late ? COMPOSER_COLLAPSED_PASTE_PATTERN.exec(late) : null;
       // A label without a line count (`[Pasted text #K]`, a single-line paste) says only its paste ID (#2429).
       const countless = !!label && label[1] === undefined;
-      const collapsed = !!late && (!countless || !!this.inputActivity);
+      const collapsed = !!late && (!countless || !!this.terminalActivity);
       // A late label could be a person's own paste, made at the terminal where no OpenRig input shows it: any single line
-      // for a label without a count, and past the first re-read one of the same line count. It's ours only if no writable
-      // client was active since our paste; otherwise the paste stays, recorded as a leftover, with no Enter.
-      if (collapsed && (countless || rereads > 1) && await this.clientActiveSince(target, lease.staged!.pastedAt)) {
+      // for a label without a count, and past the first re-read one of the same line count. It's ours only if nobody
+      // used the terminal since our paste; otherwise the paste stays, recorded as a leftover, with no Enter.
+      if (collapsed && (countless || rereads > 1) && await this.terminalUsedSince(target, lease.staged!.pastedAt)) {
         this.keepLeftover(target, lease);
-        throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't confirm the collapsed paste is still its own: a terminal client was active since it was pasted. Automatic delivery is held.",
+        throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't confirm the collapsed paste is still its own: the terminal was used since it was pasted. Automatic delivery is held.",
           inputReadDiagnostic("draft-aware", input, "client_activity_since_paste"));
       }
       const owned = lease.staged && (composerContainsOwnedText(input, lease.staged.text)
@@ -683,14 +688,14 @@ export class SeatDeliveryGuard {
     }
   }
 
-  /** Whether a writable client of the seat was active since `since` (epoch ms). tmux reports whole seconds, so activity
-   *  in that second counts, and so does a time tmux can't report or a paste time that wasn't seen. With no activity
-   *  reader, as before a paste, there's nothing to check. */
-  private async clientActiveSince(target: GuardTarget, since: number | undefined): Promise<boolean> {
-    if (!this.inputActivity) return false;
+  /** Whether anyone used the seat's terminal since `since` (epoch ms), also someone who has detached. tmux reports whole
+   *  seconds, so activity in that second counts, and so does a time tmux can't report or a paste time that wasn't seen.
+   *  With no activity reader, as before a paste, there's nothing to check. */
+  private async terminalUsedSince(target: GuardTarget, since: number | undefined): Promise<boolean> {
+    if (!this.terminalActivity) return false;
     if (since === undefined) return true;
-    const last = await this.inputActivity(target).then(at => ({ at }), () => null);
-    return !last || (last.at !== null && last.at + CLIENT_ACTIVITY_PRECISION_MS >= since);
+    const last = await this.terminalActivity(target).catch(() => null);
+    return last === null || last + CLIENT_ACTIVITY_PRECISION_MS >= since;
   }
 
   /** Remembers this lease's paste, which gets no Enter now, so that a later delivery can recognize and submit it. */
@@ -701,13 +706,13 @@ export class SeatDeliveryGuard {
 
   /** A leftover paste is OpenRig's only while it's exactly there: the same occupant, no person's input through OpenRig
    * since, and its text or the label recorded for it. With no label recorded, one that fits the text is its own only if
-   * no writable client was active since the paste: by itself, a label first seen later proves nothing (#1871). */
+   * nobody used the terminal since the paste: by itself, a label first seen later proves nothing (#1871). */
   private async ownsLeftover(target: GuardTarget, input: ComposerInput): Promise<boolean> {
     const left = this.leftovers.get(target.nodeId);
     if (!left || !this.same(left.target, target) || left.humanEpoch !== (this.humanEpochs.get(target.nodeId) ?? 0)) return false;
     if (composerContainsOwnedText(input, left.text)) return true;
     if (left.collapsedPaste) return input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste;
-    return !!this.inputActivity && !!ownCollapsedPaste(input, left.text) && !await this.clientActiveSince(target, left.pastedAt);
+    return !!this.terminalActivity && !!ownCollapsedPaste(input, left.text) && !await this.terminalUsedSince(target, left.pastedAt);
   }
 
   /** The preflight recognized our withheld-Enter paste. Transport must let it reach the adapter's existing recovery

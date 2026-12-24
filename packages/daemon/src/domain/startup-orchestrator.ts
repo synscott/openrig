@@ -1943,13 +1943,13 @@ export class StartupOrchestrator {
 
   /** Whether the runtime refused the last startup turn: an attention readiness code now (Claude's "Login expired ·
    *  Please run /login" as its latest response reads login_required). An unavailable observation holds nothing back. */
-  /** Whether nobody has typed in the seat's terminal since startup's paste: tmux's last client activity before it (whole seconds,
+  /** Whether nobody has typed in the seat's terminal since startup's paste: tmux's last terminal activity before it (whole seconds,
    *  so activity in the paste's own second counts as after it), the rule ordinary sends use for a collapsed label. Unknown: no. */
   private async nothingTypedSince(tmuxSession: string, pastedAt: number): Promise<boolean> {
-    if (typeof this.tmuxAdapter.lastClientActivity !== "function") return false;
+    if (typeof this.tmuxAdapter.lastTerminalActivity !== "function") return false;
     try {
-      const last = await this.tmuxAdapter.lastClientActivity(tmuxSession);
-      return last === null || last + 1000 < pastedAt;
+      const last = await this.tmuxAdapter.lastTerminalActivity(tmuxSession);
+      return last + 1000 < pastedAt;
     } catch { return false; }
   }
 
