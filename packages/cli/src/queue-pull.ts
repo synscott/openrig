@@ -501,7 +501,7 @@ export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly
   // Accepting into another instance would let its commit clear the sender while this host's queue has no row.
   const checkedHostId = await deps.localDaemonHostId().catch(() => undefined);
   if (!checkedHostId) {
-    return { ok: false, error: `the daemon${deps.daemonUrl ? ` at ${deps.daemonUrl}` : " this command reached"} isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. ` +
+    return { ok: false, error: `the daemon${deps.daemonUrl ? ` at ${deps.daemonUrl}` : " this command reached"} isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz in time. ` +
       "A pull writes this host's queue, so it lists and clears nothing. Check OPENRIG_URL and this home's daemon, then run the pull again." };
   }
   const loaded = deps.loadRegistry();

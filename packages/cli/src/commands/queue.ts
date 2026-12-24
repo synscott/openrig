@@ -476,7 +476,7 @@ async function pullSenderNotLocal(client: DaemonClient, json: boolean): Promise<
   if (await client.isLocalInstance().catch(() => false)) return false;
   printResult(json, {
     error: "pull_sender_not_local",
-    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
+    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz in time. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
   }, 409);
   return true;
 }
@@ -710,9 +710,9 @@ export function readBackFieldsOf(request: Record<string, unknown>): { fields: Re
 }
 
 /** The daemon's host id: null when it reports none, undefined when it can't be read. */
-async function daemonSelfHostId(client: DaemonClient): Promise<string | null | undefined> {
+async function daemonSelfHostId(client: DaemonClient, timeoutMs = 1_000): Promise<string | null | undefined> {
   try {
-    const health = await client.get<{ selfHostId?: unknown }>("/healthz", { timeoutMs: 1_000 });
+    const health = await client.get<{ selfHostId?: unknown }>("/healthz", { timeoutMs });
     if (health.status !== 200) return undefined;
     return typeof health.data?.selfHostId === "string" && health.data.selfHostId ? health.data.selfHostId : null;
   } catch {
@@ -793,8 +793,8 @@ interface QueueHostTarget {
   /** #3269: the selected daemon's host id, the sender that daemon relays creates as: a remote answers or refuses a by-id
    *  request for this sender's own item that it keeps under another id. */
   sender?: string;
-  /** #3269: the selected daemon reports no host id, or it can't be read: the remote writes the row under the id and
-   *  names the other items that arrived under it. */
+  /** #3269: the selected daemon reports no host id, or for a read it can't be read: the remote uses the row under the id
+   *  and names the other items that arrived under it. A write whose sender can't be read is refused before this. */
   senderUnknown?: true;
 }
 
@@ -808,8 +808,11 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
   const remote = remoteHostOf(hostId);
   if (!remote) return { client: local, options: {} };
   // A --host naming the selected daemon's own id stays local, as create's does (the daemon's resolvesToLocalHost).
-  const sender = await daemonSelfHostId(local);
+  const sender = await daemonSelfHostId(local, 5_000);
   if (sender === remote) return { client: local, options: {} };
+  if (write && sender === undefined) {
+    return { error: "sender_host_unconfirmed", message: `--host ${remote}: the local daemon didn't say in time which host it is. Without that, the other host could change another sender's item under this id. Nothing was sent. Try again; if it repeats, check 'rig daemon status'.` };
+  }
   const identity = typeof local.senderIdentity === "function" ? await local.senderIdentity().catch(() => null) : null;
   const unprovenClient = !!identity && (identity.originUnknown || identity.session === undefined);
   const registry = (deps.hostRegistryLoader ?? loadHostRegistry)();
@@ -835,8 +838,8 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     entry: match.host.id,
     // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.
     // A client that marks its origin unknown, or names no seat, sends creates whose sender the remote couldn't record, and
-    // a daemon whose host id is missing or can't be read (a busy daemon's status read can time out) names none: these
-    // say the sender is unknown, so the remote decides on the items it has and never takes one of its rows as proven.
+    // a daemon whose host id is missing (or, for a read only, can't be read) names none: these say the sender is unknown,
+    // so the remote decides on the items it has and never takes one of its rows as proven.
     ...(typeof sender === "string" && sender && !unprovenClient ? { sender } : { senderUnknown: true as const }),
   };
 }
