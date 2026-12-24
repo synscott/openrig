@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { providerRoutes } from "../src/routes/provider.js";
+import { nodesRoutes } from "../src/routes/sessions.js";
 import type { ClaudeSeatRelaunch } from "../src/domain/provider/provider-service.js";
 import { seatSkillPaths, recordSeatSkillWrite, recordSeatSkillFollowing, cleanSeatSkills } from "../src/domain/seat-skill-storage.js";
 import type { RestoreOrchestratorDeps } from "../src/domain/restore-orchestrator.js";
@@ -1398,6 +1399,37 @@ describe("RestoreOrchestrator", () => {
       await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "successor") })
         .launchSingleNode(original.rigId, "worker");
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["successor"]));
+    });
+
+    // `rig launch <rig> --seats`, through its route: naming several seats asks for each one's own conversation, as naming one does.
+    it.each([
+      { chosen: "automatic", resumes: "successor" },
+      { chosen: "explicit", resumes: "predecessor" },
+    ])("a launch of named seats resumes the $resumes when the snapshot choice is $chosen", async ({ chosen, resumes }) => {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "predecessor" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes[0]!;
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+      const successor = sessionRegistry.registerSession(node.id, "r98-successor", "fresh");
+      sessionRegistry.updateResumeToken(successor.id, "claude_id", "successor");
+      sessionRegistry.updateStatus(successor.id, "detached"); // lost, not stopped
+      const claude = mockClaudeResume();
+      const restoreOrchestrator = createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", resumes) });
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo, sessionRegistry, restoreOrchestrator })) c.set(key as never, value as never);
+        await next();
+      });
+      app.route("/api/rigs/:rigId/nodes", nodesRoutes);
+      const res = await app.request(`/api/rigs/${original.rigId}/nodes/launch-subset`, { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seats: ["worker"], ...(chosen === "explicit" ? { snapshotId: periodic.id } : {}) }) });
+      const body = await res.json() as { launched?: Array<{ status: string }>; warnings?: string[] };
+      expect(vi.mocked(claude.resume).mock.calls).toHaveLength(1);
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining([resumes]));
+      expect(body.launched?.[0]?.status).toBe("resumed");
+      expect((body.warnings ?? []).some(warning => warning.includes("predates this seat's current conversation"))).toBe(chosen === "automatic");
     });
 
     it.each([true, false])("follows a lost session with a recorded id after a snapshot naming no occupant (started after it: %s)", async (startedAfter) => {

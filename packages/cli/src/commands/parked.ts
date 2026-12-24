@@ -8,6 +8,7 @@ interface SeatDiagnosis {
   seatNodeId: string;
   sessionName: string;
   parked: boolean | "indeterminate";
+  waitingOnBackgroundCommand?: { until: string };
   reason: string;
   activity: { value: string; needsInput: { count: number; reason: string | null }; decidedBy: string | null; confidence: string };
   obligations: {
@@ -37,7 +38,7 @@ function verdictWord(parked: boolean | "indeterminate"): string {
 }
 
 function renderSeat(d: SeatDiagnosis): void {
-  console.log(`${d.sessionName}: ${verdictWord(d.parked)} — ${d.reason}`);
+  console.log(`${d.sessionName}: ${d.waitingOnBackgroundCommand ? "waiting" : verdictWord(d.parked)} — ${d.reason}`);
   console.log(`  activity: ${d.activity.value}${d.activity.needsInput.count > 0 ? ` (needs-input x${d.activity.needsInput.count}: ${d.activity.needsInput.reason})` : ""} [decided by ${d.activity.decidedBy ?? "nothing — unknown"}; confidence ${d.confidence.activity}]`);
   console.log(`  obligations: ${d.obligations.openCount} open, ${d.obligations.heldCount} held [${d.obligations.scope}; ${d.obligations.complete ? "complete" : `MAY BE TRUNCATED at ${d.obligations.limit}`}]`);
   for (const item of d.obligations.items.slice(0, 10)) {
@@ -106,9 +107,9 @@ export function parkedCommand(): Command {
       console.log(`rig: ${verdictWord(rig.parked)} — ${rig.reason}`);
       if (rig.scope) console.log(`scope: rig ${rig.scope.rig} (from ${rig.scope.resolvedFrom})`);
       for (const d of rig.seats) {
-        // The interesting cells are parked + indeterminate, and a seat holding an event-only hold: it's never reminded,
-        // so this is where it's shown.
-        if (d.parked === false && !d.obligations.held?.some((h) => h.eventOnly)) continue;
+        // The interesting cells are parked + indeterminate, a seat waiting on its own background command, and a seat holding
+        // an event-only hold: it's never reminded, so this is where it's shown.
+        if (d.parked === false && !d.waitingOnBackgroundCommand && !d.obligations.held?.some((h) => h.eventOnly)) continue;
         renderSeat(d);
       }
     });

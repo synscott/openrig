@@ -4,6 +4,7 @@ import {
   type AgentActivityStore,
 } from "../agent-activity-store.js";
 import type { SeatActivityService } from "../seat-activity-service.js";
+import { codexResetAt, STATED_MINUTE_MS } from "./codex-limit-reset.js";
 
 /**
  * Codex usage-limit banner detector (#763).
@@ -302,11 +303,22 @@ function storedHeldLimit(store: BannerStore, sessionName: string, latest: Return
   try { return store.heldUsageLimitForSession(sessionName, "codex"); } catch { return null; }
 }
 
+/** The reset the visible banner states. The limit already on record says which day an undated time is on: the banner can
+ *  stay on screen past midnight, when the same words would name the next day. */
+function bannerResetAt(store: BannerStore, sessionName: string, banner: CodexLimitBanner, observedAt: Date): string | null {
+  const latest = store.getLatestForNode({ sessionName });
+  const recorded = latest?.resetsAt ?? storedHeldLimit(store, sessionName, latest)?.resetsAt;
+  if (recorded && codexResetAt(banner.resetText, new Date(recorded)) === recorded) return recorded;
+  return codexResetAt(banner.resetText, observedAt);
+}
+
 export function recordCodexLimitBanner(deps: {
   store: BannerStore;
   resolveGeneration: (sessionName: string) => string | null;
   sessionName: string;
   banner: CodexLimitBanner | null;
+  /** The reset the banner states. With no banner, the reset that ended the limit. */
+  resetsAt?: string | null;
   now?: () => Date;
 }): boolean {
   const nowFn = deps.now ?? (() => new Date());
@@ -325,7 +337,7 @@ export function recordCodexLimitBanner(deps: {
     return deps.store.recordHookEvent({
       runtime: "codex", sessionName: deps.sessionName,
       hookEvent: "Notification", subtype: "usage_limit_cleared",
-      occurredAt: new Date(nowMs).toISOString(), generation,
+      occurredAt: new Date(nowMs).toISOString(), generation, resetsAt: deps.resetsAt,
     }).ok;
   }
   if (latest?.rawEvent === "at_limit") {
@@ -346,6 +358,7 @@ export function recordCodexLimitBanner(deps: {
     hookEvent: "at_limit",
     subtype: deps.banner.resetText,
     generation: deps.resolveGeneration(deps.sessionName),
+    resetsAt: deps.resetsAt,
   });
   lastRecordedBySession.set(deps.sessionName, deps.banner.resetText);
   if (lastRecordedBySession.size > LAST_RECORDED_CAP) {
@@ -357,8 +370,9 @@ export function recordCodexLimitBanner(deps: {
 
 /**
  * One sweep's banner reading: recorded as above, and held by the activity oracle too, so the seat reads unknown with its
- * usage limit while the banner shows rather than idle, and a newer capture without it ends the limit. The banner is read
- * from the pane, so the sampling rung holds it. It states no reset OpenRig can read, so resetsAt is null.
+ * usage limit while the banner shows rather than idle, and a newer capture without it ends the limit. So does the reset
+ * the banner states: an idle seat keeps the old banner until its next turn. With no readable reset, only the banner says.
+ * The banner is read from the pane, so the sampling rung holds it.
  */
 export function observeCodexLimitBanner(deps: {
   store: BannerStore;
@@ -368,9 +382,12 @@ export function observeCodexLimitBanner(deps: {
   banner: CodexLimitBanner | null;
   observedAt: Date;
 }): void {
+  const resetsAt = deps.banner && bannerResetAt(deps.store, deps.sessionName, deps.banner, deps.observedAt);
+  const reset = resetsAt !== null && deps.observedAt.getTime() >= Date.parse(resetsAt) + STATED_MINUTE_MS;
+  const banner = reset ? null : deps.banner;
   recordCodexLimitBanner({ store: deps.store, resolveGeneration: deps.resolveGeneration, sessionName: deps.sessionName,
-    banner: deps.banner, now: () => deps.observedAt });
+    banner, resetsAt, now: () => deps.observedAt });
   const at = deps.observedAt.toISOString();
-  if (deps.banner) deps.oracle.holdUsageLimit(deps.sessionName, { rung: "window-sampling", observedAt: at, resetsAt: null });
+  if (banner) deps.oracle.holdUsageLimit(deps.sessionName, { rung: "window-sampling", observedAt: at, resetsAt });
   else deps.oracle.releaseUsageLimit(deps.sessionName, at);
 }

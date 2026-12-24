@@ -51,7 +51,7 @@ describe("waitForKernelReady deadline bounds", () => {
       setTimeout(() => {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ kernel_state: "ready", variant: "fixture" }));
-      }, 400);
+      }, 5_000).unref();
     });
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -63,9 +63,10 @@ describe("waitForKernelReady deadline bounds", () => {
     const elapsed = performance.now() - start;
 
     server.close();
+    server.closeAllConnections();
 
     expect(result.ok).toBe(false);
-    expect(elapsed).toBeLessThan(350);
+    expect(elapsed).toBeLessThan(4_000);
   });
 
   it("bounds delayed body chunk reads to the wait deadline", async () => {
@@ -75,7 +76,7 @@ describe("waitForKernelReady deadline bounds", () => {
       res.write('{"kernel_state":"');
       setTimeout(() => {
         res.end('ready","variant":"fixture"}');
-      }, 400);
+      }, 5_000).unref();
     });
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -87,9 +88,10 @@ describe("waitForKernelReady deadline bounds", () => {
     const elapsed = performance.now() - start;
 
     server.close();
+    server.closeAllConnections();
 
     expect(result.ok).toBe(false);
-    expect(elapsed).toBeLessThan(350);
+    expect(elapsed).toBeLessThan(4_000);
   });
 
   it("resolves promptly when kernel reports ready within deadline", async () => {

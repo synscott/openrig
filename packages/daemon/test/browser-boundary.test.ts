@@ -116,13 +116,12 @@ describe("discovery controls", () => {
   });
 
   it("a timed-out lookup is bounded and never delays loopback/IP requests", async () => {
+    // The lookup never answers and may take ten minutes, so an answer at all shows that this request didn't wait for it.
+    const unhurried = guarded({ discoverSelfNames: () => new Promise<string[]>(() => {}), discoveryTimeoutMs: 600_000 });
+    expect((await unhurried.send({ host: "127.0.0.1:7433" })).status).toBe(200);
+    // Without the bound this would never be answered.
     const g = guarded({ discoverSelfNames: () => new Promise<string[]>(() => {}), discoveryTimeoutMs: 50 });
-    const t0 = Date.now();
-    expect((await g.send({ host: "127.0.0.1:7433" })).status).toBe(200);
-    expect(Date.now() - t0).toBeLessThan(40);
-    const t1 = Date.now();
     expect((await g.send({ host: `${SELF}:7433` })).status).toBe(403);
-    expect(Date.now() - t1).toBeLessThan(1000);
   });
 
   it("an unrecognized name triggers at most one bounded re-lookup per window, single-flight", async () => {

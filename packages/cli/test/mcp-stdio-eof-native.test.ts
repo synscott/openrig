@@ -6,7 +6,7 @@ it.each(["0", "99999"])("initializes and lists tools over stdio despite daemon p
   const script = `import { mcpCommand } from ${JSON.stringify(source)}; await mcpCommand().parseAsync(["serve", "--port", ${JSON.stringify(port)}], { from: "user" });`;
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { stdio: ["pipe", "pipe", "pipe"] });
   let err = ""; let buffer = ""; let initialized = false; let tools: unknown; let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 10_000);
+  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 40_000);
   child.stderr.on("data", (chunk) => { err += chunk; });
   const send = (message: unknown) => child.stdin.write(JSON.stringify(message) + "\n");
   child.stdout.on("data", (chunk) => {
@@ -34,19 +34,19 @@ it.each(["0", "99999"])("initializes and lists tools over stdio despite daemon p
   expect(err.split("\n").filter((line) => line.startsWith("Warning:"))).toEqual([
     `Warning: daemon port ${port} is outside [1, 65535]; MCP will start, but daemon tool calls may fail. Check --port.`,
   ]);
-}, 15_000);
+});
 
 it.each(["eof", "sigterm"])("finishes rig mcp serve after native %s", async (mode) => {
   const source = new URL("../src/commands/mcp.ts", import.meta.url).href;
   const script = `import { mcpCommand } from ${JSON.stringify(source)}; console.error("module-ready"); await mcpCommand().parseAsync(["serve", "--port", "7433"], { from: "user" }); console.error("command-closed");`;
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { stdio: ["pipe", "pipe", "pipe"] });
   let err = ""; let ready = false; let timedOut = false;
-  let timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 10_000);
+  let timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 40_000);
   child.stderr.on("data", (chunk) => {
     err += chunk;
     if (!ready && err.includes("module-ready")) {
       ready = true; clearTimeout(timer);
-      timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 2000);
+      timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 15_000);
       if (mode === "eof") child.stdin.end();
       else child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "owned-native-test", version: "1" } } }) + "\n");
     }

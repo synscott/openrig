@@ -80,7 +80,7 @@ test("the gate's own runs are never stopped by its lock", async (t) => {
   writeFileSync(join(bin, "npm"), `#!/bin/sh\nexec "${join(scripts, "run-capped.sh")}" 128M echo "inside: npm $*"\n`, { mode: 0o755 });
   // gate-clean-env.sh drops every OPENRIG_ variable, this test's port too: this stand-in node puts the port back.
   writeFileSync(join(bin, "node"), `#!/bin/sh\nOPENRIG_GATE_LANE_PORT=${port} exec "${process.execPath}" "$@"\n`, { mode: 0o755 });
-  const r = await run(join(scripts, "gate-clean-env.sh"), [], { PATH: `${bin}:${env.PATH}`, OPENRIG_GATE_ALLOW_SOFT_CAP: "1" });
+  const r = await run(join(scripts, "gate-clean-env.sh"), [], { PATH: `${bin}:${env.PATH}`, OPENRIG_GATE_MEMORY_MAX: "256M" });
   assert.equal(r.code, 0, r.output);
   assert.match(r.output, /^inside: npm run gate$/m);
 });

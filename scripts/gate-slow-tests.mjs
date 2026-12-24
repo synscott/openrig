@@ -29,8 +29,8 @@ export function slowTestReader(limitMs = LIMIT_MS) {
     },
     note() {
       // The default reporter prints a line for every file; the one Vitest picks for agents only for failed ones.
-      if (!timed) return "gate-slow-tests: NO TEST TIMES in the output, so slow tests can't be listed (a note, not a failure)";
-      const head = `gate-slow-tests: ${slow.length} test(s) took longer than ${limitMs / 1000} s (a note, not a failure)`;
+      const head = timed ? `gate-slow-tests: ${slow.length} test(s) took longer than ${limitMs / 1000} s (a note, not a failure)`
+        : `gate-slow-tests: NO TEST TIMES for files that passed, so slow tests can be missing here${slow.length ? "; seen:" : ""} (a note, not a failure)`;
       return [head, ...slow.sort((a, b) => b.ms - a.ms).map((t) => `  ${(t.ms / 1000).toFixed(1)} s  ${t.file} > ${t.name}`)].join("\n");
     },
   };
@@ -55,8 +55,10 @@ function main([command, ...args]) {
     const end = () => {
       process.stdout.write(`${reader.note()}\n`, () => process.exit(code ?? 128 + constants.signals[signal]));
     };
-    // Something a test left behind can hold the output open: don't wait for it longer than this.
+    // Something a test left behind can hold the output open. So wait only while output still arrives, and never long.
     const late = setTimeout(end, 2_000);
+    const latest = Date.now() + 30_000;
+    child.stdout.on("data", () => { if (Date.now() < latest) late.refresh(); });
     child.on("close", () => { clearTimeout(late); end(); });
   });
 }

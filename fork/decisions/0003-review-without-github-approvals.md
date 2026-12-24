@@ -11,8 +11,8 @@ the author looked. There is no AI-reviewer app on the repository and none is wan
 ## Decision
 
 - Every pull request is reviewed by an OpenRig reviewer seat that did not write the change. main-lead
-  routes the review as a queue row. The reviewer writes findings into the pull request body (a "Review" section) and
-  closes the row; it scrutinizes any changed test expectation.
+  routes the review as a queue row, before the first push. The reviewer writes findings into the row and closes it; the
+  author puts the outcome in the pull request's Review section. The reviewer scrutinizes any changed test expectation.
 - The ship loop counts the review through the check `reviewer-seat`, and never treats a GitHub approval as a person's
   (`approvedByHuman` is always false). The check follows the review row through hand-offs and passes only a finished
   review of the current head: the row closed `done` / `no-follow-on` and tagged `reviewed:<sha>` with the head SHA,

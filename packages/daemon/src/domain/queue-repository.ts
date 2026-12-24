@@ -264,6 +264,9 @@ const BLOCKER_WAKE_PREFIX = `${WAKE_INTENT_PREFIX}blocker-`;
 const HOSTED_WAKE_ACCEPTED_TAG = "queue:hosted-wake-accepted";
 /** A first failed intent with typed no-input proof permits one return retry; a claim consumes it. */
 const WAKE_PRE_INPUT_FAILURE_TAG = "queue:wake-pre-input-failure";
+/** On a refused notice while a retry holds its claim and hasn't reached the write: a daemon that stops there typed nothing,
+ *  so the next one puts the notice back. The claim's own proof (above), if it consumed one, follows after a colon. */
+const UNSENT_CLAIM_TAG = "queue:unsent-claim";
 /** On a holder's notice whose latest try a prompt or a draft refused. A row can have several notices, one for each handoff
  *  that overrode its holder, but keeps one result, so each notice keeps its own refusal. */
 const WAKE_REFUSED_TAG_PREFIX = "queue:wake-refused:";
@@ -2691,6 +2694,14 @@ export class QueueRepository {
     this.db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify(tags), outboxId);
   }
 
+  private setUnsentClaim(outboxId: string, mark: string | null): void {
+    const before = this.outbox!.getById(outboxId)?.tags ?? [];
+    const tags = before.filter(tag => !tag.startsWith(UNSENT_CLAIM_TAG));
+    if (mark) tags.push(mark);
+    else if (tags.length === before.length) return;
+    this.db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(tags.length ? JSON.stringify(tags) : null, outboxId);
+  }
+
   private setWakeRefusal(outboxId: string, refusal: WakeRefusal | null): void {
     const before = this.outbox?.getById(outboxId)?.tags ?? [];
     const tags = before.filter(tag => !tag.startsWith(WAKE_REFUSED_TAG_PREFIX));
@@ -2779,7 +2790,11 @@ export class QueueRepository {
           transitionNote: `queue wake binding reconciled ${JSON.stringify({ outboxId: entry.outboxId, from: frozen, to: rebound })}`,
         });
       }
-      if (entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG)) this.setWakePreInputFailure(entry.outboxId, false);
+      const proof = entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG) === true;
+      if (proof) this.setWakePreInputFailure(entry.outboxId, false);
+      // Only a retry of a refused notice: it never goes to the hook bridge, so performWakeSend always hears when its text goes in.
+      this.setUnsentClaim(entry.outboxId, !retry || entry.deliveryState !== "failed" ? null
+        : proof ? `${UNSENT_CLAIM_TAG}:${WAKE_PRE_INPUT_FAILURE_TAG}` : UNSENT_CLAIM_TAG);
       this.bindFirstTarget(entry);
       attempted.add(entry.outboxId);
       return true;
@@ -2852,7 +2867,7 @@ export class QueueRepository {
     // no longer refuses those), or a successor already swept — is finalized
     // `failed`, never sent as a real wake.
     if (!intent.auditPointer || !this.getById(intent.auditPointer)) {
-      this.outbox.finalizeDelivery(outboxId, "failed");
+      this.db.transaction(() => { this.setUnsentClaim(outboxId, null); this.outbox!.finalizeDelivery(outboxId, "failed"); })();
       return "failed";
     }
     const qitemId = intent.auditPointer ?? outboxId;
@@ -2893,6 +2908,7 @@ export class QueueRepository {
       for (const entry of group) {
         if (keep.includes(entry)) continue;
         this.db.transaction(() => {
+          this.setUnsentClaim(entry.outboxId, null);
           const restored = this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'").run(entry.deliveryState, entry.outboxId);
           // This member never reached transport input, so its earlier failed-attempt proof still applies.
           if (restored.changes && entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG)) this.setWakePreInputFailure(entry.outboxId, true);
@@ -2913,7 +2929,9 @@ export class QueueRepository {
     if (outcome.notAdmitted || group.length === 1 && outcome.preInputFailure === true && intent.auditPointer && this.transferFence(intent.auditPointer)) {
       for (const entry of group) {
         if (released.includes(entry)) continue;
+        // With the state, here and below: a stop between the two would leave an unmarked claim, which counts as uncertain.
         this.db.transaction(() => {
+          this.setUnsentClaim(entry.outboxId, null);
           const restored = this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
             .run(entry.deliveryState, entry.outboxId);
           // The claim cleared the earlier failed attempt's proof that nothing was written; this attempt wrote nothing either.
@@ -2928,6 +2946,7 @@ export class QueueRepository {
     if (group.length === 1 && (outcome.preInputFailure === true || outcome.classified === "retained") && this.keptNoticeScrubbedSinceClaim(intent.outboxId)
       && ["sending", "retained"].includes(this.outbox.getById(intent.outboxId)?.deliveryState ?? "")) {
       this.db.transaction(() => {
+        this.setUnsentClaim(intent.outboxId, null);
         this.outbox!.withdrawDraftHeld(intent.outboxId);
         this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state IN ('sending', 'retained')")
           .run(intent.deliveryState, intent.outboxId);
@@ -2959,6 +2978,7 @@ export class QueueRepository {
       })();
       const wakeEvent = this.db.transaction(() => {
         if (!endedByGuard && !this.wakeOutcomeStale(intent)) this.recordNudgeAttempt(qitemId, nudgeResult, outcome.usageLimit);
+        this.setUnsentClaim(intent.outboxId, null);
         if (finalState) this.outbox!.finalizeDelivery(intent.outboxId, finalState);
         if (intent.outboxId.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX)) this.setWakeRefusal(intent.outboxId, finalState === "failed" ? wakeRefusalOf(nudgeResult) : null);
         // Only a first attempt creates proof: an actual retry consumes it even if it again fails before input.
@@ -3039,9 +3059,22 @@ export class QueueRepository {
   }
 
   /** Once at startup, mark abandoned live claims unknown before recovery makes a
-   * new attempt. Never run inside a drain: another drain may still own a live send. */
+   * new attempt. Never run inside a drain: another drain may still own a live send.
+   * A refused notice whose retry had only claimed it goes back as it was, still owed. */
   reconcileAbandonedWakeIntents(): number {
     if (!this.outbox) return 0;
+    this.db.transaction(() => {
+      const marked = this.db.prepare(`SELECT outbox_id AS id, delivery_state AS state, mark.value AS mark FROM outbox_entries,
+          json_each(CASE WHEN json_valid(outbox_entries.tags) THEN outbox_entries.tags ELSE '[]' END) AS mark
+        WHERE instr(tags, ?) > 0 AND substr(outbox_id, 1, ?) = ? AND substr(mark.value, 1, ?) = ?`)
+        .all(UNSENT_CLAIM_TAG, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, UNSENT_CLAIM_TAG.length, UNSENT_CLAIM_TAG) as Array<{ id: string; state: string; mark: string }>;
+      for (const { id, state, mark } of marked) {
+        this.setUnsentClaim(id, null);
+        if (state !== "sending") continue; // the send recorded its own result before the stop
+        this.db.prepare("UPDATE outbox_entries SET delivery_state = 'failed' WHERE outbox_id = ?").run(id);
+        if (mark !== UNSENT_CLAIM_TAG) this.setWakePreInputFailure(id, true);
+      }
+    })();
     return this.outbox.reconcileAbandonedSending(WAKE_INTENT_PREFIX);
   }
 
@@ -3289,13 +3322,19 @@ export class QueueRepository {
   /** Seats with a wake refused for a draft, each with its newest try's time, for the periodic offer. Read from the rows, so
    *  a restart keeps them. */
   draftRefusedWakeSeats(): Array<{ session: string; newest: string }> {
+    return this.newestBySeat(this.promptRefusedWakes().filter(row => row.draft).map(row => ({ address: row.destination_session, at: row.last_nudge_attempt ?? "" })))
+      .map(([session, newest]) => ({ session, newest }));
+  }
+
+  /** Each seat's newest time, for the periodic offers, by its tmux session's name: a row can name the seat by its other
+   *  address, but its activity and its pane are known by this one, and each pass takes the rows of every address. */
+  private newestBySeat(rows: ReadonlyArray<{ address: string; at: string }>): Array<[session: string, at: string]> {
     const newest = new Map<string, string>();
-    for (const row of this.promptRefusedWakes()) {
-      if (!row.draft) continue;
-      const at = row.last_nudge_attempt ?? "";
-      if (at >= (newest.get(row.destination_session) ?? "")) newest.set(row.destination_session, at);
+    for (const { address, at } of rows) {
+      const session = physicalSessionName(this.db, address);
+      if (at >= (newest.get(session) ?? "")) newest.set(session, at);
     }
-    return [...newest].map(([session, at]) => ({ session, newest: at }));
+    return [...newest];
   }
 
   /** Why this wake is owed after a refusal: a holder's notice by its own tag, or by its row's result if it was refused
@@ -3535,14 +3574,14 @@ export class QueueRepository {
     // Only this wake's tries count, those after the row's last meaningful transition, as the pass counts them: a try from
     // an earlier wake of the same row doesn't stand for a new hold that has had none.
     const since = lastMeaningfulTransitionMany(this.db, rows.map(row => row.qitemId));
-    const lastTry = new Map<string, string>();
+    const tries: Array<{ address: string; at: string }> = [];
     for (const row of rows) {
       const tried = (this.db.prepare(`SELECT MAX(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND transition_id > ?
         AND transition_note LIKE '${LADDER_ATTEMPT_PREFIX}%'`).get(row.qitemId, since.get(row.qitemId)?.id ?? 0) as { ts: string | null }).ts;
       const at = tried ?? row.heldAt;
-      if (at !== null && at > (lastTry.get(row.session) ?? "")) lastTry.set(row.session, at);
+      if (at) tries.push({ address: row.session, at });
     }
-    return [...lastTry].map(([session, at]) => ({ session, lastTry: at }));
+    return this.newestBySeat(tries).map(([session, lastTry]) => ({ session, lastTry }));
   }
 
   /** Seats with a draft-held delivery pass running, so overlapping idle observations don't race each other. */
@@ -3556,7 +3595,8 @@ export class QueueRepository {
 
   /** The seats holding draft-held messages, for the periodic offer (createDraftHeldReoffer); none without an outbox. */
   draftHeldSeats(): Array<{ session: string; newest: string }> {
-    return this.outbox?.draftHeldSeats() ?? [];
+    return this.newestBySeat((this.outbox?.draftHeldSeats() ?? []).map(({ session, newest }) => ({ address: session, at: newest })))
+      .map(([session, newest]) => ({ session, newest }));
   }
 
   /** Messages held only for a draft in the seat's input (tagged {@link DRAFT_HELD_ELIGIBLE_TAG} when first held) go once the
@@ -3755,6 +3795,8 @@ export class QueueRepository {
       const row = this.getById(qitemId);
       return !!row && isBlockerLive(row.state) && row.destinationSession === destinationSession;
     };
+    // Called just before anything can go out: a claim that stops after it is uncertain.
+    const claimUsed = () => { if (retry) this.db.transaction(() => { for (const id of committedOutboxIds ?? []) this.setUnsentClaim(id, null); })(); };
     const starting = committedOutboxIds ? undefined : this.standbyWake?.(destinationSession, owed);
     if (starting) {
       if (!await starting) return { classified: "failed", nudgeResult: "failed:standby-resume-not-confirmed" };
@@ -3796,6 +3838,7 @@ export class QueueRepository {
     // A hosted member with a trigger: ring it. Accepted is indeterminate, never verified: pickup is its claim.
     if (destClass.class === "hosted") {
       const row = this.getById(qitemId);
+      claimUsed();
       return ringHostedWake({ qitemId, destination: destinationSession, summary: row?.summary ?? null, source: sourceSession ?? row?.sourceSession ?? null },
         destClass.wake, { fetchImpl: this.hostedWakeFetch });
     }
@@ -3848,6 +3891,8 @@ export class QueueRepository {
             throw new DeliveryGuardError("draft_wake_superseded", "A scrub blanked this holder notice after it was claimed; its old text was not written.");
           }
         } } : {}),
+        // Not beforeWrite: that also runs before the text is loaded and the input box is read, when nothing is typed yet.
+        ...(retry && committedOutboxIds ? { beforeOwnText: claimUsed } : {}),
         deliveryId: committedOutboxIds ? undefined : deliveryId, auditPointer: qitemId, queueWake: true,
         ...(trigger === "openrig" ? { openrigNotice: true as const } : {}), ...(admission.urgentBy ? { urgent: { by: admission.urgentBy } } : {}),
         // A nudge, like a stored wake, is checked by the one applicability rule, so a hold-mode seat does not keep an obsolete one and fold the
@@ -7190,6 +7235,11 @@ export class QueueRepository {
   /** OPR.0.7.0.12 — the current park's recorded continuation, bounded (see the transition log). */
   currentParkContinuation(qitemId: string): string | null {
     return this.transitionLog.currentParkContinuation(qitemId);
+  }
+
+  /** The current park's latest note by a seat or person (see the transition log). */
+  currentParkNote(qitemId: string): string | null {
+    return this.transitionLog.currentParkNote(qitemId);
   }
 
   listTransitions(qitemId: string): Array<ReturnType<QueueTransitionLog["listForQitem"]>[number] & { wake?: ReturnType<QueueWakeRepository["getForTransition"]> }> {

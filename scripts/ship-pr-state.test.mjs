@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { buildState, followHandoffs, gateCheck, knownFailuresOnly, logBelongsTo, parseGateLog, reviewerCheck } from "./ship-pr-state.mjs";
 
 const HEAD = "a".repeat(40);
@@ -46,7 +51,7 @@ test("the state never counts a GitHub approval as a person's, and keeps only ope
     { id: "t2", isResolved: true, isOutdated: false, comments: { nodes: [] } },
     { id: "t3", isResolved: false, isOutdated: true, comments: { nodes: [] } },
   ];
-  const state = buildState({ pr, threads, verdict: passing, reviewRow: reviewed(HEAD) });
+  const state = buildState({ pr, threads, verdict: passing, reviewRows: [reviewed(HEAD)] });
   assert.equal(state.approvedByHuman, false);
   assert.equal(state.reviewDecision, null);
   assert.deepEqual(state.checks.map(({ name, status }) => [name, status]), [["gate", "success"], ["reviewer-seat", "success"]]);
@@ -104,6 +109,11 @@ test("a gate log is read per suite: its HEAD, each suite's summary, and each fai
     { package: "daemon", file: "test/startup.test.ts", test: "createDaemon startup composition > the omp/0 launch" },
     { package: "cli", file: "test/doctor.test.ts", test: "runDoctorChecks > settles a held body" },
   ]);
+  // In colour, Vitest prints the project as " parallel " on a background, not as |parallel|.
+  const coloured = "\u001b[31m\u001b[1m\u001b[7m FAIL \u001b[27m\u001b[22m\u001b[39m \u001b[30m\u001b[46m parallel \u001b[49m\u001b[39m test/startup.test.ts\u001b[2m > \u001b[22mcreateDaemon startup composition\u001b[2m > \u001b[22mthe omp/0 launch";
+  assert.deepEqual(parseGateLog(gateLog([suite("daemon", [coloured])])).failures, [log.failures[0]]);
+  const passed = "     ✓ terminal FAIL releases the wake barrier without an answer 753ms";
+  assert.equal(parseGateLog(gateLog([suite("daemon", [passed], { failed: 0 })])).failures.length, 0);
   const broken = parseGateLog(gateLog([suite("daemon", [" FAIL  test/broken.test.ts [ test/broken.test.ts ]"])]));
   assert.deepEqual(broken.failures, [{ package: "daemon", file: "test/broken.test.ts", test: null }]);
   assert.equal(parseGateLog(gateLog([suite("tui")])).failures.length, 0, "the gate's own trailer after the last suite isn't a failure");
@@ -174,4 +184,42 @@ test("a reviewed:<sha> tag counts only when the reviewer who closed the row adde
     "closed by someone other than the row's destination");
   assert.equal(reviewerCheck(row(undefined), HEAD, AUTHOR).status, "pending", "no transition log");
   assert.equal(reviewerCheck(row([{ ...tagged(HEAD), transitionNote: "tags added: [not json" }, closed()]), HEAD, AUTHOR).status, "pending");
+});
+
+/** Runs the script with stand-ins for gh and rig that answer from files, and gives its reviewer-seat statuses. */
+function reviewStatuses(t, rows, args) {
+  const dir = mkdtempSync(join(tmpdir(), "ship-pr-state-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const save = (name, value) => writeFileSync(join(dir, name), JSON.stringify(value));
+  for (const folder of ["bin", "show", "transitions"]) mkdirSync(join(dir, folder));
+  save("pr", pr);
+  save("api", { data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } });
+  save("verdict", passing);
+  for (const [id, { transitions = [], ...row }] of Object.entries(rows)) {
+    save(`show/${id}`, { ...row, qitemId: id });
+    save(`transitions/${id}`, transitions);
+  }
+  writeFileSync(join(dir, "bin/gh"), `#!/bin/sh\ncat "${dir}/$1"\n`, { mode: 0o755 });
+  writeFileSync(join(dir, "bin/rig"), `#!/bin/sh\ncat "${dir}/$2/$3"\n`, { mode: 0o755 });
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./ship-pr-state.mjs", import.meta.url)),
+    "--pr", "10", "--verdict", join(dir, "verdict"), "--author", AUTHOR, ...args],
+  { cwd: dir, encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}` } });
+  if (r.status !== 0) return { exit: r.status };
+  return JSON.parse(r.stdout).checks.filter(({ name }) => name === "reviewer-seat").map(({ status }) => status);
+}
+
+test("each --review-row gets its own check, so one missing review keeps the pull request from being ready", (t) => {
+  const open = { state: "pending", destinationSession: REVIEWER };
+  const rows = { seat: reviewed(HEAD), codex: reviewed(HEAD), open, old: reviewed("b".repeat(40)),
+    asked: { state: "handed-off", closureReason: "handed_off_to", successors: [{ qitemId: "seat" }] } };
+  const statuses = (...ids) => reviewStatuses(t, rows, ids.flatMap((id) => ["--review-row", id]));
+  assert.deepEqual(statuses(), []);
+  assert.deepEqual(statuses("seat"), ["success"]);
+  assert.deepEqual(statuses("seat", "codex"), ["success", "success"]);
+  assert.deepEqual(statuses("seat", "open"), ["success", "pending"]);
+  assert.deepEqual(statuses("open", "seat"), ["pending", "success"]);
+  assert.deepEqual(statuses("seat", "old"), ["success", "pending"], "a review of an earlier head");
+  assert.deepEqual(statuses("seat", "seat"), ["success", "pending"], "the same row twice");
+  assert.deepEqual(statuses("asked", "seat"), ["success", "pending"], "two rows that lead to the same review");
+  assert.deepEqual(statuses("seat", ""), { exit: 2 }, "a row id that came out empty");
 });

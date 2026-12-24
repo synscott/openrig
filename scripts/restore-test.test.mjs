@@ -1,11 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { backupOpenRig, credentialEntries } from "./backup-openrig.mjs";
+import { backupOpenRig, credentialEntries, sha256 } from "./backup-openrig.mjs";
 import { restoreTest } from "./restore-test.mjs";
 
 const REAL_DIST = new URL("../packages/daemon/dist/db/", import.meta.url).pathname;
@@ -27,6 +27,17 @@ function fixture(t, applied = []) {
   writeFileSync(join(home, "activity-endpoint.json"), '{"url":"http://127.0.0.1:1","token":"synthetic-activity-token"}\n');
   writeFileSync(join(home, "activity-hook-token"), "synthetic-hook-token\n");
   for (const dir of ["private", "authority"]) { mkdirSync(join(home, dir)); writeFileSync(join(home, dir, "x"), "synthetic\n"); }
+  // Network keys and seat credentials: ordinary file names inside a credential folder.
+  mkdirSync(join(home, "network-secrets", "neti-1"), { recursive: true });
+  writeFileSync(join(home, "network-secrets", "neti-1", "key.json"), "{}\n");
+  mkdirSync(join(home, "environment-secrets", "b1"), { recursive: true });
+  writeFileSync(join(home, "environment-secrets", "b1", "work.json"), "{}\n");
+  writeFileSync(join(home, "terminal-token"), "synthetic\n");
+  mkdirSync(join(home, "state", "omp", "seat", "agent"), { recursive: true });
+  for (const file of ["agent.db", "agent.db-wal"]) writeFileSync(join(home, "state", "omp", "seat", "agent", file), "synthetic\n");
+  mkdirSync(join(home, "state", "pi", "seat", "agent"), { recursive: true });
+  writeFileSync(join(home, "state", "pi", "seat", "agent", "auth.json"), "{}\n");
+  writeFileSync(join(home, "state", "pi", "seat", "agent", "models.json"), "{}\n");
   writeFileSync(join(home, "topology", "tls.key"), "synthetic\n");
   writeFileSync(join(home, "topology", "cert.pem"), "synthetic\n");
   // A nested OpenRig home (for example a test instance under workspace/) has its own credentials.
@@ -69,11 +80,12 @@ test("a backup holds the database and files, leaves out credentials and old back
   const entries = list(join(folder, "files.tar.gz"));
   assert.match(entries, /topology\/LEARNED\.md/);
   assert.deepEqual(credentialEntries(entries.split("\n").filter(Boolean)), []);
-  for (const credential of ["secrets", "bearer.token", "activity-endpoint.json", "activity-hook-token", "private", "authority", "tls.key", "cert.pem"]) {
+  for (const credential of ["secrets", "bearer.token", "activity-endpoint.json", "activity-hook-token", "private", "authority", "network-secrets", "environment-secrets", "terminal-token", "auth.json", "agent.db", "tls.key", "cert.pem"]) {
     assert.ok(!entries.includes(credential), credential);
   }
   assert.doesNotMatch(entries, /transcripts/);
   assert.match(entries, /a2a\/peers\.json/);
+  assert.match(entries, /state\/pi\/seat\/agent\/models\.json/, "a seat's other files stay");
   assert.match(entries, /workspace\/inst\/notes\.md/, "the nested home's other files stay");
   assert.doesNotMatch(entries, /workspace\/inst\/(secrets|activity-endpoint|activity-hook-token|a2a\/bearer)/);
   assert.doesNotMatch(entries, /backups/);
@@ -93,10 +105,10 @@ test("--include-transcripts keeps the terminal logs, and still no credentials", 
 
 test("the credential check names entries under credential paths or with credential names, and nothing else", () => {
   assert.deepEqual(credentialEntries(["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
-    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s",
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json", "./environment-secrets/b1/work.json", "./terminal-token", "./state/pi/seat/agent/auth.json", "./state/omp/seat/agent/agent.db-wal",
     "./topology/LEARNED.md", "./a2a/.venv/lib/token.py", "./workspace/author-suite.log", "./shared-docs/src/activity-endpoint.ts"]),
   ["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
-    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s"]);
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json", "./environment-secrets/b1/work.json", "./terminal-token", "./state/pi/seat/agent/auth.json", "./state/omp/seat/agent/agent.db-wal"]);
 });
 
 test("--include-secrets keeps the credential paths", async (t) => {
@@ -124,6 +136,29 @@ test("a good backup restores into a temporary home and takes this checkout's pen
   const original = new DatabaseSync(join(folder, "openrig.sqlite"), { readOnly: true });
   assert.equal(original.prepare("SELECT count(*) AS n FROM schema_migrations").get().n, 1);
   original.close();
+});
+
+test("a backup with read-only folders is tested and its temporary home removed", async (t) => {
+  const { root, home, target, dist } = fixture(t, ["001_a"]);
+  const readOnly = join(home, "workspace", "source");
+  mkdirSync(join(readOnly, "inner"), { recursive: true });
+  writeFileSync(join(readOnly, "inner", "file"), "kept\n", { mode: 0o444 });
+  const temporary = join(root, "tmp");
+  mkdirSync(temporary);
+  const before = process.env.TMPDIR;
+  const folders = [join(readOnly, "inner"), readOnly];
+  try {
+    for (const folder of folders) chmodSync(folder, 0o555);
+    const { folder } = await backupOpenRig({ home, target });
+    process.env.TMPDIR = temporary;
+    const report = await restoreTest({ backup: folder, daemonDist: dist });
+    assert.equal(report.ok, true, JSON.stringify(report.steps));
+    assert.deepEqual(readdirSync(temporary), []);
+  } finally {
+    if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+    for (const folder of folders.reverse()) chmodSync(folder, 0o755);
+    spawnSync("chmod", ["-R", "u+rwx", temporary]);
+  }
 });
 
 test("a changed byte fails the manifest step before anything is restored", async (t) => {
@@ -212,4 +247,13 @@ test("the real daemon migrations apply to a restored database", { skip: !existsS
   const report = await restoreTest({ backup: folder });
   assert.equal(report.ok, true, JSON.stringify(report.steps));
   assert.ok(report.steps.at(-1).detail.applied > 100);
+});
+
+test("a file over 2 GiB is hashed too", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "openrig-backup-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const big = join(root, "big");
+  writeFileSync(big, "");
+  truncateSync(big, 2 ** 31 + 1); // all zeros, and takes no disk space
+  assert.equal(sha256(big), "b8030a8ab89280935633d8d991da3d9907c0f12e8b6fc3bfc515f4d440872b6e"); // from sha256sum
 });

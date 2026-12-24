@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 // packages/daemon/test -> packages/test-system/delivery/stand-ins
 import { loadScript } from "../../test-system/delivery/stand-ins/core.mjs";
 import { messagesTurnOf, startMessagesStandIn } from "../../test-system/delivery/stand-ins/messages.mjs";
@@ -315,6 +315,7 @@ describe("delivery suite stand-ins: the script and the harness controls", () => 
     const standIn = await start("responses", { script: { rules: [{ gate: "turn-1", say: "late" }] } });
     let settled = false;
     const pending = post(`${standIn.url}/v1/responses`, codexTurn("DLV-D02")).then((r) => { settled = true; return r; });
+    await vi.waitFor(() => expect(standIn.requests()).toHaveLength(1), { timeout: 10_000 });
     await new Promise((r) => setTimeout(r, 150));
     expect(settled).toBe(false);
     expect((await (await fetch(`${standIn.url}/_stand-in/requests`)).json())).toHaveLength(1);
@@ -327,7 +328,7 @@ describe("delivery suite stand-ins: the script and the harness controls", () => 
     const done: string[] = [];
     const first = post(`${standIn.url}/v1/messages`, userTurn("Busy turn DLV-D18-busy-a1")).then((r) => { done.push("a1"); return r; });
     const second = post(`${standIn.url}/v1/messages`, userTurn("Busy turn DLV-D18-busy-b2")).then((r) => { done.push("b2"); return r; });
-    await new Promise((r) => setTimeout(r, 150));
+    await vi.waitFor(() => expect(standIn.requests()).toHaveLength(2), { timeout: 10_000 });
     standIn.release("DLV-D18-busy-a1");
     await first;
     await new Promise((r) => setTimeout(r, 150));

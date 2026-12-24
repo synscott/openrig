@@ -41,7 +41,18 @@ test("output without test times is said to have none, not zero slow tests", () =
   // What Vitest prints for a red run that an agent started: only the failed file.
   const r = run(`console.log(" ❯ test/red.test.ts (4 tests | 1 failed) 62647ms\\n     × too slow 18134ms")`);
   assert.match(r.stdout, /NO TEST TIMES/);
-  assert.doesNotMatch(r.stdout, /0 test\(s\)/);
+  assert.doesNotMatch(r.stdout, /0 test\(s\)|seen:/);
+});
+
+test("without the times of passed files, the slow tests seen are still listed, as possibly incomplete", () => {
+  const r = run(`console.log(" ❯ test/red.test.ts (4 tests | 1 failed) 62647ms\\n     × too slow 60005ms")`);
+  assert.match(r.stdout, /NO TEST TIMES .* can be missing here; seen:.*\n  60\.0 s  test\/red\.test\.ts > too slow/);
+});
+
+test("output that still arrives after the command ended is read to its end", () => {
+  const late = `let n = 0; const t = setInterval(() => { console.log(++n < 6 ? "still printing" : " ✓ test/late.test.ts (1 test) 30000ms\\n   ✓ came late 30000ms"); if (n === 6) clearInterval(t); }, 500)`;
+  const r = run(`require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(late)}], { stdio: ["ignore", "inherit", "ignore"], detached: true }).unref()`);
+  assert.match(r.stdout, /1 test\(s\) took longer than 20 s.*\n  30\.0 s  test\/late\.test\.ts > came late/);
 });
 
 test("a process that the command leaves behind doesn't hold up the end", () => {

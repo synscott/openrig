@@ -44,7 +44,7 @@ function invoke(...args: string[]) {
   const { OPENRIG_DB: _db, RIGGED_DB: _legacy, OPENRIG_FILES_ALLOWLIST: _files,
     RIGGED_FILES_ALLOWLIST: _legacyFiles, ...env } = process.env;
   return spawnSync(process.execPath, [fileURLToPath(new URL("../dist/bin-wrapper.js", import.meta.url)), "queue", ...args], {
-    encoding: "utf8", timeout: 10_000, env: { ...env, OPENRIG_HOME: home },
+    encoding: "utf8", timeout: 30_000, env: { ...env, OPENRIG_HOME: home },
   });
 }
 

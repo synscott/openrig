@@ -258,5 +258,5 @@ describe("Claude permission episodes share the permission poller", () => {
       if (originalNoKernel === undefined) delete process.env.OPENRIG_NO_KERNEL;
       else process.env.OPENRIG_NO_KERNEL = originalNoKernel;
     }
-  }, 10_000);
+  });
 });

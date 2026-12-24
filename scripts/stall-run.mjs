@@ -7,6 +7,7 @@
 // Takes the test files that start child processes (they, or a test helper they import, do so). Each file runs alone in
 // its own systemd scope with a memory cap, and the whole scope is frozen 0.9 s in every 2 s. Prints one line per file and
 // the tests that failed; writes each file's output and results.tsv to the results folder; exits 1 when any file fails.
+// "none" is a file that passed before it was ever frozen: that says nothing about stalls.
 // A failure is something to read: a limit that races its own setup, or a test that really needs a host that never stalls.
 // OPENRIG_STALL_LANES sets how many files run at once (default 5). It doesn't start beside a gate (exit 3), unless it is
 // for one to three files. Build first (AGENTS.md, "Verify").
@@ -85,13 +86,17 @@ async function runStalled({ name, file }, out, env) {
   }
   // A test that failed can leave processes in its scope.
   await systemctl("stop");
-  if (await systemctl("is-active")) console.log(`could not stop ${unit}.scope: stop it by hand`);
-  rmSync(tmp, { recursive: true, force: true });
-  running.delete(`${unit}.scope`);
+  const stuck = await systemctl("is-active");
+  // A stuck scope stays in `running`, so the end of the whole run kills it.
+  if (stuck) console.log(`${unit}.scope is still active after a stop`);
+  else { rmSync(tmp, { recursive: true, force: true }); running.delete(`${unit}.scope`); }
   const output = readFileSync(log, "utf8").replace(/\x1b\[[0-9;]*m/g, "");
   const failed = [...new Set(output.split("\n").filter((line) => /^\s+×|^ FAIL .*\.test\.tsx?$/.test(line)).map((line) => line.trim()))];
-  return { code, stalls, seconds: Math.round((Date.now() - began) / 1000), failed, tail: output.slice(-400) };
+  return { code: stuck ? code || 1 : code, stalls, seconds: Math.round((Date.now() - began) / 1000), failed, tail: output.slice(-400) };
 }
+
+/** "ok" only for a file that passed and was frozen at least once. */
+export const outcomeOf = ({ code, stalls }) => (code ? "FAIL" : stalls ? "ok" : "none");
 
 async function main([folder, ...rest]) {
   const known = ["cli", "daemon", "tui"];
@@ -114,19 +119,22 @@ async function main([folder, ...rest]) {
   for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]]) process.on(signal, () => endRuns(env, code));
   for (const event of ["uncaughtException", "unhandledRejection"]) process.on(event, (error) => { console.error(error); endRuns(env, 1); });
   const total = files.length;
-  let failures = 0, done = 0;
+  let failures = 0, unfrozen = 0, done = 0;
   const next = async () => {
     for (let entry; (entry = files.shift());) {
       const { code, stalls, seconds, failed, tail } = await runStalled(entry, out, env);
+      const outcome = outcomeOf({ code, stalls });
       done++;
-      if (code) failures++;
+      if (outcome === "FAIL") failures++;
+      if (outcome === "none") unfrozen++;
       appendFileSync(join(out, "results.tsv"), `${[code, entry.file, seconds, stalls, failed.join(" | ")].join("\t")}\n`);
-      console.log(`${done}/${total} ${code ? "FAIL" : "ok  "} ${entry.file} (${seconds} s, ${stalls} stalls)`);
+      console.log(`${done}/${total} ${outcome.padEnd(4)} ${entry.file} (${seconds} s, ${stalls} stalls)`);
       if (code) console.log(failed.length ? failed.map((line) => `  ${line}`).join("\n") : tail);
     }
   };
   await Promise.all(Array.from({ length: lanes }, next));
-  console.log(failures ? `${failures} of ${total} file(s) failed with stalls` : `all ${total} file(s) passed with stalls`);
+  console.log(`${total} file(s): ${total - failures - unfrozen} passed with stalls, ${failures} failed, ${unfrozen} ended before the first stall`);
+  if (running.size) endRuns(env, 1);
   return failures ? 1 : 0;
 }
 

@@ -2,7 +2,7 @@
 // Fork only (not upstream): gather a pull request's state for `kcd-skills autopilot ship-pr --input`.
 //
 //   node scripts/ship-pr-state.mjs --pr <number> [--repo synscott/openrig] [--verdict <gate verdict>] [--gate-log <log>]
-//     [--known fork/gate-known-failures.json] [--review-row <qitemId>]
+//     [--known fork/gate-known-failures.json] [--review-row <qitemId>]...
 //
 // GitHub Actions is off on the fork and every seat shares one GitHub account (fork/decisions/0002, 0003), so the
 // checks ship-pr reads come from here instead:
@@ -13,6 +13,8 @@
 //                    (done, no-follow-on) and the reviewer who closed it tagged it reviewed:<sha> for the head (checked in
 //                    the row's transition log, so a tag the author adds never counts); failure when it was denied,
 //                    canceled or superseded; pending otherwise, including a review of an earlier head
+//                    One check per --review-row; a row that leads to the same review as an earlier one is pending.
+//                    How many reviews a pull request needs isn't known here: pass a row for each (fork/decisions/0006).
 //   "mergeable"      pending while GitHub hasn't computed mergeability yet (UNKNOWN); absent once it has
 // Always tick ship-pr with --input from this script: its built-in GitHub adapter can't see the gate.
 // The verdict path defaults to .autopilot/gate-lane-verdict.json (what scripts/gate-clean-env.sh writes), not the
@@ -51,8 +53,9 @@ export function parseGateLog(text) {
     const counted = /^\s*Tests\s+(\d+) failed/.exec(line);
     if (counted) { suite.failed = Number(counted[1]); continue; }
     if (/^\s*Errors\s+\d+ errors?/.test(line) || /Unhandled (Errors?|Rejection)/.test(line)) { suite.errors = true; continue; }
-    if (!/(^|\s)FAIL(\s|$)/.test(line)) continue;
-    const fail = /^\s*FAIL {1,2}(?:\|[^|]+\| )?(\S+\.test\.[cm]?[jt]sx?) > (.+)$/.exec(line);
+    // A passed test's own line can have FAIL in its name.
+    if (/^\s*✓ /.test(line) || !/(^|\s)FAIL(\s|$)/.test(line)) continue;
+    const fail = /^\s*FAIL +(?:\|[^|]+\| +|\S+ {2})?(\S+\.test\.[cm]?[jt]sx?) > (.+)$/.exec(line);
     failures.push(fail ? { package: current, file: fail[1], test: fail[2] }
       : { package: current, file: line.trim().split(/\s+/).find((part) => /\.test\./.test(part)) ?? null, test: null });
   }
@@ -158,11 +161,18 @@ export function followHandoffs(qitemId, show, limit = 10) {
   return handedOn(row) ? { ...row, state: "handed-off" } : row;
 }
 
-/** Builds the ship-pr state from `gh pr view --json` output, review threads, the verdict and the review row. */
-export function buildState({ pr, threads = [], verdict = null, reviewRow = null, log = null, known = null, author = null }) {
+/** One reviewer check per row. The same review given twice counts once: its repeat stays pending. */
+function reviewerChecks(rows, headSha, author) {
+  return rows.map((row, index) => rows.findIndex(({ qitemId }) => qitemId === row.qitemId) === index
+    ? reviewerCheck(row, headSha, author)
+    : { name: REVIEWER_CHECK, status: "pending", url: `queue row ${row.qitemId} is given twice: pass the other review's row` });
+}
+
+/** Builds the ship-pr state from `gh pr view --json` output, review threads, the verdict and the review rows. */
+export function buildState({ pr, threads = [], verdict = null, reviewRows = [], log = null, known = null, author = null }) {
   const mergeable = ["MERGEABLE", "CONFLICTING"].includes(pr.mergeable) ? null
     : { name: "mergeable", status: "pending", url: `GitHub mergeability is ${pr.mergeable ?? "unknown"}; tick again` };
-  const checks = [gateCheck(verdict, pr.headRefOid, { log, known }), reviewerCheck(reviewRow, pr.headRefOid, author), mergeable].filter(Boolean);
+  const checks = [gateCheck(verdict, pr.headRefOid, { log, known }), ...reviewerChecks(reviewRows, pr.headRefOid, author), mergeable].filter(Boolean);
   return {
     number: pr.number,
     url: pr.url,
@@ -196,8 +206,9 @@ function argument(argv, name, fallback) {
 
 function main(argv) {
   const number = argument(argv, "--pr");
-  if (!number) {
-    process.stderr.write("Usage: node scripts/ship-pr-state.mjs --pr <number> [--repo owner/name] [--verdict path] [--gate-log path] [--known path] [--review-row qitemId]\n");
+  const reviewRowIds = argv.flatMap((value, index) => (value === "--review-row" ? [argv[index + 1]] : []));
+  if (!number || reviewRowIds.some((id) => !id)) {
+    process.stderr.write("Usage: node scripts/ship-pr-state.mjs --pr <number> [--repo owner/name] [--verdict path] [--gate-log path] [--known path] [--review-row qitemId]...\n");
     return 2;
   }
   const repo = argument(argv, "--repo", "synscott/openrig");
@@ -215,13 +226,13 @@ function main(argv) {
     ? parseGateLog(readFileSync(logPath, "utf8")) : null;
   const knownPath = argument(argv, "--known", "fork/gate-known-failures.json");
   const known = existsSync(knownPath) ? JSON.parse(readFileSync(knownPath, "utf8")) : null;
-  const reviewRowId = argument(argv, "--review-row");
-  const found = reviewRowId ? followHandoffs(reviewRowId, (id) => JSON.parse(run("rig", ["queue", "show", id, "--full", "--json"]))) : null;
-  const reviewRow = found
-    ? { ...found, transitions: JSON.parse(run("rig", ["queue", "transitions", found.qitemId, "--full", "--json"])) } : null;
+  const reviewRows = reviewRowIds.map((reviewRowId) => {
+    const found = followHandoffs(reviewRowId, (id) => JSON.parse(run("rig", ["queue", "show", id, "--full", "--json"])));
+    return { ...found, transitions: JSON.parse(run("rig", ["queue", "transitions", found.qitemId, "--full", "--json"])) };
+  });
   // The seat running the loop is the author; its own tag or close never counts as the review.
   const author = argument(argv, "--author", process.env.OPENRIG_SESSION_NAME ?? null);
-  process.stdout.write(`${JSON.stringify(buildState({ pr, threads, verdict, reviewRow, log, known, author }), null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(buildState({ pr, threads, verdict, reviewRows, log, known, author }), null, 2)}\n`);
   return 0;
 }
 

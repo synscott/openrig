@@ -2472,6 +2472,8 @@ export class TmuxAdapter {
    */
   async sendText(target: string, text: string, beforeInput?: () => void, options?: {
     bracketed?: boolean; beforePaste?: (pane: string) => Promise<void>; noAutomaticResubmit?: boolean;
+    /** Called once, when every check has passed and this text goes in next. A throw stops it, with nothing pasted. */
+    onPaste?: () => void;
   }): Promise<TmuxResult> {
     return this.guardedInput(target, (pane, beforeWrite) => {
       const guard = this.deliveryGuard;
@@ -2492,7 +2494,7 @@ export class TmuxAdapter {
         },
         afterPaste: async () => { if (checkDraft) await guard!.notePasted(identity, text, options?.noAutomaticResubmit); },
       } : undefined;
-      return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy);
+      return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy, options?.onPaste);
     }, false, "text");
   }
 
@@ -2506,7 +2508,7 @@ export class TmuxAdapter {
   }
 
   protected async sendTextUnchecked(target: string, text: string, beforeWrite: () => void, bracketed = true,
-    policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult> {
+    policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }, onPaste?: () => void): Promise<TmuxResult> {
     const path = this.fileOps.tmpName();
     const buffer = this.fileOps.bufferName();
     let bufferLoaded = false;
@@ -2515,7 +2517,7 @@ export class TmuxAdapter {
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
-      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy);
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { onPaste?.(); inputIssued = true; }, policy);
       if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
         `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);
@@ -2525,6 +2527,7 @@ export class TmuxAdapter {
       // Explicit prompt answers need key input, not bracketed-paste framing.
       // Keep their bytes in the file: tmux command parsing and argv limits must
       // not alter semicolons or reject long answers (#519, #602).
+      onPaste?.();
       inputIssued = true;
       await this.run(["tmux", "paste-buffer", "-t", target, "-b", buffer, "-d", "-r", ...(bracketed ? ["-p"] : [])],
         `tmux paste-buffer -t ${shellQuote(target)} -b ${shellQuote(buffer)} -d -r${bracketed ? " -p" : ""}`);

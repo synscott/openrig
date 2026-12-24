@@ -466,12 +466,12 @@ export class HerdrAdapter implements TerminalProvider {
   readonly panesPerPage = HERDR_PANES_PER_PAGE;
   /** A view shows many seats at once, and watching one must not resize its agent. */
   readonly pinsWritableSeats = true;
-  private readonly transport: HerdrTransport;
+  readonly transport: HerdrTransport;
   private readonly newLaunchToken: () => string;
   private readonly tabPrefix: string;
   private launchCounter = 0;
 
-  constructor(private readonly deps: HerdrAdapterDeps) {
+  constructor(readonly deps: HerdrAdapterDeps) {
     this.transport = deps.transportFactory();
     this.tabPrefix = deps.tabPrefix ?? "openrig";
     this.newLaunchToken =
@@ -866,6 +866,12 @@ export class HerdrAdapter implements TerminalProvider {
     };
   }
 
+  /** The command that closes a workspace on this adapter's own Herdr server, for a person to run. */
+  closeCommand(id: string): string {
+    const socket = this.deps.launch?.socketPath;
+    return `${socket ? `env -u HERDR_SESSION HERDR_SOCKET_PATH=${shellQuote(socket)} herdr` : "herdr"} workspace close ${shellQuote(id)}`;
+  }
+
   /**
    * #3052: the same reuse as the CLI's `--window`. A workspace whose tabs still show every tile of this plan,
    * attached, is focused and returned instead of opening a numbered copy. Anything unconfirmed opens a new
@@ -882,9 +888,7 @@ export class HerdrAdapter implements TerminalProvider {
       notes.push(`Could not check existing Herdr workspaces (${err instanceof Error ? err.message : String(err)}); this open adds a new workspace and keeps the existing ones.`);
       return null;
     }
-    const socket = this.deps.launch?.socketPath;
-    const close = (id: string) => `${socket ? `env -u HERDR_SESSION HERDR_SOCKET_PATH=${shellQuote(socket)} herdr` : "herdr"} workspace close ${shellQuote(id)}`;
-    for (const id of found.fixedSize) notes.push(fixedSizeWorkspaceNote(id, close(id)));
+    for (const id of found.fixedSize) notes.push(fixedSizeWorkspaceNote(id, this.closeCommand(id)));
     for (const id of found.stale) if (!found.fixedSize.includes(id)) notes.push(`Workspace ${id} has an older or different plan for this view and was kept.`);
     for (const id of found.unconfirmed) if (!found.fixedSize.includes(id)) notes.push(`Workspace ${id} has this view, but its tiles' live attachments could not be confirmed, so it was kept.`);   // what this open does next is said once it's known
     if (!found.live) return null;

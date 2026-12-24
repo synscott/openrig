@@ -30,6 +30,8 @@ import { runSyncSiteWhenSlow } from "../sync-site-wrap.js";
 export interface ParkedSeatDiagnosisView {
   sessionName: string;
   parked: boolean | "indeterminate";
+  /** Not parked only because its own background command still runs: it still owes the work. */
+  waitingOnBackgroundCommand?: { until: string };
   /** `since`: when the seat's arbitrated state last changed, so for a stopped seat, when it began waiting. */
   activity: {
     value: string; needsInput: { count: number; reason: string | null }; since?: string | null;
@@ -463,7 +465,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               ...seat.obligations.held.map((h) => h.qitemId),
             ].filter((v, i, a) => a.indexOf(v) === i);
 
-            if (seat.parked === false) {
+            // A seat waiting on its own background command isn't done with its work, so nothing closes; it's skipped below.
+            if (seat.parked === false && !seat.waitingOnBackgroundCommand) {
               // The episode ends when the seat reads not-parked: close every open
               // reserve key on the seat's rows, durably, on this pass (bounded —
               // one close note per open key, never a write per clean scan).

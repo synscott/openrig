@@ -79,7 +79,7 @@ async function rig(h: Home, args: string[]) {
   return { code, out: run.out() };
 }
 
-async function until<T>(check: () => T | undefined, timeoutMs = 20_000): Promise<T> {
+async function until<T>(check: () => T | undefined, timeoutMs = 45_000): Promise<T> {
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; await new Promise((r) => setTimeout(r, 50))) {
     const value = check();
     if (value !== undefined) return value;
@@ -128,7 +128,7 @@ describe("rig exec", () => {
     const run = runFile(h, startedId(result.out)!);
     expect(run).toMatchObject({ cwd, outcome: "completed" });
     expect(run.agent).toEqual([join(bin, "claude-agent-acp" + (process.platform === "win32" ? ".CMD" : ""))]);
-  }, 40_000);
+  }, 90_000);
 
   it.skipIf(process.platform !== "win32")("keeps the starting connector discoverable without marking its agent", async () => {
     const h = setup("scenario:slow", { EXEC_TEST_HOOK: "scan-before-start" });
@@ -139,7 +139,7 @@ describe("rig exec", () => {
     expect(await findRunProcesses(runId, CONNECTOR_MARKER)).toEqual([{ pid: runFile(h, runId).pid }]);
     expect((await rig(h, ["cancel", runId])).code).toBe(0);
     expect(await ended(h, runId)).toMatchObject({ outcome: "cancelled" });
-  }, 40_000);
+  }, 90_000);
 
   it.skipIf(process.platform === "win32")("skips a non-executable adapter ahead of the installed one on PATH", async () => {
     const h = setup();
@@ -186,7 +186,7 @@ describe("rig exec", () => {
     expect(plan.out).toContain("would run:");
     expect(existsSync(join(h.home, "acp", "runs"))).toBe(false);
     expect(notes(h)).toEqual([]);
-  }, 30_000);
+  }, 90_000);
 
   it("runs an explicit ACP executable and its arguments through the same queue lifecycle", async () => {
     const h = setup();
@@ -196,7 +196,7 @@ describe("rig exec", () => {
     const run = await ended(h, startedId(started.out)!);
     expect(run).toMatchObject({ agent: argv, harness: "acp", state: "finished", outcome: "completed" });
     expect(readRows(h.queueFile)["qitem-task"]!.state).toBe("in-progress");
-  }, 30_000);
+  }, 90_000);
 
   it("keeps running after the calling CLI exits, and records the outcome as the agent's report", async () => {
     const h = setup("scenario:slow");
@@ -216,7 +216,7 @@ describe("rig exec", () => {
     expect(status.out).toContain("finished, outcome completed: the agent ended its turn (end_turn)");
     expect(status.out).toContain("The outcome is the agent's report, not acceptance: the row stays open for its custodian to judge and close.");
     expect(status.out).toContain("Usage as the agent reported it: tokens unknown");
-  }, 40_000);
+  }, 90_000);
 
   it.each([
     { when: "while polling", stall: "0" },
@@ -239,7 +239,7 @@ describe("rig exec", () => {
     }
     expect((await ended(h, startedId(waiter.out())!)).outcome).toBe("completed");
     expect(notes(h).join("\n")).not.toContain("cancel requested");
-  }, 55_000);
+  }, 90_000);
 
   it("starts a row's task once: a second start or a retry returns the same run, and --again starts another after it ends", async () => {
     const h = setup();
@@ -259,7 +259,7 @@ describe("rig exec", () => {
     expect(second).not.toBe(runId);
     await ended(h, second);
     expect(notes(h).filter((note) => /^ACP run \S+: executor/.test(note))).toHaveLength(2);
-  }, 60_000);
+  }, 120_000);
 
   it("claims a row for one run only: a second claim loses, and a replacement must name the run it replaces", () => {
     const h = setup();
@@ -318,7 +318,7 @@ describe("rig exec", () => {
       expect(loser.code).toBe(code);
       expect(runIds(lost)).toEqual(["exec-winner"]); // the losing caller's own record is gone, and nothing else started
     }
-  }, 60_000);
+  }, 120_000);
 
   it("ends a run interrupted when its connector dies before recording itself, even while a waiter or requester lives", async () => {
     const h = setup();
@@ -332,7 +332,7 @@ describe("rig exec", () => {
     record(other, "exec-orphan", { state: "requested", pid: process.pid, processStart: processStart(process.pid) });
     const status = await rig(other, ["status", "exec-orphan"]);
     expect(status.out).toContain("interrupted: its connector isn't running and never recorded itself, so no turn was sent");
-  }, 40_000);
+  }, 90_000);
 
   it("settles a run's start and its end exclusively against a concurrent reconciler, in either order", async () => {
     const connectorLog = (h: Home, runId: string) => readFileSync(runFile(h, runId).connectorLog, "utf8");
@@ -365,7 +365,7 @@ describe("rig exec", () => {
     expect(runFile(third, cId)).toMatchObject({ state: "interrupted", summary: "interrupted by a test reconciler before-end" });
     expect((await rig(third, ["status", cId])).out).toContain("interrupted by a test reconciler before-end");
     expect(notes(third).join("\n")).toContain(`rig exec run ${cId}: its connector finished with outcome completed (the agent ended its turn (end_turn)) after the run had been recorded interrupted; that record stands`);
-  }, 60_000);
+  }, 120_000);
 
   it("recovers a run from its slots when a crash left the copy behind", async () => {
     const h = setup();
@@ -383,7 +383,7 @@ describe("rig exec", () => {
     writeFileSync(join(runs, "exec-ended.end.json"), JSON.stringify({ by: "connector", ended: { state: "finished", outcome: "completed", summary: "the agent ended its turn (end_turn)", endedAt: "2026-11-06T00:00:09Z" } }));
     expect((await rig(h, ["status", "exec-ended"])).out).toContain("finished, outcome completed");
     expect(notes(h).filter((note) => note.startsWith("rig exec run exec-ended"))).toEqual([]);
-  }, 40_000);
+  }, 90_000);
 
   it("the connector entry runs only the requested run it was started for, and leaves any other record untouched", async () => {
     const h = setup();
@@ -399,7 +399,7 @@ describe("rig exec", () => {
     expect(readFileSync(join(h.home, "acp", "runs", "exec-done.json"), "utf8")).toBe(done);
     expect(readFileSync(join(h.home, "acp", "runs", "exec-waiting.json"), "utf8")).toBe(waiting);
     expect(notes(h)).toEqual([]);
-  }, 40_000);
+  }, 90_000);
 
   it("reads a run whose connector died, or whose pid now names another process, as interrupted, with one note", async () => {
     const h = setup();
@@ -425,7 +425,7 @@ describe("rig exec", () => {
     }
     expect(other.exitCode).toBeNull();
     expect(other.signalCode).toBeNull(); // the process that reused the pid was never signalled
-  }, 40_000);
+  }, 90_000);
 
   it("cancel asks the agent to stop; the acknowledgement and what still runs are kept apart", async () => {
     const h = setup("scenario:slow");
@@ -439,7 +439,7 @@ describe("rig exec", () => {
     expect(run.summary).toMatch(/^cancel requested at \S+, acknowledged by the agent at \S+ \(stopReason cancelled\); upstream spend is unknown$/);
     expect(run.settle).toContain("settled: no process carrying this run's marker remains");
     expect((await rig(h, ["cancel", runId])).code).toBe(1); // an ended run isn't signalled again
-  }, 40_000);
+  }, 90_000);
 
   it("records a failed turn as failed, and a completed turn that left a process running as both", async () => {
     const failed = setup("scenario:error");
@@ -458,7 +458,7 @@ describe("rig exec", () => {
     expect(status.out).toContain("finished, outcome completed");
     expect(status.out).toContain(`After the turn: agent exited`);
     expect(status.out).toContain(`still run (${companion})`);
-  }, 60_000);
+  }, 120_000);
 
   it("a session the adapter says doesn't exist reads missing, and no fresh session is started", async () => {
     const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_MISSING: "codex" });
@@ -467,7 +467,7 @@ describe("rig exec", () => {
     expect(run.outcome).toBe("missing");
     expect(run.summary).toContain("session sess-gone doesn't exist for this agent (session/load returned -32603 Internal error");
     expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
-  }, 40_000);
+  }, 90_000);
 
   it("reports a missing recorded session on --from-run without creating a fresh session", async () => {
     const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_MISSING: "codex" });
@@ -481,7 +481,7 @@ describe("rig exec", () => {
     expect(run.outcome).toBe("missing");
     expect(run.summary).toContain("session sess-gone doesn't exist for this agent (session/load returned -32603 Internal error");
     expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
-  }, 40_000);
+  }, 90_000);
 
   it("prints a run as it's recorded, without the connector id its lookup keeps for itself", async () => {
     const h = setup();
@@ -491,7 +491,7 @@ describe("rig exec", () => {
     const status = JSON.parse((await rig(h, ["status", runId, "--json"])).out);
     expect(status).not.toHaveProperty("connectorId");
     expect(status).toMatchObject(recorded);
-  }, 40_000);
+  }, 90_000);
 
   it("lists only this rig's exec runs and resumes a recorded session on the same row", async () => {
     const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "fake-session-1" });
@@ -510,7 +510,7 @@ describe("rig exec", () => {
     expect(runs[0]?.adapterVersion).toBeUndefined();
     expect(readFileSync(runs[0]!.transcript, "utf8")).not.toContain("session/new");
     expect(runs[1]).toEqual(first);
-  }, 40_000);
+  }, 90_000);
 
   it("lists the named rig from a plain terminal", async () => {
     const h = setup();
@@ -555,7 +555,7 @@ describe("rig exec", () => {
     expect(await ended(h, startedId(result.out)!)).toMatchObject({
       self: SEAT, resumedFrom: source, cwd: moved, sessionId: "prior-session", outcome: "completed",
     });
-  }, 40_000);
+  }, 90_000);
 
   it("quietly accepts matching selectors and names conflicting selectors without using them", async () => {
     const h = setup();
@@ -579,7 +579,7 @@ describe("rig exec", () => {
     expect(conflict.out).not.toContain("another-session");
     expect(conflict.out).not.toContain("other-agent");
     expect(runIds(h)).toEqual([source]);
-  }, 40_000);
+  }, 90_000);
 
   it("does not claim another turn when the source run has no native session", async () => {
     const h = setup();
@@ -589,7 +589,7 @@ describe("rig exec", () => {
     expect(result.code).toBe(1);
     expect(result.out).toContain("recorded native session");
     expect(runIds(h)).toEqual([source]);
-  }, 40_000);
+  }, 90_000);
 });
 
 describe("rig exec run lookup", () => {

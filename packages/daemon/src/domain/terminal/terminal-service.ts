@@ -45,6 +45,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { buildGridRoot, HerdrAdapter } from "./herdr-adapter.js";
+import { noteDeadRigViews } from "./herdr-dead-views.js";
 import { daemonTmuxServerArgs, daemonTmuxServerInfo } from "../../adapters/tmux-server.js";
 import { execArgvCommand } from "../../adapters/tmux-exec.js";
 import {
@@ -584,12 +585,17 @@ export class TerminalService {
             createdAt: new Date().toISOString(),
             phase: "created",
           });
-          return { result: tracked.result, workspaceId: tracked.created.workspaceId, extraNotes };
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           extraNotes.push(`Herdr workspace was opened, but its ownership could not be persisted in the journal and it was not recorded for close (${detail}).`);
           return { result: tracked.result, extraNotes };
         }
+        const { workspaceId } = tracked.created;
+        const result = reuseLive ? await noteDeadRigViews(provider, this.rigViewers, composed, workspaceId, tracked.result) : tracked.result;
+        return { result, workspaceId, extraNotes };
+      }
+      if (reuseLive && tracked.result.reusedWorkspace) {
+        return { result: await noteDeadRigViews(provider, this.rigViewers, composed, tracked.result.reusedWorkspace.id, tracked.result), extraNotes };
       }
       if (noteIncomplete && tracked.created && "incomplete" in tracked.created && !tracked.result.reusedWorkspace) {
         extraNotes.push("Herdr workspace identity could not be confirmed completely and was not recorded for close.");

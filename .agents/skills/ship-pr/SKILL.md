@@ -107,6 +107,12 @@ through the check. It reads all the text, then runs `gh` only when the text is c
 node scripts/publish-check.mjs gh pr create --repo synscott/openrig --base main --head <branch> --title <title> --body-file <file>
 ```
 
+`gh pr edit` fails on this repository. To change a pull request's text, use `gh api`, then read the body back:
+
+```
+node scripts/publish-check.mjs gh api -X PATCH repos/synscott/openrig/pulls/<number> -F body=@<file>
+```
+
 When it stops a command, write `<name>` in place of the name and run it again. The pre-push hook checks commits the same
 way; there, rewrite the unpushed commit that holds the name. If it says the name can't be read, look for the name yourself
 before posting.
@@ -123,13 +129,15 @@ Leave upstream's `.github/PULL_REQUEST_TEMPLATE.md` alone; the body is:
 - **Risk tier** and why.
 - **Review**: the outcome of the seat review (step 4) and what it found.
 - **System recap**: two or three sentences on how the system now behaves.
-- **Skills used**: the skills you loaded for this change, by name.
+- **Skills used**: for each stage this change went through ([Skills per stage](#skills-per-stage)), the skills you
+  loaded, by name, or "not loaded" and why.
 
 ## 4. Review (every tier)
 
 Ask main-lead for a reviewer seat with a queue row (`rig queue create --destination main-lead@openrig-maintenance
---tags review,ship-pr --summary "Review <branch> at <head sha>" --body-file <file>`). Keep that row's id: the check
-follows it through every hand-off to the row that holds the review.
+--tags review,ship-pr --summary "Review <branch> at <head sha>" --body-file <file>`). The body names the stages the
+change went through and the skills used in each: there is no pull request to read them in yet. Keep that row's id: the
+check follows it through every hand-off to the row that holds the review.
 
 The reviewer compares **Skills used** with [Skills per stage](#skills-per-stage) for the stages this pull request went
 through. A missing skill is friction (area `practice`, the `friction-log` skill), not a finding that blocks the merge.
@@ -156,16 +164,19 @@ CodeRabbit reads every pull request on the fork, about one an hour for all of th
 - Push only a commit that has passed its seat review, and agree with the other seats whose pull request goes next.
 - When its comment says "Review limit reached", it also says when the next review is available. After that, comment
   `@coderabbitai review`.
-- It has finished once it has submitted a review of your exact head after you asked. Its replies on threads show up as
-  reviews in the API too; they don't count.
+- It has finished once it has submitted a review of your exact head, whether it began by itself or you asked. Its
+  replies on threads show up as reviews in the API too; they don't count.
 - Collect all its points, settle each one (fixed, or answered on its thread), and push the fixes together.
 
 ## 5. Tick until it stops
 
 ```
-node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>] > .autopilot/ship-pr-state.json   # reads .autopilot/gate.log too
+node scripts/ship-pr-state.mjs --pr <n> [--review-row <qitemId>]... > .autopilot/ship-pr-state.json   # reads .autopilot/gate.log too
 npx kcd-skills@1.7.0 autopilot ship-pr --input .autopilot/ship-pr-state.json --risk <tier> --config .github/ship-pr.json --json
 ```
+
+Pass `--review-row` once for every review step 6 asks for (at high risk: the seat review and the Codex review). The
+script can't tell that you left one out.
 
 Always tick with `--input` from `ship-pr-state.mjs`: without it, ship-pr's built-in GitHub adapter reads checks from
 GitHub, where there are none (Actions is off), and a low-risk pull request would read as ready with no gate. Never pass

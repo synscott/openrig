@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { RunnerChannelError } from "../src/domain/runner-channel.js";
 import { Hono } from "hono";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -3874,6 +3875,38 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(t.arrived()).toHaveLength(1);
   });
 
+  // The seat's tmux session is worker@test; its place in the rig also gives it the address dev-impl@test. Its activity and
+  // its pane are known by the tmux name alone.
+  it.each(["refused notice", "held wake", "held message"] as const)("a %s addressed to the seat's second name is offered again too, and arrives once", async kind => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true, ...(kind === "refused notice" ? { draftDelivery: "refuse" as const } : {}) });
+    f.db.prepare("UPDATE nodes SET logical_id = 'dev.impl' WHERE id = 'a'").run();
+    if (kind !== "refused notice") await f.enable();
+    const registry = new SessionRegistry(f.db);
+    const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport, resolveSessionAddresses: name => registry.sessionAddresses(name),
+      loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(f.outbox);
+    f.bodies.a = "a person's draft";
+    let id: string;
+    if (kind === "held message") {
+      const sent = await f.transport.send("dev-impl@test", "the work", { actorSession: "pm@test", verify: true });
+      expect(sent.outcome).toBe("retained");
+      id = sent.outboxIds![0]!;
+    } else {
+      id = "wake-intent-" + (await repo.create({ sourceSession: "pm@test", destinationSession: "dev-impl@test", body: "the work" })).qitemId;
+      await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe(kind === "held wake" ? "retained" : "failed"));
+    }
+    let sweepCompleted = () => {}, now = Date.now() + 60_000;
+    attachDraftHeldReoffer({ attachSweepCompleted: listener => { sweepCompleted = listener; }, paneActivity: name => name === "worker@test" ? 1 : undefined },
+      repo, name => name === "worker@test" ? "idle" : undefined, { now: () => now });
+    f.bodies.a = ""; f.advance(60_000);
+    for (let i = 0; i < 3; i++) {
+      sweepCompleted();
+      await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe("delivered"));
+      now += 60_000;
+    }
+    expect(f.submissions).toHaveLength(1);
+  });
+
   it("a draft that stays is read twice, then only when the pane changes, and is never written to", async () => {
     const t = await refusedOnce();
     const { sweep, passes } = t.sweeper();
@@ -3910,6 +3943,136 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     await t.sweeper(restarted).sweep();
     expect(t.wake()).toBe("delivered");
     expect(t.arrived()).toHaveLength(1);
+  });
+
+  // The daemon stops while a retry holds its claim: the image of the database is what the next daemon starts from.
+  type Moment = "waiting for the seat" | "loading the text" | "reading the input box before the paste" | "pasting";
+  const stoppedDuring = async (t: Awaited<ReturnType<typeof refusedOnce>>, at: Moment, by: "offer" | "clear pass") => {
+    let image: Buffer | undefined, loaded = false;
+    const stopsAt = (moment: Moment) => { if (at === moment) image ??= t.f.db.serialize(); };
+    const { tmux, transport, hooks } = t.f;
+    const send = transport.send.bind(transport);
+    vi.spyOn(transport, "send").mockImplementationOnce((session, text, opts) => { stopsAt("waiting for the seat"); return send(session, text, opts); });
+    hooks.load = () => { stopsAt("loading the text"); loaded = true; };
+    const cursor = vi.mocked(tmux.getPaneCursorPosition).getMockImplementation()!;
+    vi.mocked(tmux.getPaneCursorPosition).mockImplementation((...args) => { if (loaded) stopsAt("reading the input box before the paste"); return cursor(...args); });
+    hooks.paste = () => { stopsAt("pasting"); loaded = false; };
+    t.f.bodies.a = ""; // the draft is gone, so this retry gets as far as the paste
+    await (by === "offer" ? t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle") : t.f.repo.retryPromptWakesOnClear("worker@test", "idle"));
+    expect(image, `the retry got to: ${at}`).toBeDefined();
+    const next = fixture(image!, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+    const wake = () => next.outbox.getById("wake-intent-" + t.qitemId)!;
+    expect(wake().deliveryState).toBe("sending");
+    next.repo.reconcileAbandonedWakeIntents();
+    return { next, wake };
+  };
+
+  it.each([["waiting for the seat", "offer"], ["waiting for the seat", "clear pass"], ["loading the text", "offer"], ["loading the text", "clear pass"],
+    ["reading the input box before the paste", "offer"]] as const)("a daemon stopped while a retry is %s leaves the notice owed as it was, and it arrives once when the draft goes (%s)", async (at, by) => {
+    const t = await refusedOnce();
+    const before = t.f.outbox.getById("wake-intent-" + t.qitemId)!;
+    const { next, wake } = await stoppedDuring(t, at, by);
+    expect(wake()).toMatchObject({ deliveryState: "failed", tags: before.tags });
+    next.bodies.a = "a person's draft";
+    await next.repo.drainPendingWakeIntents(); // startup's own try meets the same draft
+    expect(wake().deliveryState).toBe("failed");
+    expect(next.submissions).toEqual([]);
+    next.bodies.a = "";
+    for (let i = 0; i < 2; i++) await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(wake().deliveryState).toBe("delivered");
+    expect(next.submissions).toHaveLength(1);
+  });
+
+  it("a daemon stopped before a retry's paste keeps the proof that the notice was never typed", async () => {
+    const t = await refusedOnce(), proof = "queue:wake-pre-input-failure";
+    t.f.db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify([proof]), "wake-intent-" + t.qitemId);
+    const { wake } = await stoppedDuring(t, "waiting for the seat", "offer");
+    expect(wake()).toMatchObject({ deliveryState: "failed", tags: [proof] });
+  });
+
+  it.each(["offer", "clear pass"] as const)("a daemon stopped at a retry's paste leaves the notice uncertain, and no retry sends it again (%s)", async by => {
+    const { next, wake } = await stoppedDuring(await refusedOnce(), "pasting", by);
+    expect(wake().deliveryState).toBe("indeterminate");
+    next.bodies.a = "";
+    await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    await next.repo.retryPromptWakesOnClear("worker@test", "idle");
+    expect(next.submissions).toEqual([]);
+  });
+
+  it("a retry for a native runner drops its claim mark before the runner can take the notice", async () => {
+    const t = await refusedOnce();
+    t.f.db.prepare("UPDATE nodes SET input_route = 'native' WHERE id = 'a'").run();
+    const tags: string[] = [];
+    (t.f.transport as unknown as { runnerChannel: unknown }).runnerChannel = { admit: () => {
+      tags.push((t.f.db.prepare("SELECT tags FROM outbox_entries WHERE outbox_id = ?").pluck().get("wake-intent-" + t.qitemId) as string | null) ?? "");
+      throw new RunnerChannelError("runner_unavailable", "no runner");
+    } };
+    t.f.bodies.a = "";
+    await t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).not.toContain("unsent-claim");
+  });
+
+  /** What a restart finds after each commit that changes the notices, from the claim to the end of the pass. */
+  const restartAfterEachCommit = async (t: Awaited<ReturnType<typeof refusedOnce>>, pass: () => Promise<unknown>) => {
+    const { db } = t.f;
+    const rows = db.prepare("SELECT outbox_id, delivery_state, tags FROM outbox_entries ORDER BY outbox_id");
+    const images: Buffer[] = [];
+    let last = JSON.stringify(rows.all());
+    const committed = () => {
+      if (db.inTransaction) return;
+      const now = JSON.stringify(rows.all());
+      if (now !== last) { last = now; images.push(db.serialize()); }
+    };
+    const after = <F extends (...args: never[]) => unknown>(fn: F): F => new Proxy(fn, { apply: (target, self, args) => {
+      try { return Reflect.apply(target, self, args); } finally { committed(); }
+    } });
+    const prepare = db.prepare.bind(db), transaction = db.transaction.bind(db);
+    const spies = [
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => { const s = prepare(sql); s.run = after(s.run.bind(s)); return s; }) as never),
+      vi.spyOn(db, "transaction").mockImplementation(((fn: never) => after(transaction(fn) as never)) as never),
+    ];
+    try { await pass(); } finally { for (const spy of spies) spy.mockRestore(); }
+    return images.map(image => {
+      const next = fixture(image, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+      next.repo.reconcileAbandonedWakeIntents();
+      return { next, entries: (next.db.prepare("SELECT delivery_state AS state, tags FROM outbox_entries WHERE audit_pointer IS NOT NULL ORDER BY outbox_id")
+        .all() as { state: string; tags: string | null }[]) };
+    });
+  };
+  const offerAgain = (t: Awaited<ReturnType<typeof refusedOnce>>) => t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+
+  it.each(["a draft typed after the text was loaded", "the same draft"] as const)("a daemon stopped at any commit of a retry that %s stopped leaves the notice owed, and it arrives once", async why => {
+    const t = await refusedOnce();
+    if (why !== "the same draft") {
+      t.f.bodies.a = "";
+      t.f.hooks.load = () => { t.f.bodies.a = "a new draft"; };
+    }
+    const restarts = await restartAfterEachCommit(t, () => offerAgain(t));
+    expect(t.f.writes).toEqual([]);
+    expect(restarts.length).toBeGreaterThan(1); // the claim, and its settling
+    for (const { next, entries } of restarts) {
+      expect(entries).toEqual([{ state: "failed", tags: entries[0]!.tags }]);
+      expect(entries[0]!.tags ?? "").not.toContain("unsent-claim");
+      await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+      expect(next.submissions).toHaveLength(1);
+    }
+  });
+
+  it("a daemon stopped at any commit of two notices' one paste finds both owed or both uncertain", async () => {
+    const t = await refusedOnce();
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    await vi.waitFor(() => expect(t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState).toBe("failed"));
+    t.f.db.prepare("UPDATE outbox_entries SET tags = ?").run(JSON.stringify(["queue:return:common"]));
+    t.f.bodies.a = "";
+    let atPaste: string[] = [];
+    t.f.hooks.paste = () => { atPaste = (t.f.db.prepare("SELECT tags FROM outbox_entries").all() as { tags: string }[]).map(row => row.tags); };
+    const restarts = await restartAfterEachCommit(t, () => offerAgain(t));
+    expect(t.f.submissions).toHaveLength(1);
+    expect(atPaste.join()).not.toContain("unsent-claim");
+    const found = restarts.map(({ entries }) => entries.map(entry => entry.state).join());
+    expect(found.slice(0, 2)).toEqual(["failed,failed", "indeterminate,indeterminate"]);
+    for (const { entries } of restarts) expect(JSON.stringify(entries)).not.toContain("unsent-claim");
   });
 
   it("two refused notices: the first refusal ends the pass, and both arrive in order when the draft goes", async () => {

@@ -455,6 +455,12 @@ The workspace can still be open in Herdr. If it came back with bare shells, insp
 it on the Herdr server that restored it. Once you've confirmed it's the stale
 workspace, close it in Herdr and reopen the rig with `rig terminal open rig:<rig>`.
 
+When the ledger does have the workspace, `rig terminal open <rig> --provider herdr`
+and `rig terminal open --all` name it once a working view is open, and give the command
+that closes it. They never close it themselves: a shell someone used and left at its
+prompt looks the same as an untouched one. Until you close it, the working view keeps a
+numbered name. `--window` doesn't give this note.
+
 Unmodified tmux `rig:` viewers are closed (`closed`) while their underlying agent
 sessions continue running. A server-side `if-shell -F` compares session identity,
 nonce, complete proof option and original window/pane inventory before it selects the close action. Failed

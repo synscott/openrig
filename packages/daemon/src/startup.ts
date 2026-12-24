@@ -14,7 +14,7 @@ import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
 import { isBoundTerminalSeat } from "./domain/terminal-seat.js";
 import { seatRuntimeHomeBySession, codexObservationHomeForSession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime, type CodexObservationHomeCache } from "./domain/seat-runtime-home.js";
-import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
+import { recheckHeldNotices, recordedRecoveryInability, recordedRestoreOwed, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
 import { readPlatformEnv } from "./domain/platform-env.js";
 import { ClaudeTokenUsage, claudeTokenUsageReader } from "./domain/provider/claude-token-usage.js";
 import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
@@ -465,7 +465,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // startup, by which time the queue below exists.
     // Only the drain: the bridge's poll reaches a live agent without tmux, so a tmux server that stopped answering
     // (#3315, a removed socket with the server alive) doesn't hold it.
-    drained: (sessionName) => queueRepoInstance.deliveryDrains.drainHolds(sessionName) });
+    drained: (sessionName) => queueRepoInstance.deliveryDrains.drainHolds(sessionName),
+    restoreOwed: (session) => deps.compactionEnforcer !== undefined && recordedRestoreOwed(db, deps.compactionEnforcer, session) });
   const streamStore = new StreamStore(db, eventBus);
   // Explicit source opt-in only. No sink I/O until a separate drain request.
   const shadow = configureShadowCapture(process.env.OPENRIG_SHADOW_CAPTURE);

@@ -617,8 +617,11 @@ def render_held_and_next(evidence):
         output.append("HELD WORK (blocked; this is not next):")
         for row in held[:HELD_SHOWN]:
             label, label_cut = scope_label(row)
-            (summary, blocked_on, continuation), pointer = row_fields(
-                row, ("summary", "no summary"), ("blockedOn", "unknown"), ("continuation", "none recorded"), shortened=label_cut)
+            (summary, blocked_on, continuation, note), pointer = row_fields(
+                row, ("summary", "no summary"), ("blockedOn", "unknown"), ("continuation", "none recorded"), ("parkNote", ""),
+                shortened=label_cut)
+            # A park whose continuation wasn't recorded as one can still say in its note what comes next.
+            continuation += f"; latest note: {note}" if note else ""
             output.append(f"- {row.get('qitemId') or 'a row'} — {summary} — blocked on {blocked_on} — "
                           f"continuation: {continuation}{label}{pointer}")
     following = evidence.get("next") or []

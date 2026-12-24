@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { ClosureReason } from "@openrig/work-rules/hot-potato-enforcer";
 import { archiveWhereClause } from "./rig-repository.js";
+import { isCoordinationTransition } from "./coordination-transition.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
 
@@ -617,6 +618,19 @@ export class QueueTransitionLog {
     for (const row of newestFirst.iterate(qitemId) as Iterable<{ state: string; transition_note: string | null }>) {
       if (row.state !== "blocked") return null;
       if (row.transition_note?.startsWith(CONTINUATION_MARKER)) return row.transition_note.slice(CONTINUATION_MARKER.length);
+    }
+    return null;
+  }
+
+  /** The latest note a seat or person wrote during the row's current park (as above, its trailing `blocked` run), or null:
+   *  what is known of a park that recorded no continuation. OpenRig's own bookkeeping notes are passed over. */
+  currentParkNote(qitemId: string): string | null {
+    const newestFirst = this.db.prepare(
+      `SELECT state, transition_note, actor_session FROM queue_transitions WHERE qitem_id = ? AND ${this.localTransition("transition_id")} ORDER BY transition_id DESC`,
+    );
+    for (const row of newestFirst.iterate(qitemId) as Iterable<{ state: string; transition_note: string | null; actor_session: string }>) {
+      if (row.state !== "blocked") return null;
+      if (row.transition_note?.trim() && isCoordinationTransition({ actorSession: row.actor_session, transitionNote: row.transition_note })) return row.transition_note;
     }
     return null;
   }

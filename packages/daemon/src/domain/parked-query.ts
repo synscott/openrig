@@ -16,6 +16,7 @@
 // S19 A7 RED: unwired.
 
 import type { ArbitratedSeatState, NeedsInput } from "./activity-taxonomy.js";
+import { BACKGROUND_SHELL_GRACE_MINUTES } from "./queue-pickup.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
 
 /** One open obligation row from the queue's obligation face. HELD rows (state=blocked —
@@ -76,6 +77,8 @@ export interface ParkedQueryDeps {
   /** Whether the row's own owner is still being woken by the active repeating reminder attached to it, and that
    *  reminder's latest delivery reached them. Missing means no such exemption. */
   servedByOwnReminder?: (qitemId: string) => boolean;
+  /** Date.now when absent. */
+  now?: () => number;
 }
 
 export interface SeatParkedDiagnosis {
@@ -92,10 +95,12 @@ export interface SeatParkedDiagnosis {
     /** When the arbitrated state last changed (activity, or needs-input count, reason or evidence rung). For a stopped
      *  seat, when its current waiting state began. Null without a state. */
     since: string | null;
-    /** #2661 (b): a background shell outlives the turn, first seen at observedAt; null otherwise. The verdict does
-     *  not change on it: the parked-owner consumer gives it a bounded grace. */
+    /** #2661 (b): a background shell outlives the turn, first seen at observedAt; null otherwise. */
     backgroundWork: { rung: string; observedAt: string } | null;
   };
+  /** Present when the seat would read parked, but the background command it started still runs: it waits on that command,
+   *  so it isn't parked, until the grace the parked reminder gives one ends. A forgotten command then reads parked. */
+  waitingOnBackgroundCommand?: { until: string };
   obligations: {
     /** The EXACT scope that ran — named, so a false absence is auditable. */
     scope: string;
@@ -207,14 +212,21 @@ export function diagnoseSeatParked(
   }
 
   const stopped = state.activity === "idle-at-prompt" || state.needsInput.count > 0 || limit !== null;
-  const parked = stopped && (open.length > 0 || unhealthyHeld.length > 0);
+  const owes = stopped && (open.length > 0 || unhealthyHeld.length > 0);
+  const command = state.needsInput.count === 0 && limit === null ? state.backgroundWork ?? null : null;
+  const graceEnds = command ? Date.parse(command.observedAt) + BACKGROUND_SHELL_GRACE_MINUTES * 60_000 : Number.NaN;
+  const waitingOnBackgroundCommand = owes && (deps.now?.() ?? Date.now()) < graceEnds
+    ? { until: new Date(graceEnds).toISOString() } : undefined;
+  const parked = owes && !waitingOnBackgroundCommand;
   const unconsumed = unhealthyHeld.filter((row) => row.wake?.unconsumed);
   const served = held.filter((row) => row.servedByOwnReminder).length;
   const eventOnlyCount = held.filter((row) => row.eventOnly).length;
   const reason = parked
     ? state.needsInput.count > 0
       ? `needs-input (${state.needsInput.reason ?? "unanswered block"}) with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${HELD_REMEDY}`
-      : `${limit ? `at its usage limit (${limit.resetsAt ? `resets ${limit.resetsAt}` : "no reset stated"})` : "idle-at-prompt"} with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${HELD_REMEDY}`
+      : `${limit ? `at its usage limit (${limit.resetsAt ? `resets ${limit.resetsAt}` : "no reset stated"})` : command ? `idle-at-prompt (its background command, first seen ${command.observedAt}, still runs past its ${BACKGROUND_SHELL_GRACE_MINUTES} min limit)` : "idle-at-prompt"} with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${HELD_REMEDY}`
+    : waitingOnBackgroundCommand
+      ? `idle-at-prompt, waiting on its own background command (first seen ${command!.observedAt}) with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — not parked while it runs, until ${waitingOnBackgroundCommand.until}`
     : stopped
       ? held.length > 0
         ? served > 0 || eventOnlyCount > 0
@@ -227,6 +239,7 @@ export function diagnoseSeatParked(
     seatNodeId: seat.seatNodeId,
     sessionName: seat.sessionName,
     parked,
+    ...(waitingOnBackgroundCommand ? { waitingOnBackgroundCommand } : {}),
     reason,
     activity,
     obligations,

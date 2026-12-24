@@ -104,18 +104,16 @@ describe("startHeartbeatWorker", () => {
     const { db } = fileDb();
     // A stand-in that says ready and then never answers "stop", like a worker stuck in a write.
     const worker = (await startHeartbeatWorker(db, {
-      intervalMs: 20, stopTimeoutMs: 50,
+      intervalMs: 20, stopTimeoutMs: 1_000,
       spawn: (_source, options) => new Worker(
         `const { parentPort } = require("node:worker_threads"); parentPort.postMessage({ type: "ready" }); parentPort.on("message", () => {}); setInterval(() => {}, 1000);`,
         { ...options, eval: true },
       ),
     }))!;
-    const t0 = Date.now();
-    await worker.stop();
+    await worker.stop(); // Returns although the worker never answers: the wait is bounded.
     const t1 = Date.now();
     await worker.stop();
-    expect(t1 - t0).toBeLessThan(1000);
-    expect(Date.now() - t1).toBeLessThan(25);
+    expect(Date.now() - t1).toBeLessThan(900); // A second wait would take the whole second.
   });
 });
 

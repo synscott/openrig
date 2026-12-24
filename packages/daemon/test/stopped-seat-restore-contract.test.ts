@@ -67,8 +67,9 @@ describe("stopped-seat restore contract", () => {
       h.sessionRegistry.updateStatus(session.id, "running");
       h.live.add("dev-other@stopped-review");
     }
-    // Subset restore is permitted while sibling seats are already running.
-    const result = await h.post(`/api/rigs/${h.rig.id}/nodes/launch-subset`, { seats: ["dev.worker"] });
+    // Subset restore is permitted while sibling seats are already running. With a chosen snapshot it doesn't follow the seat's
+    // current conversation, so a stopped seat stops for a decision.
+    const result = await h.post(`/api/rigs/${h.rig.id}/nodes/launch-subset`, { seats: ["dev.worker"], snapshotId: h.snapshot.id });
     expect(result.status).toBe(409);
     const body = await result.json();
     const error = body.launched[0].error as string;
@@ -85,7 +86,7 @@ describe("stopped-seat restore contract", () => {
     const h = fixture();
     const other = h.rigRepo.createRig("another-rig");
     h.rigRepo.addNode(other.id, "dev.worker", { runtime: "claude-code", cwd: "/tmp" });
-    const response = await h.post(`/api/rigs/${h.rig.id}/nodes/launch-subset`, { seats: ["dev.worker"] });
+    const response = await h.post(`/api/rigs/${h.rig.id}/nodes/launch-subset`, { seats: ["dev.worker"], snapshotId: h.snapshot.id });
     expect(response.status).toBe(409);
     const result = await response.json();
     const selector = /rig seat launch '([^']+)' --fresh/.exec(result.launched[0].error)![1]!;
@@ -150,16 +151,25 @@ describe("stopped-seat restore contract", () => {
   it("subset plan remains read-only and subset apply exposes the decision", async () => {
     const h = fixture();
     const path = `/api/rigs/${h.rig.id}/nodes/launch-subset`;
-    const planned = await h.post(path, { seats: ["dev.worker"], plan: true });
+    const chosen = { seats: ["dev.worker"], snapshotId: h.snapshot.id };
+    const planned = await h.post(path, { ...chosen, plan: true });
     const plan = await planned.json();
     expect(h.tmux.createSession).not.toHaveBeenCalled();
-    const applied = await h.post(path, { seats: ["dev.worker"] });
+    const applied = await h.post(path, chosen);
     const result = await applied.json();
     expect(plan).toMatchObject({ ok: true, planOnly: true, targetNodes: [{ logicalId: "dev.worker", nodeId: h.node.id }] });
     expect(applied.status).toBe(409);
     expect(result).toMatchObject({ ok: false, launched: [expect.objectContaining({ status: "awaiting-decision", error: expect.stringContaining("rig seat launch 'dev.worker@stopped-review' --fresh --reason") })] });
     expect(h.tmux.createSession).not.toHaveBeenCalled();
     expect(h.tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["one seat", "named seats"])("launching %s without a chosen snapshot returns a stopped seat to its current conversation", async how => {
+    const h = fixture();
+    const base = `/api/rigs/${h.rig.id}/nodes`;
+    const response = how === "one seat" ? await h.post(`${base}/dev.worker/launch`) : await h.post(`${base}/launch-subset`, { seats: ["dev.worker"] });
+    expect(JSON.stringify(await response.json())).toContain('"nativeId":"00000000-0000-4000-8000-000000000005"');
+    expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
   });
 
   it("crash-cart surfaces the exact decision without a native launch", async () => {

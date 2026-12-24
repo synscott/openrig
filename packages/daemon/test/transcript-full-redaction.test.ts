@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { cpuMs } from "./helpers/cpu-time.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { TRANSCRIPT_SECRET_PATTERNS, hasTranscriptSecret, redactTranscriptContent } from "../src/domain/transcript-redaction.js";
 import * as surface from "../src/transcript-redaction-surface.js";
@@ -37,12 +38,12 @@ describe("transcript redaction keeps identifiers", () => {
 
   it("runs in linear time on repeated key headers and long runs of spaces", () => {
     // A lazy scan from each BEGIN line to an END line that never comes is quadratic: about 2 s here.
-    const started = performance.now();
+    const started = cpuMs();
     redactTranscriptContent("-----BEGIN " + "PRIVATE KEY-----" + ("-----BEGIN " + "PRIVATE KEY-----a").repeat(20_000));
     redactTranscriptContent("aws_secret_access_key" + " ".repeat(200_000) + "x");
     redactTranscriptContent("-----BEGIN " + "PRIVATE KEY-----" + "\t".repeat(200_000) + "!");
     redactTranscriptContent("-----BEGIN " + "PRIVATE KEY-----\nProc-Type:" + "\t".repeat(200_000) + "!");
-    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(cpuMs() - started).toBeLessThan(1_000);
   });
 
   it("keeps the named context in front of a masked value", () => {
@@ -53,9 +54,9 @@ describe("transcript redaction keeps identifiers", () => {
 
   it("handles a long unmatched AWS-secret formatting gap in linear time", () => {
     const text = "aws_secret_access_key" + " ".repeat(100_000);
-    const started = performance.now();
+    const started = cpuMs();
     expect(redactTranscriptContent(text)).toBe(text);
-    expect(performance.now() - started).toBeLessThan(100);
+    expect(cpuMs() - started).toBeLessThan(100);
   });
 
   it("masks named AWS secrets with wider formatting whitespace", () => {
@@ -153,10 +154,10 @@ describe("transcript redaction keeps identifiers", () => {
     // Starting a JWT after every "-" of a run is quadratic: about 5 s on the first text.
     for (const text of ["eyJ-".repeat(25_000), "eyJ" + "a".repeat(100_000), "a-eyJ".repeat(20_000), "a_eyJ".repeat(20_000) + ".eyJ",
       "a-".repeat(50_000) + "x." + jwt.slice(jwt.indexOf(".") + 1)]) {
-      const started = performance.now();
+      const started = cpuMs();
       expect(redactTranscriptContent(text)).toBe(text);
       expect(hasTranscriptSecret(text)).toBe(false);
-      expect(performance.now() - started).toBeLessThan(100);
+      expect(cpuMs() - started).toBeLessThan(100);
     }
     // A long label in front of a real JWT is walked once, a long joined chain is one match, a payload that never
     // finishes after a JWT gives the one JWT back, and long dot-joined runs are each walked once.
@@ -170,9 +171,9 @@ describe("transcript redaction keeps identifiers", () => {
       [`${jwt}.`.repeat(5_000) + jwt, "[REDACTED].".repeat(5_000) + "[REDACTED]"],
     ];
     for (const [text, expected] of masked) {
-      const started = performance.now();
+      const started = cpuMs();
       expect(redactTranscriptContent(text)).toBe(expected);
-      expect(performance.now() - started).toBeLessThan(100);
+      expect(cpuMs() - started).toBeLessThan(100);
     }
   });
 

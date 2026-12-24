@@ -1023,12 +1023,14 @@ export class SeatActivityService {
   }
 
   /** A typed usage limit read outside the hook relay (Codex's banner, which the pane shows), held as a hook-rung limit is:
-   *  the seat reads unknown with the limit until a strictly newer turn starts. A seat already holding one keeps it: the
-   *  same limit is still showing. */
+   *  the seat reads unknown with the limit until a strictly newer turn starts. A seat already holding one keeps it (the
+   *  same limit is still showing) unless this one states another reset. */
   holdUsageLimit(sessionName: string, limit: { rung: EvidenceRungId; observedAt: string; resetsAt: string | null }): void {
     const seatNodeId = this.sessionToSeat.get(sessionName);
     const seat = seatNodeId ? this.ladder.get(seatNodeId) : undefined;
-    if (!seat || seat.retired || seat.sessionName !== sessionName || (seat.usageLimit && !seat.usageLimit.unread)) return;
+    if (!seat || seat.retired || seat.sessionName !== sessionName) return;
+    const held = seat.usageLimit;
+    if (held && !held.unread && (limit.resetsAt === null || limit.resetsAt === held.resetsAt)) return;
     seat.usageLimit = { rung: limit.rung, observedAt: limit.observedAt, resetsAt: limit.resetsAt };
     this.arbitrate(seat);
   }

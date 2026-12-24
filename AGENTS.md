@@ -28,7 +28,7 @@ you run it:
 - **It runs under a hard memory cap** (`16G`, swap included; `OPENRIG_GATE_MEMORY_MAX` changes it). A vitest
   worker that grew to 29 GB took WSL and the whole fleet down for 16 hours on 2026-12-10. A run the cap killed ends with
   `run-capped: MEMORY CAP HIT` and exit 137: find what grew, don't rerun it as a flake.
-  Where the cap can't be set it refuses to start (exit 2); `OPENRIG_GATE_ALLOW_SOFT_CAP=1` overrides that.
+  Where the cap can't be set (no systemd user scopes) it refuses to start (exit 2).
   Its temporary files live in memory under `/dev/shm` and count against the cap (`OPENRIG_GATE_TMP_ROOT` moves them).
 - **It runs 10 Vitest workers**, not one per core, so timing tests get a CPU (`VITEST_MAX_WORKERS` changes it).
 - **A red gate is a real failure**: find its cause and fix it, don't rerun for luck. It isn't merged, and
@@ -52,6 +52,10 @@ test run goes under a memory cap too: vitest, native tests, `node --test`. From 
 
 or from the repository root, `scripts/run-capped.sh 8G node --test scripts/<file>.test.mjs`. Raise 8G only for a run
 you know needs it, and never beyond the gate's cap.
+
+A narrow run rarely needs the whole `npm run build`. Every daemon and CLI test loads the built daemon through the shared
+setup file, so build `packages/work-rules` and then `packages/daemon` (`npm run build -w <package>`). A CLI test that
+starts the CLI's own `dist` also needs `packages/cli`.
 
 A test whose short limit also has to cover its own setup passes here and turns a gate red on a busy machine. Start such a
 limit after the setup (`packages/daemon/test/helpers/deadline-on-cue.ts`), or make it generous if it isn't what is tested.

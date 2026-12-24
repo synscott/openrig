@@ -148,11 +148,10 @@ answer one. Some actions have hard lines:
   3. Restart each via `rig up <rig-name> --existing`, which restores it from its
      automatically selected snapshot (`rig up <spec>` would start a new team in place
      of the stopped one). That can also start seats someone stopped or released on
-     purpose. If the rig has any, start the others one at a time with
-     `rig launch <rig-name> <seat>`, which returns each to its current conversation
-     (`--seats` may resume an older one). It needs a usable snapshot and doesn't start
-     the rig's services, so check them with `rig env status <rig-name>` and report any
-     that are down.
+     purpose. If the rig has any, start only the others with
+     `rig launch <rig-name> --seats <a,b>`, which returns each to its current
+     conversation. It needs a usable snapshot and doesn't start the rig's services, so
+     check them with `rig env status <rig-name>` and report any that are down.
   4. Confirm healthy via `rig ps --nodes --rig <name>`, and say what you restarted.
 - Inspect topology, transcript, attention queue state, mission
   control views.
