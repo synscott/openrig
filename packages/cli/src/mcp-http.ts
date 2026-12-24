@@ -658,8 +658,9 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
   // Once auth has been configured here, a missing token file is a broken configuration, not a return to local-owner
   // mode: that takes a restart with no file. A beyond-loopback listener always starts with auth.
   let authSeen = configured;
-  /** A daemon lookup's own limit where no request budget covers it. A busy daemon can take over 2 s to answer. */
-  const lookupLimit = () => AbortSignal.timeout(Math.max(resolverTimeout, 5_000));
+  /** A daemon lookup's own limit where no request budget covers it. A busy daemon can take over 2 s to answer. Rounded up,
+   *  because AbortSignal.timeout takes whole milliseconds only and the configured limit may have a fraction. */
+  const lookupLimit = () => AbortSignal.timeout(Math.ceil(Math.max(resolverTimeout, 5_000)));
   // The instance a grant key must be bound to: the self id of the daemon whose seats this server acts on, read from that
   // daemon, never from a caller. Kept once known.
   let instance: string | undefined;
