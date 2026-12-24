@@ -296,6 +296,18 @@ describe("Down CLI", () => {
     expect(JSON.parse(logs[0]!).rigId).toBe("rig-1");
   });
 
+  it("a delete that stopped only part of the rig says what failed", async () => {
+    responseOverride = { status: 409, body: { rigId: "rig-1", sessionsKilled: 2, snapshotId: "snap-9", deleted: false, deleteBlocked: true,
+      alreadyStopped: false, errors: ["Failed to stop dev-qa@team: tmux gave no answer"] } };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--delete", "--yes"], { from: "user" }).then(() => {}));
+    const output = logs.join("\n");
+    expect(output).toContain("Failed to stop dev-qa@team: tmux gave no answer");
+    expect(output).toContain("2 session(s) stopped");
+    expect(output).toContain("snap-9");
+    expect(output).not.toContain("unknown error");
+    expect(exitCode).toBe(2);
+  });
+
   // T1: down success -> exit 0
   it("down success prints summary and exits 0", async () => {
     responseOverride = null;
