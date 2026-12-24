@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, utimes
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareHermeticEnv, type HermeticScaffold } from "./helpers/hermetic-env.js";
+import { portWasTaken } from "./helpers/free-port.js";
 import { findFreePort, runRig } from "./helpers/scenario-daemon.js";
 
 const rigBin = resolve(dirname(fileURLToPath(import.meta.url)), "../../cli/dist/bin-wrapper.js");
@@ -17,7 +18,9 @@ async function portFor(home: HermeticScaffold) {
 }
 async function start(home: HermeticScaffold, db: string) {
   home.env.OPENRIG_DB = db;
-  const result = await runRig(["daemon", "start", "--port", String(await portFor(home)), "--no-kernel"], home.env, rigBin, 60_000);
+  const tryStart = async () => runRig(["daemon", "start", "--port", String(await portFor(home)), "--no-kernel"], home.env, rigBin, 60_000);
+  let result = await tryStart();
+  if (result.code !== 0 && portWasTaken(result.stdout + result.stderr)) result = await tryStart();
   expect(result.code, result.stdout + result.stderr).toBe(0);
   return result.stdout + result.stderr;
 }
