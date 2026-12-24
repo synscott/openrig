@@ -382,7 +382,7 @@ it.each([["before its next one is due", 1800, 1], ["after its next one is due", 
   reconcileAbandonedWatchdogClaims(next.outbox);
   later(seconds); await next.scheduler.runTickNow();
   expect(send).toHaveBeenCalledTimes(sends);
-  expect(next.outbox.getById(claimed!.outboxId)?.deliveryState === "delivered").toBe(sends === 1);
+  expect(next.outbox.getById(claimed!.outboxId)?.deliveryState).toBe(sends ? "delivered" : "failed");
   expect(next.history.listForJob(job.jobId)[0]).toMatchObject({ deliveryStatus: sends ? "ok" : "failed" });
   // Either way the schedule goes on.
   later(3600); await next.scheduler.runTickNow();

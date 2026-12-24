@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
@@ -219,20 +220,33 @@ describe("transport routes", () => {
     expect(rows[0]!["delivered_at"]).toEqual(expect.any(String));
   });
 
-  it.each([
-    ["text left in the input without Enter", { sent: true, inputPhase: "written", reason: "screen_unread_before_enter" }, ["indeterminate"]],
-    ["a refusal before anything was typed", { sent: false, inputPhase: "not_reached", reason: "target_needs_input" }, []],
-  ] as const)("A3 — a DERIVED send that failed is recorded only when its text went in: %s", async (_what, failure, states) => {
+  // Every way a send can fail once its text is on the way to the seat, through the real transport, and two before that.
+  const PROMPT = (JSON.parse(readFileSync(new URL("./fixtures/claude-dialogs-2.1.330-2.1.339.json", import.meta.url), "utf8")) as Record<string, string>).bash339!;
+  const lost = { ok: false as const, code: "unknown", message: "lost" };
+  type Typed = { screen: string | null; rebind: () => void };
+  const failures: Array<[string, { text?: (t: Typed) => TmuxResult; enter?: () => TmuxResult; before?: string }, Record<string, unknown>, string[]]> = [
+    ["the paste reports a failure", { text: () => lost }, { inputPhase: "attempted" }, ["indeterminate"]],
+    ["the seat gets another conversation after the paste", { text: t => { t.rebind(); return { ok: true }; } }, { sent: true, reason: "target_runtime_conflict" }, ["indeterminate"]],
+    ["a prompt opens after the paste", { text: t => { t.screen = PROMPT; return { ok: true }; } }, { sent: true, inputPhase: "written", reason: "prompt_opened_before_enter" }, ["indeterminate"]],
+    ["the screen can't be read after the paste", { text: t => { t.screen = null; return { ok: true }; } }, { sent: true, inputPhase: "written", reason: "screen_unread_before_enter" }, ["indeterminate"]],
+    ["Enter reports a failure", { enter: () => lost }, { inputPhase: "written", reason: "submit_failed" }, ["indeterminate"]],
+    ["a prompt is open before the paste", { before: PROMPT }, { sent: false, inputPhase: "not_reached", reason: "target_needs_input" }, []],
+  ];
+  it.each(failures)("A3 — a DERIVED send that failed is recorded as uncertain exactly when its text may have gone in: %s", async (_what, fault, answer, states) => {
     seedRig();
-    const app = sendApp();
-    const send = vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: false, sessionName: "dev-impl@my-rig", outcome: "failed", ...failure });
-    const res = await app.request("/api/transport/send", {
+    sendApp(); // the outbox's tables
+    const session = db.prepare("SELECT id, node_id FROM sessions WHERE session_name = 'dev-impl@my-rig'").get() as { id: string; node_id: string };
+    db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(session.node_id);
+    const seat: Typed = { screen: fault.before ?? "idle\n❯ ", rebind: () => { db.prepare("UPDATE sessions SET resume_token = 'another-conversation' WHERE id = ?").run(session.id); } };
+    let clock = 0;
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, sleep: async ms => { clock += ms; }, monotonicNow: () => clock,
+      tmuxAdapter: mockTmux({ capturePaneContent: async () => seat.screen, sendText: async () => fault.text?.(seat) ?? { ok: true }, sendKeys: async () => fault.enter?.() ?? { ok: true } }) });
+    const res = await createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db) }).request("/api/transport/send", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
       body: JSON.stringify({ session: "dev-impl@my-rig", text: "hello" }),
     });
-    send.mockRestore();
-    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, ...answer });
     expect(outboxRows().map(row => row["delivery_state"])).toEqual(states);
   });
 

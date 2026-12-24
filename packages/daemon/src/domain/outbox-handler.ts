@@ -158,6 +158,12 @@ function runnerBindingHash(input: RunnerAdmission): string {
     payload: input.payload, memberIds: input.memberIds ?? [input.outboxId] })).digest("hex");
 }
 
+/** Whether a failed send's own result shows that its text reached the seat's input, or may have. Either field alone says
+ *  so: some results carry only `sent`, others only `inputPhase`. Such a send is uncertain, never one that didn't happen. */
+export function inputMayHaveLanded(result: { sent?: boolean; inputPhase?: "not_reached" | "attempted" | "written" }): boolean {
+  return result.sent === true || result.inputPhase === "attempted" || result.inputPhase === "written";
+}
+
 export class OutboxHandlerError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {

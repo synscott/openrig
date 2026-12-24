@@ -6,7 +6,7 @@ import { localSeatAddress, requireSenderIdentity, resolveRecordedIdentity, trans
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { runtimeSwitchCommittedSince, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
 import type Database from "better-sqlite3";
-import type { OutboxHandler } from "../domain/outbox-handler.js";
+import { inputMayHaveLanded, type OutboxHandler } from "../domain/outbox-handler.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { recordRefusal } from "../domain/refusal-trace.js";
 import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-repository.js";
@@ -305,7 +305,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (self) Object.assign(result, { fromDestinationSeat: true });
     if (result.outcome === "retained") return c.json(result);
 
-    // `delivered` false: the text went in, but nothing confirms that the seat took it.
+    // `delivered` false: the text went in or may have, but nothing confirms that the seat took it.
     const recordSend = (delivered: boolean) => {
       if (!derivedActor || body.submitOnly || result.outboxIds?.length) return; // Deferred sends already own their original outbox rows.
       const outbox = c.get("outboxHandler" as never) as OutboxHandler | undefined;
@@ -376,8 +376,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         Object.assign(result, { runtimeSwitch: moved,
           error: `${result.error ?? "The seat changed while this send waited."} ${target} moved to ${moved.to} (runtime switch ${moved.id}) while this send waited, so nothing was typed. Send it again to reach its new occupant.` });
       }
-      // The text went into the seat's input, but not for certain any further: not delivered, and not lost either.
-      if (result.sent === true && result.inputPhase === "written") recordSend(false);
+      // The text went into the seat's input, or may have: not delivered, and not lost either.
+      if (inputMayHaveLanded(result)) recordSend(false);
       return c.json(result, status);
     }
 
@@ -605,7 +605,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
               identityProvenance: "transport:v1",
             });
             if (r.ok && r.outcome !== "rendered-unconfirmed") outbox.markDelivered(entry.outboxId);
-            else if (r.ok || r.inputPhase === "attempted" || r.inputPhase === "written" || r.sent === true) outbox.markIndeterminate(entry.outboxId);
+            else if (r.ok || inputMayHaveLanded(r)) outbox.markIndeterminate(entry.outboxId);
             else outbox.markFailed(entry.outboxId);
           } catch (err) {
             console.warn(`[transport/broadcast] outbox auto-record failed for ${r.sessionName} (fan-out already dispatched): ${(err as Error).message}`);

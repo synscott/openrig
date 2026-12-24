@@ -210,6 +210,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         const receipt = { ...read0, missed: read0.missed || !stoppedOnPurpose(entry.destinationSession) };
         const nextAction = `Inspect outbox ${entry.outboxId}: this scheduled duty wasn't delivered before ${receipt.owedUntil}, when its next regular occurrence is due, so this occurrence was missed. Nothing was typed into the seat.`;
         const accounting = dutyAccounting(selected[0]!.occurrenceId, receipt, "missed", now().toISOString());
+        outbox.markFailed(entry.outboxId); // a pending one; a failed one stays as it is
         save(entry.outboxId, { ...receipt, ended: true, nextAction, ...(accounting.missedDuty ? { notice: accounting.missedDuty } : {}) });
         return { status: "failed", occurrenceTracked: true, targetSession: entry.destinationSession, outboxIds: [entry.outboxId],
           error: receipt.error ?? "service day ended", occurrenceComplete: true, nextAction, ...accounting };
