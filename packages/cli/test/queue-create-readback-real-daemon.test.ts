@@ -43,7 +43,7 @@ function daemon(hostId: string, registry: unknown, remoteFetchImpl?: typeof fetc
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   repo.attachOutbox(new OutboxHandler(db));
   const app = new Hono();
-  app.get("/healthz", (c) => health() === "no host id" ? c.json({ healthy: true }) : health() === 200 ? c.json({ healthy: true, selfHostId: hostId }) : c.json({ error: "busy" }, 503));
+  app.get("/healthz", (c) => health() === "no host id" ? c.json({ status: "ok" }) : health() === 200 ? c.json({ status: "ok", selfHostId: hostId }) : c.json({ error: "busy" }, 503));
   app.use("*", async (c, next) => {
     const set = c.set.bind(c) as (k: string, v: unknown) => void;
     set("eventBus", bus);
@@ -269,6 +269,28 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
       expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
         advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
     });
+
+    // This sender's qitem-taken-1 is kept as qitem-own-1, and its other work, sent as qitem-own-1, is kept as qitem-second-1.
+    it.each([["a receiver that finds the sender's item itself", false], ["an older receiver", true]])(
+      "rig_queue_handoff resolves the id once, though the item's id there is one this sender also sent: %s", async (_case, older) => {
+        await edge.repo.create({ qitemId: "qitem-second-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "this sender's other work", nudge: false });
+        recordPushReceipt(edge.db, "qitem-second-1", "qitem-own-1", "host-forwarder", "sha256:other");
+        const { request } = edge;
+        if (older) edge.request = async (input) => {
+          const url = new URL(input.url);
+          if (input.method === "POST") { url.search = ""; return request(new Request(url, input)); }
+          const answer = await request(input);
+          const headers = new Headers(answer.headers);
+          headers.delete("X-OpenRig-Handoff-By-Sender");
+          return new Response(answer.body, { status: answer.status, headers });
+        };
+        const { failed, data } = await callTool("rig_queue_handoff", { qitemId: "qitem-taken-1", to: "next@rig" });
+        expect(failed).toBe(false);
+        expect(states()).toEqual(["pending", "handed-off"]);
+        expect(edge.repo.getById("qitem-second-1")?.state).toBe("pending");
+        expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
+          advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+      });
 
     it.each([["null", null], ["a scalar", "ok"]])("rig_queue_handoff changes nothing when the look-up answers %s", async (_case, body) => {
       const { request } = edge;

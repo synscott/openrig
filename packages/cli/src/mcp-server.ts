@@ -28,6 +28,8 @@ export type McpInstructionExtension = {
   resources?: readonly { uri: string; name: string; mimeType: string; text: string }[];
 };
 
+/** A receiving daemon says with it, on a by-id read that names the sender, that its handoff finds the sender's item itself. */
+const HANDOFF_BY_SENDER_HEADER = "X-OpenRig-Handoff-By-Sender";
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
 const WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS = 5_000;
 const WAIT_STOP_RETRY_DELAYS_MS = [0, 100, 250];
@@ -1421,9 +1423,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     return "error" in sender ? errorResult(sender.message, sender.error, sender.message) : { ...target, ...sender };
   };
   /** The id an item has on `target`'s host, for a route there that takes an id as it is: this sender's own item when that
-   *  host keeps it under another id, else the id asked for. */
-  const ownItemId = async (target: HostTarget & QueueSender, qitemId: string): Promise<string | TextResult> => {
-    if (!target.sender) return qitemId;
+   *  host keeps it under another id, else the id asked for. `handoffBySender`: that host's handoff finds the item itself. */
+  const ownItemId = async (target: HostTarget & QueueSender, qitemId: string): Promise<{ id: string; handoffBySender: boolean } | TextResult> => {
+    if (!target.sender) return { id: qitemId, handoffBySender: false };
     const read = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`);
     const { senderLocalQitemId, senderLocalQitemIds, localQitemId, qitemId: shown } = structured(read.data);
     if (read.status >= 400 && typeof localQitemId !== "string") return mapResult(read);
@@ -1436,7 +1438,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       return errorResult(message, "sender_item_ambiguous", message, { localQitemIds: senderLocalQitemIds });
     }
     const own = senderLocalQitemId ?? localQitemId;
-    return typeof own === "string" ? own : qitemId;
+    return { id: typeof own === "string" ? own : qitemId, handoffBySender: read.headers?.get(HANDOFF_BY_SENDER_HEADER) === "1" };
   };
   /** Request options for a host target: a remote call carries that host's bearer; a local one keeps the terminal token. */
   const hostOptions = (target: { headers: Record<string, string>; remote: boolean; redirect?: "manual" }, timeout?: { timeoutMs?: number; signal?: AbortSignal }) =>
@@ -2401,12 +2403,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const holder = await itemWriteTarget(target, host);
           if ("content" in holder) return holder;
           const own = await ownItemId(holder, revises);
-          if (typeof own !== "string") return own;
-          const original = await hostGet(target, `/api/queue/${encodeURIComponent(own)}`);
+          if ("content" in own) return own;
+          const original = await hostGet(target, `/api/queue/${encodeURIComponent(own.id)}`);
           if (original.status >= 400) return mapResult(original);
           if (scope && !scope.item(original.data)) return outOfScope(`Item ${revises}`);
           const prior = (original.data ?? {}) as { qitemId?: unknown; chainOfRecord?: unknown };
-          const originalId = typeof prior.qitemId === "string" ? prior.qitemId : own;
+          const originalId = typeof prior.qitemId === "string" ? prior.qitemId : own.id;
           const chain = Array.isArray(prior.chainOfRecord) ? prior.chainOfRecord.filter((link): link is string => typeof link === "string") : [];
           lineage = { chainOfRecord: [...chain, originalId], body: `Revision of ${originalId}.\n\n${body}` };
         } catch (err) {
@@ -3767,20 +3769,27 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const target = await itemWriteTarget(named, host);
       if ("content" in target) return target;
       const askedId = qitemId;
-      // The receiving daemon finds this sender's item in the handoff itself; an older one ignores the sender, so its item is looked up first.
+      // The receiving daemon finds this sender's item by the id it was sent with. An older one takes an id as it is: it gets the
+      // id looked up here, without the sender, so the id is never resolved twice.
+      let route = `${encodeURIComponent(askedId)}/handoff${senderQuery(target)}`;
+      let resolvedHere = false;
       try {
-        const own = await ownItemId(target, qitemId);
-        if (typeof own !== "string") return own;
-        qitemId = own;
+        const own = await ownItemId(target, askedId);
+        if ("content" in own) return own;
+        qitemId = own.id;
+        if (target.sender && !own.handoffBySender) {
+          route = `${encodeURIComponent(own.id)}/handoff`;
+          resolvedHere = own.id !== askedId;
+        }
       } catch (err) {
         return caught(err);
       }
       try {
-        const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff${senderQuery(target)}`, {
+        const res = await hostPost(target, `/api/queue/${route}`, {
           // The new item keeps the work's return route, so a conversation's key is no caller's to give it.
           toSession: to, body, transitionNote: note, summary, tags: callerTags(tags, !!access?.external), priority, evidenceRef,
         });
-        const moved = qitemId !== askedId && res.status < 400 ? structured(res.data) : undefined;
+        const moved = resolvedHere && res.status < 400 ? structured(res.data) : undefined;
         const answer = moved ? { ...res, data: { ...moved, senderQitemId: askedId, advisories: [{ code: "qitem_id_reassigned", localQitemId: qitemId,
           message: `${target.sender}'s item ${askedId} is ${qitemId} on ${target.name}; the handoff went to ${qitemId}.` },
           ...(Array.isArray(moved.advisories) ? moved.advisories : [])] } } : res;

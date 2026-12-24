@@ -100,6 +100,8 @@ const EARLY_START_PARK_WARNING = "An older receiving daemon may save this row as
 const WORK_CANDIDATE_LIST_LIMIT = 50;
 /** Private request opt-in for CLI diagnostics; its response acknowledgement is never forwarded. */
 const CLI_HANDOFF_SCOPE_ADVISORY_HEADER = "X-OpenRig-CLI-Handoff-Scope-Advisory";
+/** On a by-id read that names its sender: this daemon's handoff finds that sender's item itself. The CLI's MCP server reads it. */
+const HANDOFF_BY_SENDER_HEADER = "X-OpenRig-Handoff-By-Sender";
 const HANDOFF_SCOPE_CHECK_ACKNOWLEDGED = "handoffScopeCheckAcknowledged";
 /** GET /list's page marker (#3572): the limit it applied, and "1" when more rows matched than it returned ("0" when not).
  *  Headers, so the body stays a bare array for readers that don't look. */
@@ -3686,6 +3688,7 @@ export function queueRoutes(opts: {
     // wait, so the answer says where that item is now.
     const sender = c.req.query("sender")?.trim();
     const own = sender ? senderLocalItem(repo.db, qitemId, sender) : null;
+    if (sender) c.header(HANDOFF_BY_SENDER_HEADER, "1");
     const elsewhere = own?.ambiguousWith ? null : own && own.localQitemId !== qitemId ? own.localQitemId : null;
     // The sender's item moved to another id here and since gone: the id is kept, so it can be reconciled.
     const where = elsewhere && own!.present ? `is ${elsewhere} on this host` : `was ${elsewhere} here and is no longer on this host`;
