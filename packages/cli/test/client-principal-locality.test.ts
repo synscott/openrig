@@ -73,6 +73,7 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
     const answer = (selfHostId?: string) => Response.json({ ok: true, ...(selfHostId ? { selfHostId } : {}) });
     beforeEach(() => {
       vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0.5); // the retry wait's jitter
       vi.stubEnv("OPENRIG_URL", "");
       sent = [];
       client = new DaemonClient(BASE, { sessionName: "alice@team", principal: PRINCIPAL, fetchImpl: (async (url: string | URL, init?: RequestInit) => {
@@ -82,7 +83,7 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
       }) as typeof fetch });
       client.originSelfHostId = "this-host";
     });
-    afterEach(() => { vi.useRealTimers(); });
+    afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
     it.each([["no direct endpoint", ""], ["a direct endpoint", BASE]])("a write waits for an answer that takes 1.6 s, and keeps its grant (%s)", async (_name, url) => {
       vi.stubEnv("OPENRIG_URL", url);

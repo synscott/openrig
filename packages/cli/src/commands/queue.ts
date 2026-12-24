@@ -811,7 +811,7 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
   const sender = await daemonSelfHostId(local, 5_000);
   if (sender === remote) return { client: local, options: {} };
   if (write && sender === undefined) {
-    return { error: "sender_host_unconfirmed", message: `--host ${remote}: the local daemon didn't say in time which host it is. Without that, the other host could change another sender's item under this id. Nothing was sent. Try again; if it repeats, check 'rig daemon status'.` };
+    return { error: "sender_host_unconfirmed", message: `--host ${remote}: the local daemon couldn't confirm which host it is. Without that, the other host could change another sender's item under this id. Nothing was sent. If trying again doesn't help, check 'rig daemon status'.` };
   }
   const identity = typeof local.senderIdentity === "function" ? await local.senderIdentity().catch(() => null) : null;
   const unprovenClient = !!identity && (identity.originUnknown || identity.session === undefined);
