@@ -8,7 +8,7 @@ import { captureKernelRestoreWitness, probeInterruptedKernelRestore, seatWasRele
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
-import { assessSnapshotCurrentOccupants, explicitUpConversations, followCurrentSeatSession, interruptedStartSession, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
+import { assessSnapshotCurrentOccupants, explicitUpConversations, followCurrentSeatSession, interruptedStartSession, stoppedSnapshotReason, unexplainedConversationWarning } from "./rehydrate-eligibility.js";
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
@@ -1749,8 +1749,9 @@ export class RestoreOrchestrator {
     const savedOccupant = selectedHistory
       ? { kind: "resolved" as const, session: selectedRows[0]! }
       : resolveActiveSnapshotSession(data, nodeId);
-    // A capture taken after an interrupted relaunch can't name the occupant; the seat's own record still can.
-    const occupantResolution = savedOccupant.kind === "ambiguous" && !freshRequested && liveNode?.id === nodeId
+    // A capture taken after an interrupted relaunch can't name the occupant; the seat's own record still can. A person's
+    // stop since then holds the seat, whatever occupant an older snapshot names.
+    const occupantResolution = (savedOccupant.kind === "ambiguous" || preserveStoppedCurrent) && !freshRequested && liveNode?.id === nodeId
       && (upConversations || opts?.followCurrentSession) && interruptedStartSession(this.db, nodeId)
       ? { kind: "none" as const } : savedOccupant;
     if (occupantResolution.kind === "ambiguous") {
@@ -1792,6 +1793,9 @@ export class RestoreOrchestrator {
       if (follow.kind === "decide") {
         return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
           error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
+      }
+      if (follow.kind === "snapshot" && follow.unexplained) {
+        warnings?.push(unexplainedConversationWarning(node.logicalId, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name, follow.unexplained));
       }
       if (follow.kind === "resume") {
         currentSession = follow.session;

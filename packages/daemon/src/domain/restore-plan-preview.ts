@@ -22,7 +22,7 @@ import { communityLaunchOnlyRestoreReason, effectiveRestorePolicy, isOrdinaryTer
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { communityHarnessStopsRestore } from "./community-harness-presets.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
-import { assessSnapshotCurrentOccupants, stoppedSnapshotReason, type ExplicitUpConversations } from "./rehydrate-eligibility.js";
+import { assessSnapshotCurrentOccupants, stoppedSnapshotReason, unexplainedConversationWarning, type ExplicitUpConversations, type CurrentSeatSessionFollow } from "./rehydrate-eligibility.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { stoppedBeforeStartReason } from "./seat-stop-before-start.js";
 
@@ -79,7 +79,7 @@ export interface RestorePlanPreview {
    *  reported, not performed (plan mode performs zero writes). */
   wouldCaptureCurrentState: boolean;
   nodes: RestorePlanPreviewNode[];
-  /** The same ordinary-seat fallback warnings as apply, if a pool read fails. */
+  /** What apply also warns of: a failed pool read, and a seat whose record holds another conversation than the snapshot. */
   warnings?: string[];
   /** Always false — the contract this preview exists to keep. */
   mutated: false;
@@ -355,6 +355,7 @@ export function buildRestorePlanPreview(
     activeSessionIdByNode: deriveRehydrateSessionIdByNode(sessionRows, nodeIds, recorded),
     activeOccupantsByNode: deriveRehydrateOccupantsByNode(sessionRows, nodeIds, recorded),
   };
+  const conversationWarnings: string[] = [];
   const nodes: RestorePlanPreviewNode[] = rig.nodes.map((node) => {
     const freshRequested = freshLogicalIds?.includes(node.logicalId) ?? false;
     const savedNodeId = snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.id ?? node.id;
@@ -367,9 +368,10 @@ export function buildRestorePlanPreview(
     const declaredRestorePolicy = node.restorePolicy ?? snapshot?.data.nodes?.find(entry => entry.logicalId === node.logicalId)?.restorePolicy;
     const upSeat = { id: node.id, logicalId: node.logicalId, runtime: node.runtime, restorePolicy: declaredRestorePolicy };
     const upConversations = selectedHistory?.nodeId !== node.id && !freshRequested && savedNodeId === node.id ? conversations : undefined;
-    const uncaptured = saved.kind === "ambiguous" && !!upConversations?.interrupted(node.id);
-    const follow = upConversations && (saved.kind !== "ambiguous" || uncaptured)
-      ? upConversations.follow(upSeat, saved.kind === "resolved" ? saved.session : null) : { kind: "snapshot" as const };
+    const stoppedCurrent = selectedHistory?.nodeId !== node.id && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent);
+    const uncaptured = (saved.kind === "ambiguous" || stoppedCurrent) && !!upConversations?.interrupted(node.id);
+    const follow: CurrentSeatSessionFollow = upConversations && (saved.kind !== "ambiguous" || uncaptured)
+      ? upConversations.follow(upSeat, saved.kind === "resolved" && !uncaptured ? saved.session : null) : { kind: "snapshot" };
     const resolution: ActiveOccupantResolution<PreviewSessionRow> = follow.kind === "resume" ? { kind: "resolved", session: previewSessionRow(follow.session) }
       : uncaptured ? { kind: "none" } : saved;
     const runtimeError = resolution.kind !== "ambiguous"
@@ -382,7 +384,6 @@ export function buildRestorePlanPreview(
       currentRuntime: node.runtime,
       recordedSessions: sessionRows.filter((row) => row.nodeId === savedNodeId),
     };
-    const stoppedCurrent = selectedHistory?.nodeId !== node.id && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent);
     // Restore checks the live binding before anything else (restoreNodeWithCompensation), and so does its forecast.
     const attached = seatProcessOwner(resolveSeatKind(node.binding?.attachmentType)) === "external";
     // A drained pool agent is the pool's to bring back; a seat a person stopped before its first start waits
@@ -405,6 +406,9 @@ export function buildRestorePlanPreview(
         resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
         { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId, seat.declaredRestorePolicy), stoppedCurrent,
           resumeCommand: resolution.kind === "none" ? upConversations?.resumeCommand(upSeat) : undefined });
+    if (follow.kind === "snapshot" && follow.unexplained && intendedAction === "resume-original") {
+      conversationWarnings.push(unexplainedConversationWarning(node.logicalId, rig.rig.name, follow.unexplained));
+    }
     // OPR.0.4.3.20 FR-6 — per-seat token state (read-only), derived from the
     // RESOLVED occupant only — never from a historical row.
     const occupant = resolution.kind === "resolved" ? resolution.session : null;
@@ -430,6 +434,7 @@ export function buildRestorePlanPreview(
       ...(permissionOf && !attached && !keptDown ? { permission: permissionOf(restorePermissionSeat(rig.rig.name, node, snapshot, savedNodeId)) } : {}),
     };
   });
+  const warnings = [...(poolState?.warnings ?? []), ...conversationWarnings];
   return {
     status: "plan",
     mode: "restore",
@@ -438,7 +443,7 @@ export function buildRestorePlanPreview(
     snapshot: snapshot ? { id: snapshot.id, kind: snapshot.kind, createdAt: snapshot.createdAt } : null,
     wouldCaptureCurrentState: snapshot === null,
     nodes,
-    ...(poolState?.warnings.length ? { warnings: poolState.warnings } : {}),
+    ...(warnings.length ? { warnings } : {}),
     mutated: false,
   };
 }

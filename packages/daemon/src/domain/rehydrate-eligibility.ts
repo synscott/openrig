@@ -4,6 +4,7 @@ import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
 import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation, SessionRegistry } from "./session-registry.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
+import { shellWord } from "../adapters/shell-quote.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
@@ -17,12 +18,14 @@ export interface CurrentStateRehydrateEligibility {
   noSeatStarts?: true;
 }
 
-/** Whether the seat's last stop was a stop of the whole rig (`rig down`), not of the seat. A person's `rig seat stop`
- *  keeps its own record through a later `rig down`. */
-function stoppedWithRig(db: Database.Database, nodeId: string): boolean {
+/** What the seat's last deliberate stop ended: the whole rig (`rig down`), or only this seat. A person's `rig seat stop`
+ *  keeps its own record through a later `rig down`. Null without a deliberate stop. */
+function lastStopOf(db: Database.Database, nodeId: string): "rig" | "seat" | null {
   const stop = classifyColdStartStop(db, nodeId);
-  return stop.kind === "intentional" && !stop.beforeFirstStart && stop.operator === "rig-teardown" && stop.reason === "rig_down";
+  if (stop.kind !== "intentional") return null;
+  return !stop.beforeFirstStart && stop.operator === "rig-teardown" && stop.reason === "rig_down" ? "rig" : "seat";
 }
+const stoppedWithRig = (db: Database.Database, nodeId: string): boolean => lastStopOf(db, nodeId) === "rig";
 
 /** The session a restore set aside to relaunch the seat, when that restore ended before it registered the successor (the
  *  daemon stopped meanwhile): still the seat's latest conversation, although its row reads superseded. Once a successor is
@@ -80,7 +83,10 @@ export function assessSnapshotCurrentOccupants(
   // Keep that row for snapshot comparison, but exclude unrelated exited history.
   const candidates = rows.filter((row) => row.status !== "superseded" && (row.status !== "exited" || recorded[row.nodeId] === row.id));
   for (const node of rig.nodes) {
-    if (preserveStoppedInitial && interruptedStartSession(db, node.id)) continue;
+    if (preserveStoppedInitial && interruptedStartSession(db, node.id)) {
+      if (lastStopOf(db, node.id) === "seat") stoppedNodeIds.add(node.id);
+      continue;
+    }
     const current = resolveActiveOccupantRow(candidates, Object.prototype.hasOwnProperty.call(recorded, node.id) ? recorded : undefined, node.id);
     if (current.kind === "none" && !preserveStoppedInitial) continue;
     if (current.kind === "ambiguous") return mismatch();
@@ -132,7 +138,8 @@ export function assessSnapshotCurrentOccupants(
  *  snapshot's choice is no longer the seat's current session: the snapshot stands, the seat's current session is resumed
  *  instead, or the seat stops for a decision. */
 export type CurrentSeatSessionFollow =
-  | { kind: "snapshot" }
+  /** `unexplained`: the seat's own record of that same session holds another conversation id, and nothing says which is later. */
+  | { kind: "snapshot"; unexplained?: Session }
   | { kind: "resume"; session: Session }
   | { kind: "decide"; error: (logicalId: string, freshCommand: string) => string };
 
@@ -154,7 +161,7 @@ export type CurrentSeatSessionFollow =
  * start that failed).
  * The same session is resumed at an id recorded after the snapshot when that id's source accounts for it: a rotation from
  * the saved id, the seat's own Claude moving on since (`claudeResumeRotation`), or an operator's correction. Any other
- * changed id is distrusted, and the snapshot stands.
+ * changed id is distrusted: the snapshot stands, and `unexplained` names the session for `unexplainedConversationWarning`.
  * A session set aside for a relaunch that was cut off stays the seat's current one (`interruptedStartSession`).
  */
 export function followCurrentSeatSession(
@@ -191,7 +198,7 @@ export function followCurrentSeatSession(
     catch { return { kind: "snapshot" }; } // a database without the rotation record
     // A rotation names the id its process was launched on, which an earlier /clear can have moved past the saved one.
     const accounted = row?.resume_provenance === "operator" || row?.resume_rotated_from?.trim() === saved || !!claudeResumeRotation(row);
-    return accounted ? { kind: "resume", session: current } : { kind: "snapshot" };
+    return accounted ? { kind: "resume", session: current } : { kind: "snapshot", unexplained: current };
   }
   if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
   const kind = resumeTypeForRuntime(runtime ?? null);
@@ -213,6 +220,11 @@ export function followCurrentSeatSession(
     ? (freshCommand: string) => `Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.`
     : (freshCommand: string) => `That session isn't running, so its id isn't expected to be recorded (if one already on its way is, launching again resumes that conversation); to start only this seat, start it fresh deliberately: ${freshCommand}.`;
   return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. ${next(freshCommand)}` };
+}
+
+/** Said by a restore and its plan when a seat comes back in the snapshot's conversation although its record holds another. */
+export function unexplainedConversationWarning(logicalId: string, rigName: string, session: Pick<Session, "id" | "sessionName">): string {
+  return `${logicalId}: this seat's record (session ${session.id}) holds another conversation id than the snapshot, and nothing shows which one is later. The snapshot's conversation is the one resumed. If the other is the right one, stop the seat, pipe its id to: rig seat set-resume-token ${shellWord(session.sessionName)} --token-stdin --reason "<why>", then run: ${resumeSeatCommand(logicalId, rigName)}.`;
 }
 
 type ConversationSeat = { id: string; logicalId: string; runtime: string | null; restorePolicy?: string | null };
@@ -239,7 +251,7 @@ export function explicitUpConversations(db: Database.Database, rig: RigWithRelat
     (seat.restorePolicy ?? "resume_if_possible") === "resume_if_possible"
       ? followCurrentSeatSession(db, sessions, rig.id, seat.id, source?.id ?? null, seat.runtime, source?.resumeToken) : { kind: "snapshot" };
   return {
-    follow: (seat, source) => source || stoppedWithRig(db, seat.id) || interruptedStartSession(db, seat.id)
+    follow: (seat, source) => source || stoppedWithRig(db, seat.id) || (interruptedStartSession(db, seat.id) && lastStopOf(db, seat.id) !== "seat")
       ? current(seat, source) : { kind: "snapshot" },
     interrupted: (nodeId) => interruptedStartSession(db, nodeId) !== null,
     resumeCommand: (seat) => current(seat, null).kind === "resume" ? resumeSeatCommand(seat.logicalId, rig.name) : undefined,
