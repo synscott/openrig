@@ -670,10 +670,14 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     try {
       const res = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/healthz`, { signal: signal ?? lookupLimit() });
       if (!res.ok) return unread(`the daemon's self id lookup answered HTTP ${res.status}`);
-      const self = ((await res.json()) as { selfHostId?: unknown }).selfHostId;
+      const self = ((await res.json()) as { selfHostId?: unknown } | null)?.selfHostId;
       if (typeof self === "string" && INSTANCE_ID.test(self)) return instance = self;
     } catch (err) {
-      return unread(`the daemon's self id lookup failed: ${(err as Error).message}`);
+      // Fixed words: the JSON parser's message quotes the body, which doesn't belong in the log.
+      const name = (err as Error).name;
+      return unread(name === "SyntaxError" ? "the daemon's self id lookup answered with a body that isn't JSON"
+        : name === "TimeoutError" || name === "AbortError" ? "the daemon's self id lookup got no answer in time"
+        : "the daemon's self id lookup couldn't reach the daemon");
     }
     return unread("this daemon reports no self id, so a credential can't be checked against this instance");
   };
