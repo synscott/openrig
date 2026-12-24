@@ -605,12 +605,22 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
   it("logs why a daemon's self id couldn't be read, and doesn't call that a daemon without one", async () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      broken = (req) => new URL(req.url).pathname === "/healthz" ? new Response("{}", { status: 500 }) : undefined;
-      const refused = await post((await listen()).url, { Authorization: `Bearer ${KEY}` });
-      expect(refused.status).toBe(503);
-      expect(await refused.text()).not.toContain("self id");
-      expect(logged.mock.calls.flat().join("\n")).toContain("the daemon's self id lookup answered HTTP 500");
-      expect(logged.mock.calls.flat().join("\n")).not.toContain("reports no self id");
+      for (const [answered, reason] of [
+        [() => new Response("{}", { status: 500 }), "the daemon's self id lookup answered HTTP 500"],
+        // The JSON parser's own message would quote the body.
+        [() => new Response("sentinel"), "the daemon's self id lookup answered with a body that isn't JSON"],
+        [() => new Response(JSON.stringify("sentinel")), "this daemon reports no self id"],
+        [() => new Response("null"), "this daemon reports no self id"],
+      ] as const) {
+        logged.mockClear();
+        broken = (req) => new URL(req.url).pathname === "/healthz" ? answered() : undefined;
+        const refused = await post((await listen()).url, { Authorization: `Bearer ${KEY}` });
+        const [reply, log] = [await refused.text(), logged.mock.calls.flat().join("\n")];
+        expect(refused.status, reason).toBe(503);
+        expect(reply).not.toMatch(/self id|sentinel/);
+        expect(log).toContain(reason);
+        expect(log).not.toContain("sentinel");
+      }
     } finally {
       logged.mockRestore();
     }
