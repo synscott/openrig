@@ -1267,8 +1267,10 @@ setting took effect.
 - Whether a Claude started by hand is adopted depends on how far the restart got. After a restart that recorded its
   replacement, a Claude later started by hand in the pane, once that replacement is gone, is adopted as the seat's
   launch. After `incomplete`, or `native_unknown` before the replacement was recorded, running the recovery command
-  by hand lifts the fence at the next periodic check, when that finds the pane's one Claude on the conversation the
-  restart resumed. Relaunching the seat through OpenRig lifts it too.
+  by hand lifts the fence at the rig's next snapshot, periodic or manual, when that finds the pane's one Claude on the
+  conversation the restart resumed. With `snapshots.periodic.enabled` off, only a manual `rig snapshot` does that. If the
+  seat had changed conversation since its last launch (`/clear`, say) and the restart ended before it started the
+  replacement, a snapshot doesn't lift the fence. Relaunching the seat through OpenRig always does.
 - It restarts one seat. To restart a rig's Claude Code seats one after another, see the fleet form below.
 - An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
   installs (about 2.1.120 and later) are.
