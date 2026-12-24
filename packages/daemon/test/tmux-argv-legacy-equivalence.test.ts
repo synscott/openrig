@@ -195,6 +195,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.listClients();
   await a.listSessionClientTerminals(SESSION);
   await a.lastClientActivity(SESSION);  // #3076: the client activity read right before an automatic paste
+  await a.lastTerminalActivity(SESSION).catch(() => {});  // the session's last use, read before OpenRig's own paste gets a late Enter
   await a.switchClient("/dev/ttys001", SESSION);
   // A runtime switch's exchange: two session-id reads, then the guarded if-shell swap (nested quoting); and its env writes.
   await a.swapRuntimeSwitchPanes({ nodeId: "n1", stagingSession: "staging'q a", canonicalSession: SESSION, canonicalPane: "%1", stagedPane: "%1" });

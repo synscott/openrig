@@ -75,6 +75,11 @@ describe("our own collapsed startup paste", () => {
     expect(startupOwnCollapsedPaste(composer("[Pasted text #1 +1 lines]"), line)).toBe(false);
   });
 
+  it("recognizes a two-line paste's label, which says 1 line", () => {
+    expect(startupOwnCollapsedPaste(composer("[Pasted text #1 +1 line]"), "header\nbody")).toBe(true);
+    expect(startupOwnCollapsedPaste(composer("[Pasted text #1 +1 line]"), "header\nbody\nend")).toBe(false);
+  });
+
   it("counts a trailing newline, as Claude does", () => {
     expect(startupOwnCollapsedPaste(composer("[Pasted text #2 +29 lines]"), file)).toBe(true);
     expect(startupOwnCollapsedPaste(composer("[Pasted text #2 +28 lines]"), file)).toBe(false);

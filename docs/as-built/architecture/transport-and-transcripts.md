@@ -151,8 +151,8 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    after the send, both for an idle seat and for a message queued behind a running tool call. With no
    report within a second, `confirmTypedSubmission` looks at the input box. OpenRig's own text still
    there means the Enter never reached Claude: that text, or only Claude's collapsed
-   `[Pasted text #N +M lines]` label for its line count, in either case with no writable client active
-   since the paste (`ownTypedText`). The text compare ignores whitespace so that a wrapped row still
+   `[Pasted text #N +M lines]` label for its line count, in either case with nobody having used the
+   terminal since the paste, someone who has detached included (`ownTypedText`, `lastTerminalActivity`). The text compare ignores whitespace so that a wrapped row still
    matches, so the activity rule is what keeps a person's edit of only spaces from being pressed.
    Enter is then pressed on it again, at most twice, with the box read again just
    before each key; nothing is typed again. An empty box waits up to 8 s for the report. The result says

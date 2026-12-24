@@ -363,6 +363,9 @@ describe("cursor-bound composer input", () => {
     const opaque = inspectComposerInput(claude("[Pasted text #4 +2 lines]"));
     expect(ownCollapsedPaste(opaque, "one\ntwo\nthree")).toBe("[Pasted text #4 +2 lines]");
     expect(ownCollapsedPaste(opaque, "one\ntwo")).toBeNull();
+    const singular = inspectComposerInput(claude("[Pasted text #4 +1 line]"));
+    expect(ownCollapsedPaste(singular, "one\ntwo")).toBe("[Pasted text #4 +1 line]");
+    expect(ownCollapsedPaste(singular, "one")).toBeNull();
     expect(composerContainsOwnedText(opaque, "one\ntwo\nthree")).toBe(false);
     expect(ownCollapsedPaste(inspectComposerInput(claude("[Pasted text #4 +2 lines] foreign")), "one\ntwo\nthree")).toBeNull();
   });

@@ -72,7 +72,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
       getPanePid: async () => null,
       isPaneInMode: async () => false,
       cancelPaneMode: async () => ({ ok: true as const }),
-      lastClientActivity: async () => clientActivity(),
+      lastTerminalActivity: async () => clientActivity() ?? 0,
       sendText: vi.fn(async (_target: string, text: string) => {
         calls.push(`paste:${text.split("\n")[0]}`);
         state.composer += text;
