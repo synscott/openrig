@@ -57,7 +57,7 @@ test("the gate runs 10 Vitest workers, or the number its caller sets", (t) => {
 });
 
 test("a gate removes the folder that a killed gate left", (t) => {
-  const { run, tmpRoot } = gateWithoutScopes(t, soft, '[ -n "$KILL_GATE" ] && kill -9 $PPID; exit 0');
+  const { run, tmpRoot } = gateWithoutScopes(t, soft, '[ -n "$KILL_GATE" ] && kill -9 $(ps -o ppid= -p $PPID); exit 0' /* npm's parent is gate-slow-tests.mjs */);
   assert.equal(run({ KILL_GATE: "1" }).signal, "SIGKILL");
   assert.equal(readdirSync(tmpRoot).length, 1);
   assert.equal(run().status, 0);
