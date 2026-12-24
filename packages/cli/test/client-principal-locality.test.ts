@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DaemonClient, requestMayHaveArrived } from "../src/client.js";
+import { DaemonClient, DaemonConnectionError, requestMayHaveArrived } from "../src/client.js";
 
 const PRINCIPAL = { source: "file" as const, id: "alice" };
 const BASE = "http://127.0.0.1:7999";
@@ -105,6 +105,44 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
       healthz = () => answer("this-host");
       await client.post("/api/queue/create", {});
       expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([JSON.stringify(PRINCIPAL)]);
+    });
+
+    const refusedConnection = () => Promise.reject(Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }));
+
+    it("a write rides over a restart as any request does, and goes with its grant once the daemon is back", async () => {
+      healthz = refusedConnection;
+      const write = client.post("/api/queue/create", {});
+      setTimeout(() => { healthz = () => answer("this-host"); }, 700);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await write;
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([JSON.stringify(PRINCIPAL)]);
+    });
+
+    it("a write to a daemon that stays down fails as any request does: not connected, never unconfirmed", async () => {
+      healthz = refusedConnection;
+      const failed = client.post("/api/queue/create", {}).then(() => null, (err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(6_000);
+      const err = await failed;
+      expect(err).toBeInstanceOf(DaemonConnectionError);
+      expect((err as DaemonConnectionError).causeCode).toBe("ECONNREFUSED");
+      expect(sent).toEqual([]);
+    });
+
+    it("a refused write says what the daemon's /healthz answered", async () => {
+      healthz = () => new Response(null, { status: 404 });
+      await expect(client.post("/api/queue/create", {})).rejects.toThrow(/HTTP 404/);
+    });
+
+    it("a read waits 1 s, and a write that starts beside it still gets its own 5 s", async () => {
+      healthz = () => new Promise((resolve) => setTimeout(() => resolve(answer("this-host")), 1_600));
+      const read = client.get("/api/queue/list");
+      const write = client.post("/api/queue/create", {});
+      await vi.advanceTimersByTimeAsync(1_000);
+      await read;
+      expect(sent.map(({ method }) => method)).toEqual(["GET"]);
+      await vi.advanceTimersByTimeAsync(600);
+      await write;
+      expect(sent.map(({ method, headers }) => [method, headers["X-OpenRig-Principal"]])).toEqual([["GET", undefined], ["POST", JSON.stringify(PRINCIPAL)]]);
     });
 
     it("a read goes ahead without the grant, and the write after it still asks", async () => {
