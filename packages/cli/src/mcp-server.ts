@@ -967,8 +967,8 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_chatroom_watch", routes: ["GET /api/rigs/:rigId/chat/history"], effect: "read", access: "work" },
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
   { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
-  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work" },
-  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key"], effect: "read", access: "work" },
+  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /healthz", "GET /api/attention"], effect: "additive", access: "work" },
+  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key", "GET /healthz"], effect: "read", access: "work" },
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
   { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
@@ -1419,6 +1419,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     const sender = await queueSenderFor(client, host!.trim(), true);
     if (sender === "local") return { client, headers: {}, remote: false };
     return "error" in sender ? errorResult(sender.message, sender.error, sender.message) : { ...target, ...sender };
+  };
+  /** The id an item has on `target`'s host, for a route there that takes an id as it is: this sender's own item when that
+   *  host keeps it under another id, else the id asked for. */
+  const ownItemId = async (target: HostTarget & QueueSender, qitemId: string): Promise<string | TextResult> => {
+    if (!target.sender) return qitemId;
+    const read = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`);
+    const { senderLocalQitemId, senderLocalQitemIds, localQitemId } = structured(read.data);
+    if (read.status >= 400 && typeof localQitemId !== "string") return mapResult(read);
+    if (Array.isArray(senderLocalQitemIds)) {
+      const message = `${target.sender} has more than one item under ${qitemId} on ${target.name}: ${senderLocalQitemIds.join(", ")}. Nothing was changed. Name one by its id there.`;
+      return errorResult(message, "sender_item_ambiguous", message, { localQitemIds: senderLocalQitemIds });
+    }
+    const own = senderLocalQitemId ?? localQitemId;
+    return typeof own === "string" ? own : qitemId;
   };
   /** Request options for a host target: a remote call carries that host's bearer; a local one keeps the terminal token. */
   const hostOptions = (target: { headers: Record<string, string>; remote: boolean; redirect?: "manual" }, timeout?: { timeoutMs?: number; signal?: AbortSignal }) =>
@@ -2379,11 +2393,16 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       let lineage: { chainOfRecord: string[]; body: string } | undefined;
       if (revises) {
         try {
-          const original = await hostGet(target, `/api/queue/${encodeURIComponent(revises)}`);
+          // The link is stored in the new item, so it follows the rule of a write.
+          const holder = await itemWriteTarget(target, host);
+          if ("content" in holder) return holder;
+          const own = await ownItemId(holder, revises);
+          if (typeof own !== "string") return own;
+          const original = await hostGet(target, `/api/queue/${encodeURIComponent(own)}`);
           if (original.status >= 400) return mapResult(original);
           if (scope && !scope.item(original.data)) return outOfScope(`Item ${revises}`);
           const prior = (original.data ?? {}) as { qitemId?: unknown; chainOfRecord?: unknown };
-          const originalId = typeof prior.qitemId === "string" ? prior.qitemId : revises;
+          const originalId = typeof prior.qitemId === "string" ? prior.qitemId : own;
           const chain = Array.isArray(prior.chainOfRecord) ? prior.chainOfRecord.filter((link): link is string => typeof link === "string") : [];
           lineage = { chainOfRecord: [...chain, originalId], body: `Revision of ${originalId}.\n\n${body}` };
         } catch (err) {
@@ -2543,7 +2562,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             return errorResult(message, "invalid_wait_seconds", message);
           }
         }
-        let item = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}`);
+        // Another host told who asks says when the item under this id is other work, and which one is this sender's.
+        const asker = target.remote ? await queueSenderFor(client, host!.trim(), false) : undefined;
+        const sender = typeof asker === "object" && "sender" in asker ? asker.sender : undefined;
+        let item = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}${senderQuery({ sender })}`);
         if (item.status >= 400) return mapReadError(item);
         if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
         const localId = typeof structured(item.data).qitemId === "string" ? structured(item.data).qitemId as string : qitemId;
@@ -2579,7 +2601,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if (waitSeconds && (checkCeilingOnQueueRoute || ["pending", "in-progress"].includes(String(structured(item.data).state)))) {
           // Scope is checked before parking and again after: the item may have changed parties while waiting.
           // Only this call gets a longer deadline; the client's ordinary five-second default stays intact.
-          item = await hostGet(target, `/api/queue/${id}?waitSeconds=${waitSeconds}`, {
+          item = await hostGet(target, `/api/queue/${id}?waitSeconds=${waitSeconds}${sender ? `&sender=${encodeURIComponent(sender)}` : ""}`, {
             timeoutMs: Math.min(waitSeconds, MAX_QUEUE_WAIT_SECONDS) * 1000 + QUEUE_WAIT_REQUEST_MARGIN_MS,
             signal,
           });
@@ -3741,21 +3763,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const target = await itemWriteTarget(named, host);
       if ("content" in target) return target;
       const askedId = qitemId;
-      if (target.sender) {
-        // The handoff route takes the id as it is, so the item this sender's id means there is looked up first.
-        try {
-          const read = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`);
-          const { senderLocalQitemId, senderLocalQitemIds, localQitemId } = structured(read.data);
-          if (read.status >= 400 && typeof localQitemId !== "string") return mapResult(read);
-          if (Array.isArray(senderLocalQitemIds)) {
-            const message = `${target.sender} has more than one item under ${qitemId} on ${target.name}: ${senderLocalQitemIds.join(", ")}. Nothing was changed. Act on one by its id there, on that host.`;
-            return errorResult(message, "sender_item_ambiguous", message, { localQitemIds: senderLocalQitemIds });
-          }
-          const own = senderLocalQitemId ?? localQitemId;
-          if (typeof own === "string") qitemId = own;
-        } catch (err) {
-          return caught(err);
-        }
+      try {
+        const own = await ownItemId(target, qitemId);
+        if (typeof own !== "string") return own;
+        qitemId = own;
+      } catch (err) {
+        return caught(err);
       }
       try {
         const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
