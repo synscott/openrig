@@ -83,6 +83,7 @@ function fixture(opts: { seats?: string[]; fresh?: string[]; tokenless?: string[
 }
 const conversationOf = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
 const NEWER = "00000000-0000-4000-8000-0000000000ff";
+const CORRECTED = "00000000-0000-4000-8000-0000000000ee";
 const RESUME_B = "rig launch 'latest' 'dev.b'";
 
 describe("rig up --existing after more than one stop", () => {
@@ -270,6 +271,49 @@ describe("a stop while a seat is being started", () => {
     const f = await cutOffRegistered();
     if (periodic) f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
     await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
+    expect(f.resumed()).toEqual([NEWER]);
+  });
+
+  it.each([["cut off", false], ["undone", false], ["undone", true]] as const)("a second relaunch that is %s after a rig down keeps the latest conversation (id corrected since: %s)", async (second, corrected) => {
+    const f = await cutOffRegistered();
+    expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);
+    const create = vi.mocked(f.tmuxAdapter.createSession).getMockImplementation()!;
+    let reached!: () => void;
+    const starting = new Promise<void>(done => { reached = done; });
+    vi.mocked(f.tmuxAdapter.createSession).mockImplementation(async (name, ...rest) => {
+      if (name !== f.seats["dev.b"]!.name) return create(name, ...rest);
+      reached();
+      return second === "undone" ? { ok: false, code: "session_failed", message: "no" } as never : new Promise(() => {});
+    });
+    const relaunch = f.post("/api/up", { sourceRef: f.rig.name });
+    await (second === "undone" ? relaunch : starting);
+    vi.mocked(f.tmuxAdapter.createSession).mockImplementation(create);
+    f.sent.length = 0;
+    const next = createTestApp(f.db, { tmux: f.tmuxAdapter, wireRuntimeAdapters: true });
+    const launch = () => next.app.request(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seats: ["dev.b"] }) });
+    if (corrected) {
+      // `rig seat set-resume-token` writes on the seat's newest session, the empty one.
+      const newest = f.sessionRegistry.findResumeContextByName(f.seats["dev.b"]!.name)!;
+      f.sessionRegistry.updateResumeToken(newest.sessionId, "claude_id", CORRECTED, "operator");
+    }
+    await launch();
+    expect(f.resumed()).toEqual([corrected ? CORRECTED : NEWER]);
+  });
+
+  it("an undone launch of an older conversation somebody chose leaves the latest one", async () => {
+    const f = fixture();
+    await f.down();
+    const older = f.rows["dev.b"]!;
+    const snapshot = f.snapshotRepo.findLatestRestoreUsable(f.rig.id)!;
+    f.run("dev.b", NEWER);
+    f.sessionRegistry.markSuperseded(older.id);
+    f.lose("dev.b");
+    vi.mocked(f.tmuxAdapter.createSession).mockResolvedValueOnce({ ok: false, code: "session_failed", message: "no" } as never);
+    const chosen = await f.restoreOrchestrator.launchSingleNode(f.rig.id, "dev.b", { snapshotId: snapshot.id, selectedHistory: {
+      nodeId: f.seats["dev.b"]!.node.id, historySessionId: older.id, beforeEffect: () => true, beforeRegistration: () => true, beforeNative: () => true } });
+    expect(chosen.launched?.[0]?.status, JSON.stringify(chosen)).toBe("failed");
+    f.sent.length = 0;
+    await f.launch("dev.b");
     expect(f.resumed()).toEqual([NEWER]);
   });
 
