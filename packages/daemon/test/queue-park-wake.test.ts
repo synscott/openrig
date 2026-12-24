@@ -1369,6 +1369,30 @@ describe("S03 R25 — a park records its wake on the append-only transition", ()
     expect(db.prepare("SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ?").all(row.qitemId)).toEqual([]);
   });
 
+  // `rig queue create --wake-me` makes this waiting row: the asker's own, blocked on the work, with no wake of its own.
+  it.each([["done", { state: "done", closureReason: "no-follow-on" }], ["failed", { state: "failed" }], ["canceled", { state: "canceled" }]] as const)(
+    "wakes the asker once, with the outcome and how to read it, when the work it waits for ends as %s", async (outcome, close) => {
+      const work = await repo.create({ sourceSession: "asker@rig", destinationSession: "gate@rig", body: "review it", nudge: false });
+      const wait = await repo.create({ sourceSession: "asker@rig", destinationSession: "asker@rig", body: "wait", blockedOn: work.qitemId, nudge: false });
+      expect(sent).toEqual([]);
+      repo.update({ qitemId: work.qitemId, actorSession: "gate@rig", ...close });
+      await vi.waitFor(() => expect(repo.getById(wait.qitemId)).toMatchObject({ state: "pending", lastNudgeResult: "verified" }));
+      const wakesSent = sent.filter((call) => call.session === "asker@rig");
+      expect(wakesSent).toHaveLength(1);
+      expect(wakesSent[0]!.text).toContain(`It ended as ${outcome}. Read it: rig queue show ${work.qitemId} --full --json`);
+    });
+
+  it("follows the work when it's handed on, and wakes the asker when the next seat finishes it", async () => {
+    const work = await repo.create({ sourceSession: "asker@rig", destinationSession: "gate@rig", body: "review it", nudge: false });
+    const wait = await repo.create({ sourceSession: "asker@rig", destinationSession: "asker@rig", body: "wait", blockedOn: work.qitemId, nudge: false });
+    const { created } = await repo.handoff({ qitemId: work.qitemId, fromSession: "gate@rig", toSession: "worker-2@rig", nudge: false });
+    expect(repo.getById(wait.qitemId)).toMatchObject({ state: "blocked", blockedOn: created.qitemId });
+    expect(sent.filter((call) => call.session === "asker@rig")).toEqual([]);
+    repo.update({ qitemId: created.qitemId, actorSession: "worker-2@rig", state: "done", closureReason: "no-follow-on" });
+    await vi.waitFor(() => expect(sent.filter((call) => call.session === "asker@rig")).toHaveLength(1));
+    expect(sent.find((call) => call.session === "asker@rig")!.text).toContain(`rig queue show ${created.qitemId} --full --json`);
+  });
+
   it("auto-unpark publishes the dependent event and records the real post-commit delivery outcome", async () => {
     const blocker = await item("gate@rig");
     const row = await item();

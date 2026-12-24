@@ -12,12 +12,14 @@ const ID = "qitem-20260101010101-0123456789abcdef", OTHER = "qitem-2026010101010
 const PARKED = `You are parked (arbitrated: idle at prompt) while holding 1 open obligation: ${ID}. Resume the work or update each row.`;
 const WAKE = `Wake timer fired for parked qitem ${ID}. Resume the recorded continuation and update the row.`;
 const RESOLVED = `Blocker ${OTHER} resolved; parked qitem ${ID} is pending. Resume the recorded continuation and update the row.`;
+const RESOLVED_AS = `${RESOLVED} It ended as done. Read it: rig queue show ${OTHER} --full --json`;   // since it names the outcome
 const env = (from, body) => `From: ${from}\nTo: lead@team\nSent: 01-02 03:04Z\n---\n${body}\n---\n↩ Reply: rig send ${from} "..."`;
 const noId = (/** @type {any} */ b) => assert.doesNotMatch(JSON.stringify(b.map(({ original, ...x }) => x)), /qitem-|Resume the|arbitrated/, "never the id or the instruction on the line");
 
 test("the words: one line saying what OpenRig did", () => {
   assert.deepEqual(NUDGE_WORDS, { parked: "OpenRig reminded it about its open work.", wake: "OpenRig woke it to carry on with its work.", resolved: "OpenRig let it know something it was waiting on is done." });
   assert.equal(nudgeLine(PARKED), NUDGE_WORDS.parked); assert.equal(nudgeLine(WAKE), NUDGE_WORDS.wake); assert.equal(nudgeLine(RESOLVED), NUDGE_WORDS.resolved);
+  assert.equal(nudgeLine(RESOLVED_AS), NUDGE_WORDS.resolved); assert.equal(nudgeLine(`${RESOLVED_AS} and deploy`), null, "words after it are not Core's");
   assert.equal(nudgeLine("You are parking the car in the wrong place."), null, "only Core's shapes");
 });
 
@@ -36,7 +38,7 @@ test("a fired wake's recorded continuation does not turn it into a scheduled dut
 });
 
 test("delivered as a message from the resolving seat (Core's wake notices): still OpenRig's event, never that seat's", () => {
-  for (const [text, words] of [[WAKE, NUDGE_WORDS.wake], [RESOLVED, NUDGE_WORDS.resolved]]) {
+  for (const [text, words] of [[WAKE, NUDGE_WORDS.wake], [RESOLVED, NUDGE_WORDS.resolved], [RESOLVED_AS, NUDGE_WORDS.resolved]]) {
     const b = deliveredBlocks(env("build@team", text));
     assert.deepEqual(b, [{ sender: "OpenRig", handoff: false, summary: words, event: true, original: env("build@team", text) }]);
     noId(b);
