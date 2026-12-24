@@ -3991,6 +3991,68 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
     expect(next.submissions).toEqual([]);
   });
 
+  /** What a restart finds after each commit that changes the notices, from the claim to the end of the pass. */
+  const restartAfterEachCommit = async (t: Awaited<ReturnType<typeof refusedOnce>>, pass: () => Promise<unknown>) => {
+    const { db } = t.f;
+    const rows = db.prepare("SELECT outbox_id, delivery_state, tags FROM outbox_entries ORDER BY outbox_id");
+    const images: Buffer[] = [];
+    let last = JSON.stringify(rows.all());
+    const committed = () => {
+      if (db.inTransaction) return;
+      const now = JSON.stringify(rows.all());
+      if (now !== last) { last = now; images.push(db.serialize()); }
+    };
+    const after = <F extends (...args: never[]) => unknown>(fn: F): F => new Proxy(fn, { apply: (target, self, args) => {
+      try { return Reflect.apply(target, self, args); } finally { committed(); }
+    } });
+    const prepare = db.prepare.bind(db), transaction = db.transaction.bind(db);
+    const spies = [
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => { const s = prepare(sql); s.run = after(s.run.bind(s)); return s; }) as never),
+      vi.spyOn(db, "transaction").mockImplementation(((fn: never) => after(transaction(fn) as never)) as never),
+    ];
+    try { await pass(); } finally { for (const spy of spies) spy.mockRestore(); }
+    return images.map(image => {
+      const next = fixture(image, { runtime: "claude-code", draftDelivery: "refuse", appendPaste: true });
+      next.repo.reconcileAbandonedWakeIntents();
+      return { next, entries: (next.db.prepare("SELECT delivery_state AS state, tags FROM outbox_entries WHERE audit_pointer IS NOT NULL ORDER BY outbox_id")
+        .all() as { state: string; tags: string | null }[]) };
+    });
+  };
+  const offerAgain = (t: Awaited<ReturnType<typeof refusedOnce>>) => t.f.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+
+  it.each(["a draft typed after the text was loaded", "the same draft"] as const)("a daemon stopped at any commit of a retry that %s stopped leaves the notice owed, and it arrives once", async why => {
+    const t = await refusedOnce();
+    if (why !== "the same draft") {
+      t.f.bodies.a = "";
+      t.f.hooks.load = () => { t.f.bodies.a = "a new draft"; };
+    }
+    const restarts = await restartAfterEachCommit(t, () => offerAgain(t));
+    expect(t.f.writes).toEqual([]);
+    expect(restarts.length).toBeGreaterThan(1); // the claim, and its settling
+    for (const { next, entries } of restarts) {
+      expect(entries).toEqual([{ state: "failed", tags: entries[0]!.tags }]);
+      expect(entries[0]!.tags ?? "").not.toContain("unsent-claim");
+      await next.repo.retryDraftRefusedWakesOnIdle("worker@test", "idle");
+      expect(next.submissions).toHaveLength(1);
+    }
+  });
+
+  it("a daemon stopped at any commit of two notices' one paste finds both owed or both uncertain", async () => {
+    const t = await refusedOnce();
+    const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
+    await vi.waitFor(() => expect(t.f.outbox.getById("wake-intent-" + second.qitemId)!.deliveryState).toBe("failed"));
+    t.f.db.prepare("UPDATE outbox_entries SET tags = ?").run(JSON.stringify(["queue:return:common"]));
+    t.f.bodies.a = "";
+    let atPaste: string[] = [];
+    t.f.hooks.paste = () => { atPaste = (t.f.db.prepare("SELECT tags FROM outbox_entries").all() as { tags: string }[]).map(row => row.tags); };
+    const restarts = await restartAfterEachCommit(t, () => offerAgain(t));
+    expect(t.f.submissions).toHaveLength(1);
+    expect(atPaste.join()).not.toContain("unsent-claim");
+    const found = restarts.map(({ entries }) => entries.map(entry => entry.state).join());
+    expect(found.slice(0, 2)).toEqual(["failed,failed", "indeterminate,indeterminate"]);
+    for (const { entries } of restarts) expect(JSON.stringify(entries)).not.toContain("unsent-claim");
+  });
+
   it("two refused notices: the first refusal ends the pass, and both arrive in order when the draft goes", async () => {
     const t = await refusedOnce();
     const second = await t.f.repo.create({ sourceSession: "pm@test", destinationSession: "worker@test", body: "more work" });
