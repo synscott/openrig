@@ -1615,20 +1615,14 @@ async function stopReservedChild(deps: LifecycleDeps, ctx: {
   }
 }
 
-/** #3953 — with no daemon record and no start reservation stop can act on, the daemon this home started, identified as
- *  the daemon identifies a database's holder (daemon-db-path.ts): the listener at the checked endpoint names its PID, and
- *  that PID's stdout and stderr are this home's daemon.log, as every start launches its daemon. A process that only owns
- *  the port, or only appears in a lock, is never chosen. */
-async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promise<{ pid: number; log: string } | { why: string }> {
-  const log = resolveLifecycleFile(deps, "daemon.log");
-  if (!deps.writesOutputTo) return { why: "this CLI can't read which file a process writes" };
-  let pid: unknown;
-  // The whole identity read is bounded, the body included, as stopReservedChild's is: a listener that sends its headers
-  // and then stalls is no identity. At the deadline the request is aborted, so nothing it opened outlives the decision.
+/** The PID the health answer names, whatever its type. The whole read is bounded, the body included, as stopReservedChild's
+ *  is: a listener that sends its headers and then stalls is no identity. At the deadline the request is aborted, so nothing
+ *  it opened outlives the decision. Throws when there is no readable answer. */
+async function readHealthPid(deps: LifecycleDeps, check: string): Promise<unknown> {
   const probe = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    pid = await Promise.race([
+    return await Promise.race([
       (async () => {
         const res = await deps.fetch(check, { signal: probe.signal });
         return ((await res.json?.()) as { pid?: unknown } | undefined)?.pid;
@@ -1640,10 +1634,37 @@ async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promis
         }, HEALTHZ_PROBE_TIMEOUT_MS);
       }),
     ]);
-  } catch (error) {
-    return { why: `the listener at ${check} gave no readable answer (${error instanceof Error ? error.message : String(error)})` };
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+/** Why daemon.json's PID isn't shown to be the daemon that answers at `check`, or undefined when nothing says so. daemon.json
+ *  can outlive its daemon (a power loss, a start that never published), and its number can then belong to any process: a
+ *  seat's agent, or the tmux server. An answer that names no PID, or none in time, isn't evidence of another process. */
+async function recordedPidMismatch(deps: LifecycleDeps, state: DaemonState, check: string, answers: boolean): Promise<string | undefined> {
+  const own = deps.pidNamespace?.();
+  if (state.pidNamespace && own && own !== state.pidNamespace) {
+    return `daemon.json's PID ${state.pid} was recorded in another PID namespace, so that number is another process here`;
+  }
+  if (!answers) return undefined;
+  const answered = await readHealthPid(deps, check).catch(() => undefined);
+  return Number.isSafeInteger(answered) && (answered as number) > 0 && answered !== state.pid
+    ? `daemon.json names PID ${state.pid}, but the daemon at ${check} says it is PID ${answered as number}` : undefined;
+}
+
+/** #3953 — with no daemon record and no start reservation stop can act on, the daemon this home started, identified as
+ *  the daemon identifies a database's holder (daemon-db-path.ts): the listener at the checked endpoint names its PID, and
+ *  that PID's stdout and stderr are this home's daemon.log, as every start launches its daemon. A process that only owns
+ *  the port, or only appears in a lock, is never chosen. */
+async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promise<{ pid: number; log: string } | { why: string }> {
+  const log = resolveLifecycleFile(deps, "daemon.log");
+  if (!deps.writesOutputTo) return { why: "this CLI can't read which file a process writes" };
+  let pid: unknown;
+  try {
+    pid = await readHealthPid(deps, check);
+  } catch (error) {
+    return { why: `the listener at ${check} gave no readable answer (${error instanceof Error ? error.message : String(error)})` };
   }
   if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return { why: `the listener at ${check} names no PID` };
   const writes = deps.writesOutputTo(pid as number, log);
@@ -1719,6 +1740,13 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   }
   if (pidState === "not_openrig") {
     throw new Error(`Cannot stop safely: PID ${state.pid} is present but identity is not confirmed at ${check}; no signal sent, ${preserved}.`);
+  }
+  if (pidState !== "dead" && !identified) {
+    const mismatch = await recordedPidMismatch(deps, state, check, pidState === "openrig");
+    if (mismatch) {
+      throw new Error(`Cannot stop safely: ${mismatch}; no signal sent, ${preserved}. `
+        + `If the one that answers is this home's daemon, move ${stateFile} aside and run rig daemon stop again: it then finds the daemon by its log.`);
+    }
   }
 
   let notBefore = Date.parse(state.startedAt);
