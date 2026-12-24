@@ -143,7 +143,7 @@ describe("startSqliteWorker: stop() after a failed start", () => {
     const t0 = Date.now();
     await worker.stop();
     // The failed-start branch: bounded by the 50 ms stop timeout, not the ~800 ms the thread takes.
-    expect(Date.now() - t0).toBeLessThan(700);
+    expect(Date.now() - t0).toBeLessThan(600);
     // Neither the ready nor the starting branch: the failed start has already asked it to stop.
     expect(posted).not.toHaveBeenCalled();
     expect(s.onStopped).toHaveBeenCalledTimes(1);

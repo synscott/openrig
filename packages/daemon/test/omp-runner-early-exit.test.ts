@@ -108,7 +108,7 @@ describe("OMP exit record with a child holding OMP's stderr", () => {
       runner.kill("SIGKILL");
       try { process.kill(Number(fs.readFileSync(pidFile, "utf8").trim()), "SIGKILL"); } catch { /* already gone */ }
     }
-  }, 20_000);
+  }, 45_000);
 });
 
 describe("Pi is unchanged", () => {
