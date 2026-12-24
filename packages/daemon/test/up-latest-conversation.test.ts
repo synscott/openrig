@@ -14,12 +14,12 @@ type Body = { snapshotKind?: string; error?: string; warnings?: string[]; nodes:
 
 /** A daemon whose Claude launches are typed into the seat's terminal, as the real ones are, and report the conversation they
  *  resumed. The agents never run, so nothing proves them: what a seat was asked to resume is what these tests read. */
-function daemonOn(db: ReturnType<typeof createFullTestDb>, tmux: TmuxAdapter) {
+function daemonOn(db: ReturnType<typeof createFullTestDb>, tmux: TmuxAdapter, deliverStartup: RuntimeAdapter["deliverStartup"] = async () => ({ delivered: 0, failed: [] })) {
   const claude: RuntimeAdapter = {
     runtime: "claude-code",
     listInstalled: async () => [],
     project: async () => ({ projected: [], skipped: [], failed: [] }),
-    deliverStartup: async () => ({ delivered: 0, failed: [] }),
+    deliverStartup,
     launchHarness: async (binding, { resumeToken }) => {
       await tmux.sendText(binding.tmuxSession!, resumeToken ? `claude --resume ${resumeToken}` : "claude");
       return resumeToken ? { ok: true, resumeToken, resumeType: "claude_id" } : { ok: true };
@@ -30,7 +30,7 @@ function daemonOn(db: ReturnType<typeof createFullTestDb>, tmux: TmuxAdapter) {
 }
 
 /** A rig with three running Claude seats, each in its own conversation. `fresh` names seats last started fresh. */
-function fixture(opts: { seats?: string[]; fresh?: string[]; tokenless?: string[] } = {}) {
+function fixture(opts: { seats?: string[]; fresh?: string[]; tokenless?: string[]; podless?: string[] } = {}) {
   const db = createFullTestDb(); databases.push(db);
   const live = new Set<string>();
   const sent: string[] = [];
@@ -55,7 +55,7 @@ function fixture(opts: { seats?: string[]; fresh?: string[]; tokenless?: string[
   db.prepare("INSERT INTO pods (id, rig_id, label) VALUES ('pod', ?, 'Latest')").run(rig.id);
   const names = opts.seats ?? ["dev.a", "dev.b", "dev.c"];
   const seats = Object.fromEntries(names.map((logicalId) => {
-    const node = h.rigRepo.addNode(rig.id, logicalId, { runtime: "claude-code", podId: "pod", cwd: "/tmp" });
+    const node = h.rigRepo.addNode(rig.id, logicalId, { runtime: "claude-code", ...(opts.podless?.includes(logicalId) ? {} : { podId: "pod" }), cwd: "/tmp" });
     db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')").run(node.id);
     return [logicalId, { node, name: `${logicalId.replace(".", "-")}@latest` }];
   }));
@@ -243,7 +243,7 @@ describe("a stop while a seat is being started", () => {
   });
 
   /** The computer stops while dev.b's agent is starting: its new session is registered, but has no conversation id. */
-  async function cutOffRegistered(failedAt?: StartupFailureStage | "unrecorded", status: "failed" | "attention_required" = "failed") {
+  async function cutOffRegistered(failedAt?: StartupFailureStage | "unrecorded", status: "failed" | "attention_required" | "pending" = "failed", noAgentStarted = false) {
     const f = fixture();
     await f.down();
     f.run("dev.a", conversationOf(0));
@@ -266,7 +266,10 @@ describe("a stop while a seat is being started", () => {
     // What a failed startup step leaves behind.
     if (failedAt) {
       f.sessionRegistry.updateStartupStatus(empty.id, status);
-      f.eventBus.emit({ type: "node.startup_failed", rigId: f.rig.id, nodeId, sessionId: empty.id, error: "no", ...(failedAt === "unrecorded" ? {} : { stage: failedAt }) });
+      f.eventBus.emit({ type: "node.startup_failed", rigId: f.rig.id, nodeId, sessionId: empty.id, error: "no",
+        ...(failedAt === "unrecorded" ? {} : { stage: failedAt }), ...(noAgentStarted ? { noAgentStarted: true as const } : {}) });
+      // `rig seat continue` starts again beside the agent, and is cut off too.
+      if (status === "pending") f.eventBus.emit({ type: "node.startup_pending", rigId: f.rig.id, nodeId });
     }
     f.lose("dev.a", "dev.b");
     f.sent.length = 0;
@@ -280,7 +283,7 @@ describe("a stop while a seat is being started", () => {
 
   it.each([[undefined, "failed", false], [undefined, "failed", true], ["projection", "failed", false], ["harness_not_started", "attention_required", false]] as const)(
     "rig up resumes the latest conversation when no agent had started in the new session (%s, %s, rig down first: %s)", async (failedAt, status, down) => {
-      const f = await cutOffRegistered(failedAt, status);
+      const f = await cutOffRegistered(failedAt, status, true);
       if (down) expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);
       const plan = await f.post("/api/up", { sourceRef: f.rig.name, plan: true });
       const result = await f.post("/api/up", { sourceRef: f.rig.name });
@@ -296,7 +299,7 @@ describe("a stop while a seat is being started", () => {
     });
 
   // An agent may have been in the pane, whatever its state reads: it can have moved to a conversation nobody recorded.
-  it.each([["harness_launch", "failed"], ["harness_launch", "attention_required"], ["readiness_check", "failed"], ["identity_verification", "attention_required"], ["unrecorded", "attention_required"]] as const)(
+  it.each([["harness_launch", "failed"], ["harness_launch", "attention_required"], ["readiness_check", "failed"], ["identity_verification", "attention_required"], ["unrecorded", "attention_required"], ["projection", "failed"], ["readiness_check", "pending"]] as const)(
     "waits for a decision when an agent may have started in the new session (%s, %s)", async (failedAt, status) => {
       const f = await cutOffRegistered(failedAt, status);
       const plan = f.seatOf(await f.post("/api/up", { sourceRef: f.rig.name, plan: true }), "dev.b");
@@ -308,6 +311,34 @@ describe("a stop while a seat is being started", () => {
       await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
       expect(f.resumed()).toEqual([]);
     });
+
+  it.each(["failed", "cut off"])("waits for a decision when a seat without a pod had its agent up before its startup %s", async (ended) => {
+    const f = fixture({ podless: ["dev.b"] });
+    await f.down();
+    f.run("dev.b", NEWER);
+    f.lose("dev.b");
+    const launchOn = async (daemon: ReturnType<typeof daemonOn>) => {
+      f.sent.length = 0;
+      const response = await daemon.app.request(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seats: ["dev.b"] }) });
+      return { body: await response.json() as { launched?: Body["nodes"] }, resumed: f.resumed() };
+    };
+    // Such a seat's resume is typed before its startup runs, so the startup ends beside a running agent nobody confirmed.
+    let delivering!: () => void;
+    const reached = new Promise<void>(done => { delivering = done; });
+    const first = launchOn(daemonOn(f.db, f.tmuxAdapter, async () => {
+      delivering();
+      if (ended === "failed") throw new Error("no space left");
+      return new Promise(() => {}); // the process ends here
+    }));
+    await (ended === "failed" ? first : reached);
+    expect(f.resumed()).toEqual([NEWER]);
+    const row = f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === f.seats["dev.b"]!.node.id).sort((a, b) => a.id < b.id ? -1 : 1).at(-1)!;
+    expect(row).toMatchObject({ resumeToken: null, startupStatus: ended === "failed" ? "failed" : "pending" });
+    f.lose("dev.b");
+    const second = await launchOn(daemonOn(f.db, f.tmuxAdapter));
+    expect(second.resumed).toEqual([]);
+    expect(JSON.stringify(second.body)).toContain("awaiting-decision");
+  });
 
   it("waits for a decision when a new daemon found the seat's terminal still there after its start was cut off", async () => {
     const f = await cutOffRegistered();
@@ -392,7 +423,7 @@ describe("a stop while a seat is being started", () => {
     f.db.prepare("INSERT INTO events(rig_id,node_id,type,payload) VALUES (?,?,'restore.seat_cleared',?)").run(f.rig.id, node.id,
       JSON.stringify({ type: "restore.seat_cleared", rigId: f.rig.id, nodeId: node.id, sessionId: older.id, resuming: true, newestSessionId: latest.id }));
     const empty = f.sessionRegistry.registerSession(node.id, name);
-    f.eventBus.emit({ type: "node.startup_pending", rigId: f.rig.id, nodeId: node.id });
+    f.eventBus.emit({ type: "node.startup_pending", rigId: f.rig.id, nodeId: node.id, noAgentStarted: true });
     f.sessionRegistry.markDetached(empty.id);
     await (command === "rig up" ? f.up() : f.launch("dev.b"));
     expect(f.resumed()).toEqual(command === "rig up" ? [conversationOf(0), conversationOf(2), NEWER].sort() : [NEWER]);

@@ -156,6 +156,10 @@ export function hasPendingStartupWork(db: Database.Database, nodeId: string, ses
   }
 }
 
+/** Steps before the agent's launch. A start beside an agent that is already up (`skipHarnessLaunch`) runs them too. */
+const BEFORE_AGENT_LAUNCH: ReadonlySet<StartupFailureStage> = new Set<StartupFailureStage>(
+  ["permission_selection", "proof_selection", "projection", "pre_launch_files", "persistence"]);
+
 export function getLatestStartupFailedEvent(db: Database.Database, nodeId: string, sessionId: string): {
   type: string;
   sessionId?: string;
@@ -163,6 +167,7 @@ export function getLatestStartupFailedEvent(db: Database.Database, nodeId: strin
   forkContextPending?: { parentToken: string; isRestore: boolean };
   hasPendingWork?: boolean;
   stage?: StartupFailureStage;
+  noAgentStarted?: true;
   notContinuable?: string;
   requestedResumeToken?: string | null;
   requestedResumeType?: string | null;
@@ -650,7 +655,7 @@ export class StartupOrchestrator {
     } catch (err) {
       return this.fail(input, "failed", [`Startup proof selection: ${(err as Error).message}`], undefined, false, undefined, false, "proof_selection", true);
     }
-    this.eventBus.emit({ type: "node.startup_pending", rigId: input.rigId, nodeId: input.nodeId, startupProof });
+    this.eventBus.emit({ type: "node.startup_pending", rigId: input.rigId, nodeId: input.nodeId, startupProof, ...(input.skipHarnessLaunch ? {} : { noAgentStarted: true as const }) });
 
     // #875: a fresh launch decides once where its managed guidance goes; a restore carries its saved choice (null for an
     // older snapshot), and a continuation carries its launch's choice, so the adapter isn't asked again and an existing
@@ -1673,6 +1678,7 @@ export class StartupOrchestrator {
         : pendingContext ? { forkContextPending: pendingContext } : {}),
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),
+      ...(stage && BEFORE_AGENT_LAUNCH.has(stage) && !input.skipHarnessLaunch ? { noAgentStarted: true as const } : {}),
       ...(hasPendingWork !== undefined ? { hasPendingWork } : {}),
       ...(notContinuable ? { notContinuable } : {}),
       requestedResumeToken: input.resumeToken ?? null,
