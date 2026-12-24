@@ -5,24 +5,31 @@ import { OPENRIG_HOME } from "./openrig-compat.js";
 /** The daemon was stopped for maintenance (an install, a restore) and must stay down until whoever did that starts it.
  *  Kept as a file in this home, because nothing else runs while the daemon is down. */
 export interface DaemonHold {
-  since: string;
+  /** Absent when the hold's file is there but can't be read as one: the daemon is held all the same. */
+  since?: string;
   /** The seat that stopped it, when a seat did. */
   by?: string;
 }
 
 const SCHEMA = "openrig.daemon-hold/v1";
-type HoldFiles = Pick<LifecycleDeps, "readFile" | "writeFile" | "removeFile" | "homeDir">;
+type HoldFiles = Pick<LifecycleDeps, "readFile" | "writeFile" | "removeFile" | "exists" | "homeDir">;
 const holdFile = (deps: HoldFiles): string => path.join(deps.homeDir ?? OPENRIG_HOME, "daemon-hold.json");
 
 export function readHold(deps: HoldFiles): DaemonHold | undefined {
+  const file = holdFile(deps);
+  const raw = deps.readFile(file);
+  if (raw === null && !deps.exists(file)) return undefined;
   try {
-    const hold = JSON.parse(deps.readFile(holdFile(deps)) ?? "null") as { schema?: unknown; since?: unknown; by?: unknown } | null;
-    if (hold?.schema !== SCHEMA || typeof hold.since !== "string") return undefined;
+    const hold = JSON.parse(raw ?? "null") as { schema?: unknown; since?: unknown; by?: unknown } | null;
+    if (hold?.schema !== SCHEMA || typeof hold.since !== "string") return {};
     return { since: hold.since, ...(typeof hold.by === "string" ? { by: hold.by } : {}) };
   } catch {
-    return undefined;
+    return {};
   }
 }
+
+export const sameHold = (a: DaemonHold | undefined, b: DaemonHold | undefined): boolean =>
+  !!a === !!b && a?.since === b?.since && a?.by === b?.by;
 
 /** Keeps a hold that is already there: it says since when. Returns whether this call placed one. */
 export function placeHold(deps: HoldFiles, by: string | undefined): boolean {
@@ -31,14 +38,16 @@ export function placeHold(deps: HoldFiles, by: string | undefined): boolean {
   return true;
 }
 
-export function clearHold(deps: HoldFiles): void {
-  if (readHold(deps)) deps.removeFile(holdFile(deps));
+/** Ends `known`, the hold its caller read before it acted. One placed since is another maintenance's and stays. */
+export function clearHold(deps: HoldFiles, known: DaemonHold | undefined): void {
+  if (known && sameHold(readHold(deps), known)) deps.removeFile(holdFile(deps));
 }
 
 /** What every command says while the hold is there: the fact, and what to do instead of starting the daemon. */
 export function holdMessage(hold: DaemonHold): { fact: string; action: string } {
   return {
-    fact: `The daemon is stopped for maintenance since ${hold.since}${hold.by ? `, by ${hold.by}` : ""}.`,
+    fact: hold.since === undefined ? "The daemon is held for maintenance, but its daemon-hold.json can't be read, so it isn't known since when."
+      : `The daemon is stopped for maintenance since ${hold.since}${hold.by ? `, by ${hold.by}` : ""}.`,
     action: "Wait, then try again; don't start it yourself. Whoever does the maintenance ends it with 'rig daemon start' (from a seat: 'rig daemon start --end-maintenance').",
   };
 }

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { daemonCommand } from "../src/commands/daemon.js";
 import { startCommand } from "../src/commands/start.js";
 import { upCommand } from "../src/commands/up.js";
-import { STATE_FILE, getDaemonStatus, statusGuardMessage, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { STATE_FILE, getDaemonStatus, startDaemon, statusGuardMessage, stopDaemonForMaintenance, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
 vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
 vi.mock("../src/person-registration-offer.js", () => ({ personRegistrationOffer: async () => [] }));
@@ -138,4 +138,79 @@ it("an ordinary stop ends a hold that a daemon started without ending", async ()
   await rig(["daemon", "stop"]);
   await rig(["up", "some-rig"], { seat: SEAT });
   expect(deps.spawn).toHaveBeenCalledOnce();
+});
+
+const HOLD_FILE = path.join(path.dirname(STATE_FILE), "daemon-hold.json");
+/** One owner at a time, as the launch lock's file gives. */
+function realLock(): void {
+  let owned = false;
+  deps.acquireStartLock = () => {
+    if (owned) throw new Error("Daemon startup is already reserved");
+    owned = true;
+    return { recordChild: vi.fn(), release: () => { owned = false; } };
+  };
+}
+
+it.each([["an automatic start", false], ["a person's start", true]])("%s that began before a stop for maintenance starts nothing after it", async (_name, endsHold) => {
+  realLock();
+  await rig(["daemon", "stop"]);
+  // The start has read that nothing is held and doesn't own the launch lock yet.
+  const starting = startDaemon({ endsHold }, deps).then(() => "started", (error: Error) => error.message);
+  expect(await stopDaemonForMaintenance(deps, SEAT)).toBe("no-target");
+  expect(await starting).toMatch(/stopped for maintenance since .*It wasn't started/);
+  expect(deps.spawn).not.toHaveBeenCalled();
+  expect((await getDaemonStatus(deps)).hold).toMatchObject({ by: SEAT });
+});
+
+it("a stop for maintenance waits for a start under way, then stops that daemon and keeps its hold", async () => {
+  realLock();
+  await rig(["daemon", "stop"]);
+  const answer = vi.mocked(deps.fetch).getMockImplementation()!;
+  let ready = false;
+  vi.mocked(deps.fetch).mockImplementation(async (...args) => {
+    if (running && !ready) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+    return answer(...args);
+  });
+  const starting = startDaemon({}, deps);
+  await vi.waitFor(() => expect(deps.spawn).toHaveBeenCalledOnce());
+  const stopping = stopDaemonForMaintenance(deps, SEAT);
+  ready = true;
+  await starting;
+  expect(await stopping).toBe("stopped");
+  expect(running).toBe(false);
+  await rig(["up", "some-rig"], { seat: SEAT });
+  expect(deps.spawn).toHaveBeenCalledOnce();
+});
+
+it("an ordinary stop leaves a hold that was placed while it ran", async () => {
+  const kill = vi.mocked(deps.kill).getMockImplementation()!;
+  vi.mocked(deps.kill).mockImplementation((...args) => {
+    deps.writeFile(HOLD_FILE, JSON.stringify({ schema: "openrig.daemon-hold/v1", since: "2026-01-02T00:00:00Z" }));
+    return kill(...args);
+  });
+  await rig(["daemon", "stop"]);
+  expect(running).toBe(false);
+  await rig(["up", "some-rig"], { seat: SEAT });
+  expect(deps.spawn).not.toHaveBeenCalled();
+});
+
+it.each([["cut off", '{"schema":"openrig.daemon-hold/v1","sin'], ["empty", ""], ["not a hold", "null"]])(
+  "a hold file that is %s still holds, until a person starts the daemon", async (_name, content) => {
+    await rig(["daemon", "stop"]);
+    deps.writeFile(HOLD_FILE, content);
+    expect(await rig(["up", "some-rig"], { seat: SEAT })).toContain("can't be read");
+    expect(deps.spawn).not.toHaveBeenCalled();
+    await rig(["daemon", "start"]);
+    expect(deps.spawn).toHaveBeenCalledOnce();
+    expect(deps.exists(HOLD_FILE)).toBe(false);
+  });
+
+it("a stop for maintenance doesn't call the daemon down while an earlier start's child still runs", async () => {
+  await rig(["daemon", "stop"]);
+  const launcher = 11, child = 12;
+  deps.writeFile(path.join(path.dirname(STATE_FILE), "daemon-start.lock"),
+    `${JSON.stringify({ launcherPid: launcher, startedAt: "2026-01-01T00:00:00Z" })}\n${JSON.stringify({ childPid: child })}\n`);
+  deps.acquireStartLock = () => { throw new Error("Daemon startup is already reserved"); };
+  deps.isProcessAlive = (pid) => pid === child;
+  await expect(stopDaemonForMaintenance(deps, SEAT)).rejects.toThrow(/PID 12.*still runs/);
 });
