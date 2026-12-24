@@ -58,15 +58,19 @@ Run it from a checkout of this repository that has fetched `main`.
 Follow the `openrig-upgrade` skill ("Agent-led continuity upgrade", then "Rollback is also agent-led"). It owns the stop,
 start and verification steps, and the cases where you stop and hand back. For this fork, the steps are:
 
-1. While the daemon still runs, save its environment ([how](upgrade-0.8.4.md#the-daemons-environment)).
+1. While the daemon still runs, save its environment ([how](upgrade-0.8.4.md#the-daemons-environment)). If it doesn't run,
+   use the one saved before the last switch, and skip step 2.
 2. Run `rig daemon stop`. Check that the listener on 7433 and the daemon process are gone.
-3. Install the previous build: `npm install -g ~/openrig-builds/<previous commit>/openrig-cli-<its version>.tgz`.
-   Install after the stop and before the start, so the old daemon never runs over replaced files.
-   If the previous build is still in `~/openrig-builds/standby`, `node scripts/switch-build.mjs switch <previous commit>`
-   does this in one step instead, without `rig` going missing. Run it from a checkout of this repository that has the script.
-   If the switch to the newer build moved the plugin and skill copies aside, [put them back](upgrade-0.8.4.md#go-back) before the start.
-4. Start the daemon with the saved environment (same section). A plain `rig daemon start` from a seat's shell would give
-   the daemon that seat's identity.
+3. From a checkout of this repository that has the script, with the previous build still in `~/openrig-builds/standby`:
+
+   ```
+   node scripts/switch-build.mjs switch <previous commit> --start <saved environment>
+   ```
+
+   It swaps the builds, moves the plugin and skill copies aside so the previous build writes its own, and starts the daemon.
+   If the previous build isn't in standby, first install it with
+   `npm install -g ~/openrig-builds/<previous commit>/openrig-cli-<its version>.tgz`, then run the same command for the rest.
+   A plain `rig daemon start` from a seat's shell would give the daemon that seat's identity.
 
 In the drill, a stub seat's pane process kept the same pid through the stop, the install and the start, both ways.
 That shows a daemon switch doesn't relaunch a seat. Check real seats with the step 9 checks below.
