@@ -78,3 +78,15 @@ it("daemon start --allow-db-conflict applies to its child only, not a later unfl
   const next = vi.mocked(startDaemon).mock.calls[0]![0];
   expect(buildDaemonEnv({}, { ...next, port: 7433, db: "fixture.sqlite" }).OPENRIG_ALLOW_DB_CONFLICT).toBeUndefined();
 });
+
+it.each([
+  ["taken from the shell's OPENRIG_DB", ["start"], "/live/openrig.sqlite", "1"],
+  ["named with --db, also when it's the same file", ["start", "--db", "/live/openrig.sqlite"], "/live/openrig.sqlite", undefined],
+  ["this home's own, with no OPENRIG_DB", ["start"], undefined, undefined],
+] as const)("daemon start tells its child whether the database was inherited: %s", async (_case, argv, shellDb, expected) => {
+  vi.stubEnv("OPENRIG_DB", shellDb);
+  await daemonCommand({} as never).parseAsync([...argv], { from: "user" });
+  const options = vi.mocked(startDaemon).mock.calls[0]![0];
+  const child = buildDaemonEnv({ ...(shellDb ? { OPENRIG_DB: shellDb } : {}), OPENRIG_DB_INHERITED: "left over" }, { ...options, port: 7433, db: options.db! });
+  expect(child.OPENRIG_DB_INHERITED).toBe(expected);
+});
