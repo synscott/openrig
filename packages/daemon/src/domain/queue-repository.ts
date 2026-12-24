@@ -2445,6 +2445,8 @@ export class QueueRepository {
     fromSession: string;
     identityProvenance: string | null;
     blockerQitemId: string;
+    /** How the blocker ended: the state it closed in. */
+    blockerEndedAs: string;
     resumeTransitionId: number;
   }): string | null {
     try {
@@ -2456,7 +2458,7 @@ export class QueueRepository {
         fromSession: input.fromSession,
         toSession: input.destinationSession,
         identityProvenance: input.identityProvenance,
-        bareBody: autoUnparkLine(input.blockerQitemId, input.qitemId),
+        bareBody: `${autoUnparkLine(input.blockerQitemId, input.qitemId)} It ended as ${input.blockerEndedAs}. Read it: rig queue show ${input.blockerQitemId} --full --json`,
         tags: [AUTO_UNPARK_WAKE_TAG, WAKE_TRIGGER_OPENRIG_TAG, `${AUTO_UNPARK_BLOCKER_TAG_PREFIX}${input.blockerQitemId}`, `queue:return:${input.blockerQitemId}`],
       }))();
     } catch (err) {
@@ -7156,6 +7158,7 @@ export class QueueRepository {
         fromSession: input.actorSession,
         identityProvenance: input.identityProvenance,
         blockerQitemId: input.qitemId,
+        blockerEndedAs: input.terminalState,
         resumeTransitionId: resumeTransition.transitionId,
       });
       if (wakeIntentId) this.deliverWakeIntentAfterCommit(wakeIntentId);
