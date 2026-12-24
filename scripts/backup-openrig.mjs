@@ -14,7 +14,7 @@
 // Prints the manifest as JSON.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,8 +33,13 @@ export const TRANSCRIPT_PATHS = ["transcripts"];
 // agent.db (with its -wal and -shm) is where an OMP seat keeps its login.
 export const SECRET_PATTERNS = ["*.token", "*.key", "*.pem", "*token.json", "agent.db*"];
 
+/** In pieces: Node refuses to read a file over 2 GiB at once, and the archive can grow past that. */
 export function sha256(path) {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+  const hash = createHash("sha256"), piece = Buffer.allocUnsafe(4 * 1024 * 1024), file = openSync(path, "r");
+  try {
+    for (let read; (read = readSync(file, piece)) > 0;) hash.update(piece.subarray(0, read));
+  } finally { closeSync(file); }
+  return hash.digest("hex");
 }
 
 export function stampFor(date) {

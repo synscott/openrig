@@ -116,7 +116,10 @@ const isOwnPlugin = (dir) => [".claude-plugin", ".codex-plugin"].some((folder) =
 /** OpenRig's own copies that are there now: its plugin, and the skill folders it marked as its own. Refuses a link, and a
  *  plugin folder that isn't OpenRig's: the daemon leaves such a folder alone, and moving it would put another in its place. */
 function copiesIn({ home, openrigHome }) {
-  const skills = [".claude", ".agents"].map((dir) => join(home, dir, "skills")).filter((root) => existsSync(root))
+  // One of the two folders may be a link to the other: then its copies are named once.
+  const seen = new Set();
+  const skills = [".claude", ".agents"].map((dir) => join(home, dir, "skills"))
+    .filter((root) => existsSync(root) && !seen.has(realpathSync(root)) && seen.add(realpathSync(root)))
     .flatMap((root) => readdirSync(root).map((name) => join(root, name)).filter((dir) => existsSync(join(dir, VENDOR_MARK))));
   const plugin = join(openrigHome, "plugins", "openrig-core");
   const copies = [plugin, ...skills].filter((dir) => lstatSync(dir, { throwIfNoEntry: false }));
@@ -151,6 +154,12 @@ function startInstalled(live, saved, keepIn, wayBack) {
   moveAside(before, saved, keepIn);
   const run = spawnSync(join(live, "bin", "rig"), ["daemon", "start"], { cwd: saved.home, env: saved.env, encoding: "utf8" });
   const said = `${run.stdout ?? ""}${run.stderr ?? ""}${run.error?.message ?? ""}`.trim();
+  // Going back now could stop a long migration halfway, so this isn't named as a failed start.
+  if (said.includes("startup reservation retained")) {
+    throw new Refused(`${versionIn(live)} is installed, and its daemon is still starting: ${said}\n`
+      + "Don't go back yet: wait, and check rig daemon status. Once it no longer says the daemon is starting, run rig daemon start: that finishes this start, and starts no second daemon beside it.\n"
+      + "The plugin and skill copies weren't compared with the build's own.");
+  }
   // Not the exit code: that's also 1 when only Studio failed, and 0 when it finished a start someone else began.
   if (!/^Daemon started on port /m.test(run.stdout ?? "")) {
     throw new Refused(`${versionIn(live)} is installed, but it didn't start: ${said}\n`

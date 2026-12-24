@@ -16,15 +16,25 @@ import { shellQuote } from "../adapters/shell-quote.js";
  *  silence and ordinary activity are not inability. The daemon passes the compaction enforcer's `recoveryInability`. */
 export type RecoveryInability = (session: string) => string | null;
 
-/** Recipient selection can precede its first context poll after restart. Read the same retained record the state route
- *  would read, from the actual seat's launch workspace/policy roots, before deciding that no inability is recorded. */
-export function recordedRecoveryInability(db: Database.Database,
-  enforcer: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "recoveryInability">, session: string): string | null {
+/** Has the enforcer read what it retained about this seat, from the actual seat's launch workspace/policy roots, as the
+ *  state route would: a question about a seat can precede its first context poll after a restart. Returns its session. */
+function readRetainedRecord(db: Database.Database, enforcer: Pick<ClaudeCompactionEnforcer, "recoverSeat">, session: string): string {
   const physical = physicalSessionName(db, session);
   const seat = db.prepare(`SELECT n.runtime, n.cwd FROM sessions s JOIN nodes n ON n.id = s.node_id
     WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(physical) as { runtime: string | null; cwd: string | null } | undefined;
   if (seat) enforcer.recoverSeat({ sessionName: physical, ...seat });
-  return enforcer.recoveryInability(physical);
+  return physical;
+}
+
+export function recordedRecoveryInability(db: Database.Database,
+  enforcer: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "recoveryInability">, session: string): string | null {
+  return enforcer.recoveryInability(readRetainedRecord(db, enforcer, session));
+}
+
+/** Whether the seat still owes a post-compact stage, also one recorded before a restart. */
+export function recordedRestoreOwed(db: Database.Database,
+  enforcer: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "hasPendingPostCompactStage">, session: string): boolean {
+  return enforcer.hasPendingPostCompactStage(readRetainedRecord(db, enforcer, session));
 }
 
 interface RecoveryRecipient {

@@ -1,6 +1,6 @@
 # Move the fleet from 0.7.30 (6937d3c3) to the fork's 0.8.4
 
-**Done on 2026-12-23**: `0.8.4 (c4d257d9)` has run since 03:15Z. [What happened](#what-happened-on-2026-12-23) has the
+**Done on 2026-12-23** at 03:15Z, with `0.8.4 (c4d257d9)`. `rig --version` says what runs now. [What happened](#what-happened-on-2026-12-23) has the
 details. The steps below are for the next build, and for going back. They include what that install taught us.
 
 The operator seat runs it, after a second seat has read the plan and agreed. It adds to [rollback](rollback.md); it doesn't replace it.
@@ -92,7 +92,8 @@ Never use `rig down`: it stops the seats.
    It swaps the two builds in one step, so `rig` is never missing, and puts the old build in `$KEEP/standby`. It then moves
    OpenRig's plugin and skill copies aside, into a new folder in `$KEEP/copies`, and starts the daemon with the environment
    you saved. The new build writes fresh copies at its start; without the move, changed plugin files never reach the
-   seats, because fork builds keep upstream's version number.
+   seats, because fork builds keep upstream's version number. Edits someone made in a plugin or skill copy stop applying
+   with the switch; they are kept in that folder in `$KEEP/copies`.
 
    Go on only if its last line is `the plugin and skill copies are this build's own`. Otherwise:
 
@@ -100,6 +101,11 @@ Never use `rig down`: it stops the seats.
      `rig daemon stop`. If the message says the new build is installed, keep the backup you have: a new one can hold a
      database the new build has changed. Otherwise make the backup again. Then run the same command again; it skips what
      is done.
+   - **It says the daemon is still starting:** don't go back; a long migration may be running. Wait, and check
+     `rig daemon status`. Once it no longer says the daemon is starting, run `rig daemon start`: that finishes this start, and
+     starts no second daemon beside it. If the daemon ended instead, read `~/.openrig/daemon.log`. The switch hasn't compared the copies then, so do it yourself:
+     `diff -rq -x .openrig-vendor-version "$(npm prefix -g)/lib/node_modules/@openrig/cli/daemon/assets/plugins/openrig-core" ~/.openrig/plugins/openrig-core`
+     prints nothing.
    - **It says the build is installed, but didn't start:** read `~/.openrig/daemon.log`, then [go back](#go-back).
    - **The swap itself fails, and no daemon runs:** `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz` does the swap, with
      `rig` missing for about 30 s. Then run the same command again for the rest.

@@ -54,10 +54,11 @@ function pack(root, commit, options) {
   const plugin = join(dir, "daemon", "assets", "plugins", "openrig-core");
   mkdirSync(join(dir, "dist"), { recursive: true });
   mkdirSync(join(dir, "daemon", "dist"), { recursive: true });
-  mkdirSync(plugin, { recursive: true });
+  mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "1.0.0", bin: { rig: "dist/rig.cjs" } }));
   writeFileSync(join(dir, "dist", "rig.cjs"), standInRig(commit, options), { mode: 0o755 });
   writeFileSync(join(dir, "daemon", "dist", "index.js"), "process.send('up'); process.disconnect(); setInterval(() => {}, 1000);\n");
+  writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "openrig-core" }));
   writeFileSync(join(plugin, "made-by"), commit);
   const packed = spawnSync("npm", ["pack", "--pack-destination", dir], { cwd: dir, encoding: "utf8" });
   assert.equal(packed.status, 0, packed.stderr);
