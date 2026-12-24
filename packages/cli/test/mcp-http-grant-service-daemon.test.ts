@@ -65,7 +65,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
   /** What the fake authority answers next: [HTTP status, body or raw text]. */
   let answer: () => [number, unknown];
   /** A daemon route made to fail: its answer, or undefined to serve the request as usual. */
-  let broken: ((req: Request) => Response | undefined) | undefined;
+  let broken: ((req: Request) => Response | Promise<Response> | undefined) | undefined;
   /** The request handler of the daemon at daemonUrl. */
   let route: (request: Request) => Response | Promise<Response>;
   let asked: Array<{ headers: http.IncomingHttpHeaders; body: string }>;
@@ -588,6 +588,29 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(rows()).toBe(0);
     } finally {
       quiet.mockRestore();
+    }
+  });
+
+  it("still serves a caller when a busy daemon takes over 2 s to give its self id", async () => {
+    let held = false;
+    broken = (req) => {
+      if (held || new URL(req.url).pathname !== "/healthz") return undefined;
+      held = true;
+      return new Promise((resolve) => setTimeout(() => resolve(setup.app.fetch(req)), 2_500));
+    };
+    expect((await post((await listen()).url, { Authorization: `Bearer ${KEY}` })).status).toBe(200);
+    expect(held).toBe(true);
+  });
+
+  it("logs why a daemon's self id couldn't be read, and doesn't call that a daemon without one", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      broken = (req) => new URL(req.url).pathname === "/healthz" ? new Response("{}", { status: 500 }) : undefined;
+      expect((await post((await listen()).url, { Authorization: `Bearer ${KEY}` })).status).toBe(503);
+      expect(logged.mock.calls.flat().join("\n")).toContain("the daemon's self id lookup answered HTTP 500");
+      expect(logged.mock.calls.flat().join("\n")).not.toContain("reports no self id");
+    } finally {
+      logged.mockRestore();
     }
   });
 
