@@ -25,25 +25,29 @@ const REPORT_MS = 1_500;
 // A failed attempt's reason, kept for the retry's label. The attempt's own TRACE GAP line keeps the full text.
 const PENDING_FAILURE_MAX = 300;
 // The hook's time budget. Both registrations allow this hook 60 s (hooks/claude.json, hooks/codex.json). With no budget
-// selected, every lookup keeps its fixed 2 s cap exactly as before. OPENRIG_REFOCUS_BUDGET_MS selects a longer one, up
-// to 52 s: each lookup's cap then scales with it and every lookup is also clipped to what's left of it, so a slow lookup
-// leaves an honest gap and the hook still ends well inside the outer bound.
+// selected, every lookup keeps its fixed 2 s cap. OPENRIG_REFOCUS_BUDGET_MS selects a longer one, up to 52 s: each
+// lookup's cap then scales with it and every lookup is also clipped to what's left of it, so a slow lookup leaves an
+// honest gap and the hook still ends well inside the outer bound.
 const DEFAULT_BUDGET_MS = 4_500;
 const MAX_BUDGET_MS = 52_000;
-const BUDGET_MS = (() => {
-  const value = Number(process.env.OPENRIG_REFOCUS_BUDGET_MS);
-  return Number.isFinite(value) && value > DEFAULT_BUDGET_MS ? Math.min(value, MAX_BUDGET_MS) : DEFAULT_BUDGET_MS;
-})();
-const SELECTED_BUDGET = BUDGET_MS !== DEFAULT_BUDGET_MS;
-const LOOKUP_CAP_MS = Math.round(2_000 * BUDGET_MS / DEFAULT_BUDGET_MS);
-const CONTENT_LOOKUP_TIMEOUT_MS = LOOKUP_CAP_MS;
+// The first refocus after a compaction, unless the seat selects its own budget: 6 s a lookup. It is the one that carries
+// the seat's work context, and on a busy machine its `rig` calls take over 2 s each. A retry keeps the default, so a
+// stuck daemon slows one prompt, not every one until it answers.
+const POST_COMPACTION_BUDGET_MS = 13_500;
+let budgetMs, budgetSelected, lookupCapMs;
+function useBudget(value) {
+  budgetSelected = Number.isFinite(value) && value > DEFAULT_BUDGET_MS;
+  budgetMs = budgetSelected ? Math.min(value, MAX_BUDGET_MS) : DEFAULT_BUDGET_MS;
+  lookupCapMs = Math.round(2_000 * budgetMs / DEFAULT_BUDGET_MS);
+}
+useBudget(Number(process.env.OPENRIG_REFOCUS_BUDGET_MS));
 // With a selected budget, a lookup with less than this left is skipped and reported as a gap rather than started.
 const MIN_LOOKUP_MS = 250;
-const budgetLeftMs = () => Math.floor(BUDGET_MS - process.uptime() * 1_000);
-const contentReserveMs = () => (process.env.OPENRIG_REFOCUS_CONTENT_REF ? CONTENT_LOOKUP_TIMEOUT_MS : 0);
+const budgetLeftMs = () => Math.floor(budgetMs - process.uptime() * 1_000);
+const contentReserveMs = () => (process.env.OPENRIG_REFOCUS_CONTENT_REF ? lookupCapMs : 0);
 // A lookup's timeout: its fixed cap by default; with a selected budget, its cap or what's left of the budget after the
 // later lookups' reserve, whichever is less.
-const lookupTimeout = (reserve = 0) => SELECTED_BUDGET ? Math.min(LOOKUP_CAP_MS, budgetLeftMs() - reserve) : LOOKUP_CAP_MS;
+const lookupTimeout = (reserve = 0) => budgetSelected ? Math.min(lookupCapMs, budgetLeftMs() - reserve) : lookupCapMs;
 // Normal managed restore advances on ~30 s polls with a 10 s idle wait.
 // A lost daemon stage must not suppress this occupant's refocus indefinitely.
 const MANAGED_RESTORE_HOLD_MS = 10 * 60_000;
@@ -220,8 +224,7 @@ function deriveWorkStart(lookup) {
 // One optional lookup shares the trace/config budget. Reuse even a failed work lookup;
 // retrying here would spend the same budget twice and cannot make absence trustworthy.
 function remainingLookupBudget() {
-  const contentReserve = process.env.OPENRIG_REFOCUS_CONTENT_REF ? CONTENT_LOOKUP_TIMEOUT_MS : 0;
-  return Math.floor(Math.min(LOOKUP_CAP_MS, BUDGET_MS - LOOKUP_CAP_MS - contentReserve - process.uptime() * 1_000));
+  return Math.floor(Math.min(lookupCapMs, budgetMs - lookupCapMs - contentReserveMs() - process.uptime() * 1_000));
 }
 
 function renderRole(result) {
@@ -861,6 +864,7 @@ function runsForThisSeatsProject(env = process.env) {
   // After a compaction (not an on-demand refocus), the refocus also carries the seat's work context, on every runtime.
   const postCompaction = !onDemand && state.pendingOn === "PostCompact";
   workflowPacketsWanted = postCompaction;
+  if (postCompaction && !state.pendingFailure && !budgetSelected) useBudget(POST_COMPACTION_BUDGET_MS);
   // Run the public trace before resolving a context ref. Besides keeping the
   // content ladder untouched, this makes `rig context get` the last resolver
   // call and preserves the existing observable ref contract.
@@ -984,7 +988,7 @@ function runsForThisSeatsProject(env = process.env) {
       finish?.close();
       // Report after releasing the completion guard; the daemon lookup must not hold it.
       recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
-        deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
+        deadlineMs: Math.max(budgetMs, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
     }
   });
 })();
