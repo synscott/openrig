@@ -1771,16 +1771,17 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
 }
 
 /** Stops the daemon and leaves a hold, so that no `rig up` starts it again before the maintenance is done. The hold comes
- *  first, so there is no moment without it, and goes again when the stop leaves a daemon running. */
+ *  first, so there is no moment without it. A failed stop takes back only the hold it placed itself, and not when the
+ *  daemon is gone all the same. */
 export async function stopDaemonForMaintenance(deps: LifecycleDeps, by: string | undefined): Promise<"stopped" | "no-target"> {
-  placeHold(deps, by);
+  const placed = placeHold(deps, by);
   try {
     return await stopDaemon(deps);
   } catch (error) {
     const state = readState(deps);
-    const exited = state !== null && !deps.isProcessAlive(state.pid);
-    if (!exited) clearHold(deps);
-    throw new Error(`${error instanceof Error ? error.message : String(error)} ${exited
+    const keep = !placed || (state !== null && !deps.isProcessAlive(state.pid));
+    if (!keep) clearHold(deps);
+    throw new Error(`${error instanceof Error ? error.message : String(error)} ${keep
       ? "The maintenance hold stays: no rig up starts the daemon." : "No maintenance hold is left."}`, { cause: error });
   }
 }

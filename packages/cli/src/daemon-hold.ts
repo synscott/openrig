@@ -24,10 +24,11 @@ export function readHold(deps: HoldFiles): DaemonHold | undefined {
   }
 }
 
-/** Keeps a hold that is already there: it says since when. */
-export function placeHold(deps: HoldFiles, by: string | undefined): void {
-  if (readHold(deps)) return;
+/** Keeps a hold that is already there: it says since when. Returns whether this call placed one. */
+export function placeHold(deps: HoldFiles, by: string | undefined): boolean {
+  if (readHold(deps)) return false;
   deps.writeFile(holdFile(deps), JSON.stringify({ schema: SCHEMA, since: new Date().toISOString(), ...(by ? { by } : {}) }) + "\n");
+  return true;
 }
 
 export function clearHold(deps: HoldFiles): void {
