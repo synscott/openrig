@@ -2792,7 +2792,7 @@ export class QueueRepository {
       }
       const proof = entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG) === true;
       if (proof) this.setWakePreInputFailure(entry.outboxId, false);
-      // Only a retry of a refused notice: it never goes to the hook bridge, so its write always passes performWakeSend's check.
+      // Only a retry of a refused notice: it never goes to the hook bridge, so performWakeSend always hears when its text goes in.
       this.setUnsentClaim(entry.outboxId, !retry || entry.deliveryState !== "failed" ? null
         : proof ? `${UNSENT_CLAIM_TAG}:${WAKE_PRE_INPUT_FAILURE_TAG}` : UNSENT_CLAIM_TAG);
       this.bindFirstTarget(entry);
@@ -3881,12 +3881,13 @@ export class QueueRepository {
       // the claim keeps its old text out of the pane, wherever the send waited (#4419).
       const noticeIds = (committedOutboxIds ?? []).filter((id) => id.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX));
       const res = await this.transport!.send(destinationSession, text, { verify: true, stampISO, actorSession: sourceSession, committedOutboxIds,
-        ...(noticeIds.length > 0 || (retry && committedOutboxIds) ? { beforeWrite: () => {
+        ...(noticeIds.length > 0 ? { beforeWrite: () => {
           if (noticeIds.some((id) => this.keptNoticeScrubbedSinceClaim(id))) {
             throw new DeliveryGuardError("draft_wake_superseded", "A scrub blanked this holder notice after it was claimed; its old text was not written.");
           }
-          claimUsed();
         } } : {}),
+        // Not beforeWrite: that also runs before the text is loaded and the input box is read, when nothing is typed yet.
+        ...(retry && committedOutboxIds ? { beforeOwnText: claimUsed } : {}),
         deliveryId: committedOutboxIds ? undefined : deliveryId, auditPointer: qitemId, queueWake: true,
         ...(trigger === "openrig" ? { openrigNotice: true as const } : {}), ...(admission.urgentBy ? { urgent: { by: admission.urgentBy } } : {}),
         // A nudge, like a stored wake, is checked by the one applicability rule, so a hold-mode seat does not keep an obsolete one and fold the
