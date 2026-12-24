@@ -1265,6 +1265,12 @@ describe("RestoreOrchestrator", () => {
     it("never resumes the older conversation when the current one's id isn't recorded", async () => {
       const { original, node, replaced, fresh } = freshLaunchWithoutItsSnapshot({ token: null });
       const claude = mockClaudeResume();
+      // Without a saved startup context a fresh start would be refused, so none is offered.
+      const bare = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
+      expect(bare.launched?.[0]).toMatchObject({ status: "awaiting-decision", noStartupContext: true });
+      expect(bare.launched?.[0]?.error).toContain("it can't be started fresh");
+      expect(bare.launched?.[0]?.error).not.toContain("rig seat launch");
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')").run(node.id);
       const result = await createOrchestrator({ tmux: mockTmux(), claude }).launchSingleNode(original.rigId, "worker");
       expect(result.launched?.[0]?.status).toBe("awaiting-decision");
       expect(result.launched?.[0]?.error).toMatch(/current session/);

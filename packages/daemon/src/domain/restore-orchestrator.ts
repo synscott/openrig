@@ -1810,8 +1810,9 @@ export class RestoreOrchestrator {
         ?? followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
           snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken);
       if (follow.kind === "decide") {
-        return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
-          error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
+        const startupContext = this.db.prepare("SELECT 1 FROM node_startup_context WHERE node_id = ? LIMIT 1").get(nodeId);
+        return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", ...(startupContext ? {} : { noStartupContext: true as const }),
+          error: follow.error(node.logicalId, startupContext ? this.freshSeatCommand(rigId, data, node.logicalId) : null), ...notStarted };
       }
       if (follow.kind === "snapshot" && follow.unexplained) {
         warnings?.push(unexplainedConversationWarning(node.logicalId, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name, follow.unexplained));
@@ -1819,7 +1820,10 @@ export class RestoreOrchestrator {
       if (follow.kind === "resume") {
         currentSession = follow.session;
         const sameAsSnapshot = snapshotSource?.id === follow.session.id && snapshotSource.resumeToken?.trim() === follow.session.resumeToken?.trim();
-        if (!sameAsSnapshot && (snapshotSource || !upConversations)) warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
+        // Always said: a start cut off while pending doesn't show whether its agent was already up.
+        if (interruptedStartSession(this.db, nodeId) === follow.session.id) {
+          warnings?.push(`${node.logicalId}: this seat's last start didn't finish, so this launch resumes the conversation that start was to resume (session ${follow.session.id}, from ${follow.session.createdAt}). If that start's agent had already moved to a newer conversation, OpenRig has no record of it. Nothing was deleted: the newer one can still be opened by hand.`);
+        } else if (!sameAsSnapshot && (snapshotSource || !upConversations)) warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
       }
     }
     const carried = currentSession ?? snapshotCarry;

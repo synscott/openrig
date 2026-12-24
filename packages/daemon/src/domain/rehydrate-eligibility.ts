@@ -7,7 +7,7 @@ import { classifyColdStartStop } from "./seat-cold-start.js";
 import { shellWord } from "../adapters/shell-quote.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
-import type { RigEvent, RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
+import type { RigEvent, RigWithRelations, Session, Snapshot, SnapshotData, StartupFailureStage } from "./types.js";
 
 export interface CurrentStateRehydrateEligibility {
   ok: boolean;
@@ -27,28 +27,47 @@ function lastStopOf(db: Database.Database, nodeId: string): "rig" | "seat" | nul
 }
 const stoppedWithRig = (db: Database.Database, nodeId: string): boolean => lastStopOf(db, nodeId) === "rig";
 
-/** The session whose conversation the seat's last relaunch set out to resume, when that relaunch was cut off or failed
- *  before its own session had a conversation (the daemon or the computer stopped, or a step before the agent's start
- *  failed): still the seat's latest conversation, although its row reads superseded or a newer, empty one exists.
- *  A newer session that still stands and holds an id goes first. Null once the relaunch's own session, or a later one,
- *  recorded an id or reached ready, and after a deliberate fresh launch, handover or adoption.
+/** Startup steps that end before any agent is started. A failure at `harness_launch` or later isn't one: an agent may be
+ *  in the pane, the seat's own or another. */
+const BEFORE_AGENT_START: ReadonlySet<string> = new Set<StartupFailureStage>(
+  ["harness_not_started", "permission_selection", "proof_selection", "projection", "pre_launch_files", "persistence"]);
+
+/** Whether the records show that the session a relaunch registered never got a conversation of its own: its startup was cut
+ *  off while pending, or failed before any agent was started. A missing id alone shows nothing: an agent OpenRig couldn't
+ *  identify can work for hours, and may have moved to another conversation. A daemon that starts again beside a live
+ *  terminal marks a pending startup as needing attention (markInterruptedStartups), so that agent counts as unknown too. */
+function neverHadConversation(db: Database.Database, nodeId: string, sessionId: string, startup: string, clearedSeq: number): boolean {
+  const event = db.prepare(`SELECT payload FROM events WHERE node_id = ? AND seq > ?
+    AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq DESC LIMIT 1`).get(nodeId, clearedSeq) as { payload: string } | undefined;
+  if (!event) return false;
+  const last = JSON.parse(event.payload) as RigEvent;
+  if (startup === "pending") return last.type === "node.startup_pending";
+  return last.type === "node.startup_failed" && last.sessionId === sessionId && !!last.stage && BEFORE_AGENT_START.has(last.stage);
+}
+
+/** The session whose conversation the seat's last relaunch set out to resume, when the records show that this relaunch ended
+ *  before its own session had a conversation (`neverHadConversation`, or no session registered): still the seat's latest
+ *  conversation, although its row reads superseded or a newer, empty one exists.
+ *  A newer session that still stands and holds an id goes first. Null whenever the relaunch's own session may have had a
+ *  conversation, and after a deliberate fresh launch, handover or adoption: the seat then waits for a decision.
  *  An undone relaunch records again what this named before it. */
 export function interruptedStartSession(db: Database.Database, nodeId: string): string | null {
-  const event = db.prepare(`SELECT payload FROM events
-    WHERE node_id = ? AND type = 'restore.seat_cleared' ORDER BY seq DESC LIMIT 1`).get(nodeId) as { payload: string } | undefined;
+  const event = db.prepare(`SELECT seq, payload FROM events
+    WHERE node_id = ? AND type = 'restore.seat_cleared' ORDER BY seq DESC LIMIT 1`).get(nodeId) as { seq: number; payload: string } | undefined;
   if (!event) return null;
   const cleared = JSON.parse(event.payload) as Extract<RigEvent, { type: "restore.seat_cleared" }>;
   if (!cleared.sessionId) return null;
   const setAside = db.prepare("SELECT status FROM sessions WHERE id = ? AND node_id = ?").get(cleared.sessionId, nodeId) as { status: string } | undefined;
   if (!setAside) return null;
-  const later = db.prepare(`SELECT status, origin, resume_token AS token, startup_status AS startup, startup_completed_at AS completedAt
+  const later = db.prepare(`SELECT id, status, origin, resume_token AS token, startup_status AS startup, startup_completed_at AS completedAt
     FROM sessions WHERE node_id = ? AND id > ?`).all(nodeId, cleared.newestSessionId ?? "") as Array<{
-      status: string; origin: string; token: string | null; startup: string; completedAt: string | null }>;
+      id: string; status: string; origin: string; token: string | null; startup: string; completedAt: string | null }>;
   if (later.length > 0) {
     // A restore registers its session as an initial occupant; a fresh launch or handover leaves the earlier conversation.
     const tenure = db.prepare("SELECT kind FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1").get(nodeId) as { kind: string } | undefined;
-    if (!cleared.resuming || tenure?.kind !== "initial"
-      || later.some(row => row.origin !== "launched" || row.token?.trim() || row.startup === "ready" || row.completedAt)) return null;
+    const [row, ...more] = later;
+    if (!cleared.resuming || tenure?.kind !== "initial" || !row || more.length > 0 || row.origin !== "launched" || row.token?.trim() || row.completedAt
+      || !neverHadConversation(db, nodeId, row.id, row.startup, event.seq)) return null;
   }
   // A newer session that still stands and holds an id is the latest: one a rig down had ended before somebody launched an
   // older conversation, or the empty one after a person recorded its id.
@@ -160,7 +179,8 @@ export type CurrentSeatSessionFollow =
   /** `unexplained`: the seat's own record of that same session holds another conversation id, and nothing says which is later. */
   | { kind: "snapshot"; unexplained?: Session }
   | { kind: "resume"; session: Session }
-  | { kind: "decide"; error: (logicalId: string, freshCommand: string) => string };
+  /** `freshCommand` null: the seat has no saved startup context, which a fresh start needs. */
+  | { kind: "decide"; error: (logicalId: string, freshCommand: string | null) => string };
 
 /**
  * The seat's current session, as its recorded replacements leave it: a fresh launch, handover, runtime switch and restore
@@ -205,7 +225,7 @@ export function followCurrentSeatSession(
     if (!named) {
       const candidateIds = rows.map(row => row.id);
       return { kind: "decide", error: (logicalId, freshCommand) => `${activeOccupantAmbiguityError(candidateIds,
-        `${logicalId}'s current fresh launch is contradictory or names no live session row`)} No session was started. To deliberately start only this seat fresh, run: ${freshCommand}.` };
+        `${logicalId}'s current fresh launch is contradictory or names no live session row`)} No session was started. ${freshCommand ? `To deliberately start only this seat fresh, run: ${freshCommand}` : NO_FRESH_START}.` };
     }
     current = named;
   } else {
@@ -241,8 +261,9 @@ export function followCurrentSeatSession(
   // that isn't running is advised only the fresh start. A write already on its way may still land (it's keyed by the
   // session alone), so the advice doesn't promise it won't, and says what that changes.
   const next = current.status === "running"
-    ? (freshCommand: string) => `Launch it again once the id is recorded, or deliberately start only this seat fresh: ${freshCommand}.`
-    : (freshCommand: string) => `That session isn't running, so its id isn't expected to be recorded (if one already on its way is, launching again resumes that conversation); to start only this seat, start it fresh deliberately: ${freshCommand}.`;
+    ? (freshCommand: string | null) => `Launch it again once the id is recorded${freshCommand ? `, or deliberately start only this seat fresh: ${freshCommand}` : `. ${NO_FRESH_START}`}.`
+    : (freshCommand: string | null) => `That session isn't running, so its id isn't expected to be recorded (if one already on its way is, launching again resumes that conversation)${freshCommand
+      ? `; to start only this seat, start it fresh deliberately: ${freshCommand}` : `. ${NO_FRESH_START}. If you know the id, pipe it to: rig seat set-resume-token ${shellWord(current.sessionName)} --token-stdin --reason "<why>"`}.`;
   return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. ${next(freshCommand)}` };
 }
 
@@ -250,6 +271,8 @@ export function followCurrentSeatSession(
 export function unexplainedConversationWarning(logicalId: string, rigName: string, session: Pick<Session, "id" | "sessionName">): string {
   return `${logicalId}: this seat's record (session ${session.id}) holds another conversation id than the snapshot, and nothing shows which one is later. The snapshot's conversation is the one resumed. If the other is the right one, stop the seat, pipe its id to: rig seat set-resume-token ${shellWord(session.sessionName)} --token-stdin --reason "<why>", then run: ${resumeSeatCommand(logicalId, rigName)}.`;
 }
+
+const NO_FRESH_START = "The seat has no saved startup context, so it can't be started fresh";
 
 type ConversationSeat = { id: string; logicalId: string; runtime: string | null; restorePolicy?: string | null };
 
@@ -271,9 +294,12 @@ export interface ExplicitUpConversations {
  */
 export function explicitUpConversations(db: Database.Database, rig: RigWithRelations["rig"]): ExplicitUpConversations {
   const sessions = new SessionRegistry(db).getSessionsForRig(rig.id);
-  const current = (seat: ConversationSeat, source: Pick<Session, "id" | "resumeToken"> | null): CurrentSeatSessionFollow =>
-    (seat.restorePolicy ?? "resume_if_possible") === "resume_if_possible"
-      ? followCurrentSeatSession(db, sessions, rig.id, seat.id, source?.id ?? null, seat.runtime, source?.resumeToken) : { kind: "snapshot" };
+  const current = (seat: ConversationSeat, source: Pick<Session, "id" | "resumeToken"> | null): CurrentSeatSessionFollow => {
+    if ((seat.restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return { kind: "snapshot" };
+    const follow = followCurrentSeatSession(db, sessions, rig.id, seat.id, source?.id ?? null, seat.runtime, source?.resumeToken);
+    // The snapshot's own session has no id either, so no older conversation could come back: its stop says what to do.
+    return follow.kind === "decide" && source && !source.resumeToken?.trim() ? { kind: "snapshot" } : follow;
+  };
   return {
     follow: (seat, source) => source || stoppedWithRig(db, seat.id) || (interruptedStartSession(db, seat.id) && lastStopOf(db, seat.id) !== "seat")
       ? current(seat, source) : { kind: "snapshot" },
