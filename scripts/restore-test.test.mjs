@@ -30,6 +30,14 @@ function fixture(t, applied = []) {
   // Network keys and seat credentials: ordinary file names inside a credential folder.
   mkdirSync(join(home, "network-secrets", "neti-1"), { recursive: true });
   writeFileSync(join(home, "network-secrets", "neti-1", "key.json"), "{}\n");
+  mkdirSync(join(home, "environment-secrets", "b1"), { recursive: true });
+  writeFileSync(join(home, "environment-secrets", "b1", "work.json"), "{}\n");
+  writeFileSync(join(home, "terminal-token"), "synthetic\n");
+  mkdirSync(join(home, "state", "omp", "seat", "agent"), { recursive: true });
+  for (const file of ["agent.db", "agent.db-wal"]) writeFileSync(join(home, "state", "omp", "seat", "agent", file), "synthetic\n");
+  mkdirSync(join(home, "state", "pi", "seat", "agent"), { recursive: true });
+  writeFileSync(join(home, "state", "pi", "seat", "agent", "auth.json"), "{}\n");
+  writeFileSync(join(home, "state", "pi", "seat", "agent", "models.json"), "{}\n");
   writeFileSync(join(home, "topology", "tls.key"), "synthetic\n");
   writeFileSync(join(home, "topology", "cert.pem"), "synthetic\n");
   // A nested OpenRig home (for example a test instance under workspace/) has its own credentials.
@@ -72,11 +80,12 @@ test("a backup holds the database and files, leaves out credentials and old back
   const entries = list(join(folder, "files.tar.gz"));
   assert.match(entries, /topology\/LEARNED\.md/);
   assert.deepEqual(credentialEntries(entries.split("\n").filter(Boolean)), []);
-  for (const credential of ["secrets", "bearer.token", "activity-endpoint.json", "activity-hook-token", "private", "authority", "network-secrets", "tls.key", "cert.pem"]) {
+  for (const credential of ["secrets", "bearer.token", "activity-endpoint.json", "activity-hook-token", "private", "authority", "network-secrets", "environment-secrets", "terminal-token", "auth.json", "agent.db", "tls.key", "cert.pem"]) {
     assert.ok(!entries.includes(credential), credential);
   }
   assert.doesNotMatch(entries, /transcripts/);
   assert.match(entries, /a2a\/peers\.json/);
+  assert.match(entries, /state\/pi\/seat\/agent\/models\.json/, "a seat's other files stay");
   assert.match(entries, /workspace\/inst\/notes\.md/, "the nested home's other files stay");
   assert.doesNotMatch(entries, /workspace\/inst\/(secrets|activity-endpoint|activity-hook-token|a2a\/bearer)/);
   assert.doesNotMatch(entries, /backups/);
@@ -96,10 +105,10 @@ test("--include-transcripts keeps the terminal logs, and still no credentials", 
 
 test("the credential check names entries under credential paths or with credential names, and nothing else", () => {
   assert.deepEqual(credentialEntries(["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
-    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json",
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json", "./environment-secrets/b1/work.json", "./terminal-token", "./state/pi/seat/agent/auth.json", "./state/omp/seat/agent/agent.db-wal",
     "./topology/LEARNED.md", "./a2a/.venv/lib/token.py", "./workspace/author-suite.log", "./shared-docs/src/activity-endpoint.ts"]),
   ["./secrets/", "./secrets/x", "./a2a/bearer.token", "./activity-endpoint.json", "./x/key.pem",
-    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json"]);
+    "./workspace/inst/activity-endpoint.json", "./workspace/inst/activity-hook-token", "./workspace/inst/secrets/s", "./network-secrets/neti-1/key.json", "./environment-secrets/b1/work.json", "./terminal-token", "./state/pi/seat/agent/auth.json", "./state/omp/seat/agent/agent.db-wal"]);
 });
 
 test("--include-secrets keeps the credential paths", async (t) => {
