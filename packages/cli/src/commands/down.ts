@@ -298,8 +298,15 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
 
       // HTTP error
       if (res.status >= 400) {
-        const errMsg = (res.data as { error: string }).error ?? "unknown error";
-        console.error(`Down failed: ${errMsg} (HTTP ${res.status}). Check rig ID with: rig ps`);
+        // A down that did part of its work answers with its whole result, not one error.
+        const { error, errors, sessionsKilled, snapshotId } = res.data as Partial<TeardownResult> & { error?: string };
+        if (!error && errors?.length) {
+          console.error(`Down didn't finish (HTTP ${res.status}): ${sessionsKilled ?? 0} session(s) stopped${opts.delete ? ", the rig isn't deleted" : ""}.`);
+          for (const line of errors) console.error(`  ${line}`);
+          if (snapshotId) console.error(`Snapshot: ${snapshotId}`);
+        } else {
+          console.error(`Down failed: ${error ?? "unknown error"} (HTTP ${res.status}). Check rig ID with: rig ps`);
+        }
         process.exitCode = 2;
         return;
       }
