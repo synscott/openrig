@@ -3885,9 +3885,11 @@ describe("a work notice refused for a draft (transport.draft_delivery = refuse)"
       loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
     repo.attachOutbox(f.outbox);
     f.bodies.a = "a person's draft";
-    let id = "plain-message";
+    let id: string;
     if (kind === "held message") {
-      expect(await f.transport.send("dev-impl@test", "the work", { deliveryId: id, actorSession: "pm@test", verify: true })).toMatchObject({ outcome: "retained" });
+      const sent = await f.transport.send("dev-impl@test", "the work", { actorSession: "pm@test", verify: true });
+      expect(sent.outcome).toBe("retained");
+      id = sent.outboxIds![0]!;
     } else {
       id = "wake-intent-" + (await repo.create({ sourceSession: "pm@test", destinationSession: "dev-impl@test", body: "the work" })).qitemId;
       await vi.waitFor(() => expect(f.outbox.getById(id)!.deliveryState).toBe(kind === "held wake" ? "retained" : "failed"));
