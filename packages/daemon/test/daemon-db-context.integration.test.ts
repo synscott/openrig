@@ -16,9 +16,10 @@ async function portFor(home: HermeticScaffold) {
   urls.set(home, `http://127.0.0.1:${port}`);
   return port;
 }
-async function start(home: HermeticScaffold, db: string) {
-  home.env.OPENRIG_DB = db;
-  const tryStart = async () => runRig(["daemon", "start", "--port", String(await portFor(home)), "--no-kernel"], home.env, rigBin, 60_000);
+/** Starts on `db`, given by the environment, or by --db: a database a live daemon has open is refused only from the environment. */
+async function start(home: HermeticScaffold, db: string, by: "env" | "flag" = "env") {
+  if (by === "env") home.env.OPENRIG_DB = db;
+  const tryStart = async () => runRig(["daemon", "start", "--port", String(await portFor(home)), "--no-kernel", ...(by === "flag" ? ["--db", db] : [])], home.env, rigBin, 60_000);
   let result = await tryStart();
   if (result.code !== 0 && portWasTaken(result.stdout + result.stderr)) result = await tryStart();
   expect(result.code, result.stdout + result.stderr).toBe(0);
@@ -77,7 +78,7 @@ it("warns when another live daemon has the same database open and still starts",
     copyFileSync(join(first.openrigHome, "daemon.json"), staleRecord);
     const oldTime = new Date("2020-01-01T00:00:00Z");
     utimesSync(staleRecord, oldTime, oldTime);
-    const started = await start(second, db);
+    const started = await start(second, db, "flag");
     expect(started).toContain("Another live daemon");
     expect(started).toContain(String(pid));
     expect(started).toContain("current home unconfirmed");
