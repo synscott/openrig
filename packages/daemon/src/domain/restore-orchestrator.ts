@@ -1454,18 +1454,22 @@ export class RestoreOrchestrator {
     return null;
   }
 
-  private clearStaleState(nodeId: string, rigId: string, opts: { keepBinding?: boolean } = {}): void {
+  private clearStaleState(nodeId: string, rigId: string, opts: { keepBinding?: boolean; resuming?: string } = {}): void {
     this.eventBus.withNotifyEnvelope(register => {
       if (!opts.keepBinding) this.sessionRegistry.clearBinding(nodeId);
+      let newest: string | null = null;
       let newestCleared: string | null = null;
       for (const sess of this.sessionRegistry.getSessionsForRig(rigId)) {
-        if (sess.nodeId === nodeId && sess.status !== "superseded" && sess.status !== "exited") {
+        if (sess.nodeId !== nodeId) continue;
+        if (!newest || sess.id > newest) newest = sess.id;
+        if (sess.status !== "superseded" && sess.status !== "exited") {
           this.sessionRegistry.markSuperseded(sess.id);
-          newestCleared = sess.id;
+          if (!newestCleared || sess.id > newestCleared) newestCleared = sess.id;
         }
       }
-      // If this process ends before the launch registers its session, only this says the superseded row is still current.
-      if (newestCleared) register(this.eventBus.persistWithinTransaction({ type: "restore.seat_cleared", rigId, nodeId, sessionId: newestCleared }));
+      // If the relaunch ends before its session has a conversation, only this says which one is still the seat's latest.
+      register(this.eventBus.persistWithinTransaction({ type: "restore.seat_cleared", rigId, nodeId,
+        sessionId: opts.resuming ?? newestCleared, resuming: opts.resuming !== undefined, newestSessionId: newest }));
     });
   }
 
@@ -1799,7 +1803,8 @@ export class RestoreOrchestrator {
       }
       if (follow.kind === "resume") {
         currentSession = follow.session;
-        if (snapshotSource || !upConversations) warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
+        const sameAsSnapshot = snapshotSource?.id === follow.session.id && snapshotSource.resumeToken?.trim() === follow.session.resumeToken?.trim();
+        if (!sameAsSnapshot && (snapshotSource || !upConversations)) warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
       }
     }
     const carried = currentSession ?? snapshotCarry;
@@ -1987,15 +1992,16 @@ export class RestoreOrchestrator {
     }
     const kernelSeat = opts?.kernelSeat?.seat.nodeId === seatNodeId ? opts.kernelSeat : undefined;
     const kernelClear = kernelSeat && !kernelSeat.seat.cleared ? kernelSeat : undefined;
+    const resuming = !freshRequested && resumeSession?.nodeId === seatNodeId && resumeSession.resumeToken?.trim() ? resumeSession.id : undefined;
     if (kernelClear) {
       this.eventBus.withNotifyEnvelope(register => {
-        this.clearStaleState(seatNodeId, rigId);
+        this.clearStaleState(seatNodeId, rigId, { resuming });
         register(this.eventBus.persistWithinTransaction({
           type: "restore.kernel_seat_cleared", rigId, nodeId: seatNodeId, attemptId: kernelClear.attemptId,
         }));
       });
     } else {
-      this.clearStaleState(seatNodeId, rigId, { keepBinding: keptPane !== null });
+      this.clearStaleState(seatNodeId, rigId, { keepBinding: keptPane !== null, resuming });
     }
     this.tmuxAdapter.deliveryGuard?.rebindLifecycle(seatNodeId);
 

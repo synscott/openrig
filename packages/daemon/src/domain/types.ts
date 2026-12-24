@@ -241,8 +241,10 @@ export type RigEvent =
   | { type: "seat.fresh_launch_failed"; rigId: string; nodeId: string; logicalId: string; sessionName: string; sessionId: string; supersededSessionIds: string[]; retiringGeneration: string | null; newGeneration: string | null; model: string | null; effort?: string | null; advisor?: string | null; startupPolicyHash: string; reason: string; operator: string | null; errors: string[] }
   | { type: "snapshot.created"; rigId: string; snapshotId: string; kind: string }
   | { type: "restore.started"; rigId: string; snapshotId: string; snapshotSelection?: RestoreSnapshotSelection; intendedRoster?: Array<{ nodeId: string; logicalId: string }>; excludedNodes?: RestoreExcludedNode[]; kernelRecovery?: import("./kernel-restore-recovery.js").KernelRestoreWitness }
-  /** The seat's newest session, set aside for a relaunch, in the transaction that supersedes it (interruptedStartSession). */
-  | { type: "restore.seat_cleared"; rigId: string; nodeId: string; sessionId: string }
+  /** A restore cleared the seat for its relaunch, in the same transaction (interruptedStartSession). `sessionId`: the
+   *  session whose conversation the relaunch resumes, or without one (`resuming` false) the newest it set aside.
+   *  `newestSessionId`: the seat's newest session then, so any newer one came after. */
+  | { type: "restore.seat_cleared"; rigId: string; nodeId: string; sessionId: string | null; resuming: boolean; newestSessionId: string | null }
   | { type: "restore.kernel_seat_cleared"; rigId: string; nodeId: string; attemptId: number }
   | { type: "restore.kernel_seat_compensated"; rigId: string; nodeId: string; attemptId: number }
   | { type: "restore.completed"; rigId: string; snapshotId: string; result: RestoreResult }

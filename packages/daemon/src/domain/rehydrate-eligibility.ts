@@ -7,7 +7,7 @@ import { classifyColdStartStop } from "./seat-cold-start.js";
 import { shellWord } from "../adapters/shell-quote.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
-import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
+import type { RigEvent, RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
 
 export interface CurrentStateRehydrateEligibility {
   ok: boolean;
@@ -27,16 +27,29 @@ function lastStopOf(db: Database.Database, nodeId: string): "rig" | "seat" | nul
 }
 const stoppedWithRig = (db: Database.Database, nodeId: string): boolean => lastStopOf(db, nodeId) === "rig";
 
-/** The session a restore set aside to relaunch the seat, when that restore ended before it registered the successor (the
- *  daemon stopped meanwhile): still the seat's latest conversation, although its row reads superseded. Once a successor is
- *  registered it's the newest row, and an undone relaunch puts the old row's status back, so neither reads as this. */
+/** The session whose conversation the seat's last relaunch set out to resume, when that relaunch was cut off or failed
+ *  before its own session had a conversation (the daemon or the computer stopped, or a step before the agent's start
+ *  failed): still the seat's latest conversation, although its row reads superseded or a newer, empty one exists.
+ *  Null once a later session recorded an id or reached ready, after a deliberate fresh launch, handover or adoption, and
+ *  when an undone relaunch put the earlier rows back, since they then say it themselves. */
 export function interruptedStartSession(db: Database.Database, nodeId: string): string | null {
-  const newest = db.prepare("SELECT id, status FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
-    .get(nodeId) as { id: string; status: string } | undefined;
-  if (newest?.status !== "superseded") return null;
-  const cleared = db.prepare(`SELECT json_extract(payload, '$.sessionId') AS sessionId FROM events
-    WHERE node_id = ? AND type = 'restore.seat_cleared' ORDER BY seq DESC LIMIT 1`).get(nodeId) as { sessionId: string } | undefined;
-  return cleared?.sessionId === newest.id ? newest.id : null;
+  const event = db.prepare(`SELECT payload FROM events
+    WHERE node_id = ? AND type = 'restore.seat_cleared' ORDER BY seq DESC LIMIT 1`).get(nodeId) as { payload: string } | undefined;
+  if (!event) return null;
+  const cleared = JSON.parse(event.payload) as Extract<RigEvent, { type: "restore.seat_cleared" }>;
+  if (!cleared.sessionId) return null;
+  const setAside = db.prepare("SELECT status FROM sessions WHERE id = ? AND node_id = ?").get(cleared.sessionId, nodeId) as { status: string } | undefined;
+  if (!setAside) return null;
+  const later = db.prepare(`SELECT status, origin, resume_token AS token, startup_status AS startup, startup_completed_at AS completedAt
+    FROM sessions WHERE node_id = ? AND id > ?`).all(nodeId, cleared.newestSessionId ?? "") as Array<{
+      status: string; origin: string; token: string | null; startup: string; completedAt: string | null }>;
+  if (later.length > 0) {
+    // A restore registers its session as an initial occupant; a fresh launch or handover leaves the earlier conversation.
+    const tenure = db.prepare("SELECT kind FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1").get(nodeId) as { kind: string } | undefined;
+    if (!cleared.resuming || tenure?.kind !== "initial"
+      || later.some(row => row.origin !== "launched" || row.token?.trim() || row.startup === "ready" || row.completedAt)) return null;
+  }
+  return setAside.status === "superseded" || later.some(row => row.status !== "superseded") ? cleared.sessionId : null;
 }
 
 /**
@@ -162,7 +175,8 @@ export type CurrentSeatSessionFollow =
  * The same session is resumed at an id recorded after the snapshot when that id's source accounts for it: a rotation from
  * the saved id, the seat's own Claude moving on since (`claudeResumeRotation`), or an operator's correction. Any other
  * changed id is distrusted: the snapshot stands, and `unexplained` names the session for `unexplainedConversationWarning`.
- * A session set aside for a relaunch that was cut off stays the seat's current one (`interruptedStartSession`).
+ * A session set aside for a relaunch that was cut off stays the seat's current one (`interruptedStartSession`), ahead of
+ * the empty session that relaunch may have registered.
  */
 export function followCurrentSeatSession(
   db: Database.Database,
@@ -176,8 +190,11 @@ export function followCurrentSeatSession(
   const interrupted = interruptedStartSession(db, nodeId);
   const rows = rigSessions.filter(row => row.nodeId === nodeId && (row.status !== "superseded" || row.id === interrupted));
   const recorded = readFreshOccupantRelations(db, rigId);
-  let current: Session | null;
-  if (Object.prototype.hasOwnProperty.call(recorded, nodeId)) {
+  let current: Session | null = interrupted ? rows.find(row => row.id === interrupted) ?? null : null;
+  if (current) {
+    // A snapshot can name the empty session the relaunch left: that has no conversation to choose.
+    if (snapshotSourceId !== current.id) snapshotSourceId = snapshotSourceToken = null;
+  } else if (Object.prototype.hasOwnProperty.call(recorded, nodeId)) {
     const named = recorded[nodeId] ? rows.find(row => row.id === recorded[nodeId]) : undefined;
     if (!named) {
       const candidateIds = rows.map(row => row.id);
@@ -192,7 +209,8 @@ export function followCurrentSeatSession(
   if (current.id === snapshotSourceId) {
     const saved = snapshotSourceToken?.trim();
     const live = current.resumeToken?.trim();
-    if (!saved || !live || live === saved) return { kind: "snapshot" };
+    // The seat's newest row isn't this one after a cut-off relaunch, so the choice is named rather than left to the snapshot.
+    if (!saved || !live || live === saved) return interrupted && live ? { kind: "resume", session: current } : { kind: "snapshot" };
     let row: Parameters<typeof claudeResumeRotation>[0];
     try { row = db.prepare(`SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`).get(current.id) as typeof row; }
     catch { return { kind: "snapshot" }; } // a database without the rotation record
