@@ -49,7 +49,7 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
       INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('ga','a',1,'g1','fresh'),('gb','b',1,'g2','fresh');`);
   }
   const hooks: { load?: () => void | Promise<void>; paste?: () => void | Promise<void>; sleep?: (ms: number) => void | Promise<void>;
-    settle?: (ms: number) => void | Promise<void>; clients?: () => string } = {};
+    settle?: (ms: number) => void | Promise<void>; clients?: () => string; sessionActivity?: () => string } = {};
   // The guard's own waits (its re-reads) go to `settle`, kept apart from the transport's `sleep`; none is real time.
   const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name), async ms => { await hooks.settle?.(ms); });
   guard.recoverActivation();
@@ -63,6 +63,8 @@ function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; a
     ? `${body}\n` : `${body.split("\n").map((row, i) => (i ? "  " : opts.draftDelivery && opts.runtime === "codex" ? "› " : "❯ ") + row).join("\n")}\n`;
   const tmux = new TmuxAdapter(async command => {
     if (command.includes("list-clients")) return hooks.clients?.() ?? "";
+    // The session's own last use, which outlives the client that made it. By default nobody used it since the test began.
+    if (command.includes("#{session_activity}")) return hooks.sessionActivity?.() ?? "1\n";
     if (command.includes("load-buffer")) await hooks.load?.();
     const node = command.includes("%2") ? "b" : "a";
     if (command.includes("paste-buffer")) {
@@ -795,6 +797,24 @@ describe("current draft-aware delivery through the real transport", () => {
       expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ ok: true, sent: true });
       expect(f.submissions).toEqual([text, "next work"]);
       expect(f.bodies.a).toBe("");
+    });
+
+  // Someone cleared our paste, pasted two long lines of their own, left them as a draft and closed the terminal: no client
+  // is left to ask, and the label fits our paste. tmux's session time still says someone was there.
+  it.each([["was used and left", () => `${Math.floor(Date.now() / 1000)}\n`], ["can't say when it was used", () => "\n"]])(
+    "holds a fitting label first seen by the next wake when the terminal %s since the paste", async (_case, sessionActivity) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const text = "header\nour reminder", theirs = "their first line\ntheir second line";
+      vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => f.bodies.a === text ? redrawing()
+        : frame(f.bodies.a === theirs ? "[Pasted text #2 +1 line]" : f.bodies.a ?? ""));
+      expect(await f.send("stranded-paste", text, { verify: false })).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+      f.bodies.a = theirs;
+      f.hooks.clients = () => ""; // nobody attached any more
+      f.hooks.sessionActivity = sessionActivity;
+      expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ sent: false, reason: "draft_input_busy" });
+      expect(f.submissions).toEqual([]);
+      expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
+      expect(f.bodies.a).toBe(theirs);
     });
 
   it("doesn't take a later paste for an earlier leftover that is gone", async () => {
@@ -2830,7 +2850,7 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
     });
     const result = await f.send("active-client", reminder, { verify: false });
     expect(result, JSON.stringify(result)).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
-    expect(result.error).toContain("a terminal client was active since it was pasted");
+    expect(result.error).toContain("the terminal was used since it was pasted");
     // The hold says its own reason: the input was read, and the client activity is why it isn't taken as ours.
     expect(result).toMatchObject({ inputReadFailure: { check: "draft-aware", status: "text", confidence: null, reason: "client_activity_since_paste",
       timedOut: null, cursor: { present: true, valid: true, atEnd: true } } });
