@@ -1812,6 +1812,12 @@ no conflict, in either setting.
 Selecting a database outside `OPENRIG_HOME` alone only warns; a confirmed live-daemon
 conflict there still stops when `daemon.db_conflict` is `stop`.
 
+One conflict stops a start in either setting: `rig` took the database from `OPENRIG_DB` in its
+environment, it's outside `OPENRIG_HOME`, and a live daemon is confirmed using it. Every seat has its own
+daemon's `OPENRIG_DB`, so a private daemon started from a seat with only another
+`OPENRIG_HOME` and port would otherwise run on that daemon's database. Unset `OPENRIG_DB`,
+or pass `--db <path>`.
+
 To proceed deliberately for one start, use
 `rig daemon start --allow-db-conflict` with the original start options.
 The flag sets the override on that child only and does not change the setting.

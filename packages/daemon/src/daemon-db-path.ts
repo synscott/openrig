@@ -89,10 +89,11 @@ async function lsof(args: string[]): Promise<{ stdout: string } | { failure: str
   }
 }
 
-/** Boot-time diagnostics, with an optional stop on confirmed live-daemon conflicts.
+/** Boot-time diagnostics, with a stop on confirmed live-daemon conflicts: when the setting asks for it, and always when the
+ * start only inherited another home's database from its shell (`inherited`), which nobody chose.
  * Missing tools, inaccessible records and races leave ownership unknown. */
 export async function daemonDatabaseWarnings(dbPath: string, home: string, selectedBy?: string,
-  opts?: { conflictPolicy: string; allowConflict: boolean }): Promise<string[]> {
+  opts?: { conflictPolicy: string; allowConflict: boolean; inherited?: boolean }): Promise<string[]> {
   if (dbPath === ":memory:") return [];
   const warnings: string[] = [];
   let db: string;
@@ -164,6 +165,9 @@ export async function daemonDatabaseWarnings(dbPath: string, home: string, selec
   const confirmed = conflicts.flatMap(result => result && "confirmed" in result ? [result.confirmed] : []);
   if (confirmed.length && opts?.conflictPolicy === "stop" && !opts.allowConflict) {
     throw new Error(`OPENRIG_DB_CONFLICT: ${confirmed.join(" ")} Daemon startup stopped before opening the database (daemon.db_conflict=stop). Use separate database paths for independent instances. To proceed once deliberately, run rig daemon start --allow-db-conflict with the same options.`);
+  }
+  if (confirmed.length && opts?.inherited && !isWithin(resolvedHome, db) && !opts.allowConflict) {
+    throw new Error(`OPENRIG_DB_CONFLICT: ${confirmed.join(" ")} Daemon startup stopped before opening the database: this start took it from OPENRIG_DB in its shell's environment, as every seat has it, not from --db. For a daemon of its own, unset OPENRIG_DB or name another file with --db. To share this database deliberately, run rig daemon start --allow-db-conflict with the same options.`);
   }
   unverified.push(...conflicts.flatMap(result => result && "unknown" in result ? [result.unknown] : []));
   if (unverified.length) {
