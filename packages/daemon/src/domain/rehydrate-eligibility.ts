@@ -271,12 +271,18 @@ const NO_FRESH_START = "The seat has no saved startup context, so it can't be st
 
 type ConversationSeat = { id: string; logicalId: string; runtime: string | null; restorePolicy?: string | null };
 
+/** A fresh start needs the seat's saved startup context. */
+export function seatHasStartupContext(db: Database.Database, nodeId: string): boolean {
+  return db.prepare("SELECT 1 FROM node_startup_context WHERE node_id = ? LIMIT 1").get(nodeId) !== undefined;
+}
+
 /** Which conversation each seat's latest is, for an explicit up of the whole rig: apply and its plan both decide by this. */
 export interface ExplicitUpConversations {
   /** What the seat comes back in, given the snapshot's own choice for it. `snapshot` leaves the decision to the snapshot. */
   follow(seat: ConversationSeat, source: Pick<Session, "id" | "resumeToken"> | null): CurrentSeatSessionFollow;
   /** Whether a relaunch of the seat was cut off, so that its record, not a capture, names its conversation. */
   interrupted(nodeId: string): boolean;
+  hasStartupContext(nodeId: string): boolean;
   /** The command that resumes the seat's latest conversation, when that conversation is known. */
   resumeCommand(seat: ConversationSeat): string | undefined;
 }
@@ -299,6 +305,7 @@ export function explicitUpConversations(db: Database.Database, rig: RigWithRelat
     follow: (seat, source) => source || stoppedWithRig(db, seat.id) || (interruptedStartSession(db, seat.id) && lastStopOf(db, seat.id) !== "seat")
       ? current(seat, source) : { kind: "snapshot" },
     interrupted: (nodeId) => interruptedStartSession(db, nodeId) !== null,
+    hasStartupContext: (nodeId) => seatHasStartupContext(db, nodeId),
     resumeCommand: (seat) => current(seat, null).kind === "resume" ? resumeSeatCommand(seat.logicalId, rig.name) : undefined,
   };
 }

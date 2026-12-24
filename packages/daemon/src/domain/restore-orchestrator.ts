@@ -8,7 +8,7 @@ import { captureKernelRestoreWitness, probeInterruptedKernelRestore, seatWasRele
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
-import { assessSnapshotCurrentOccupants, explicitUpConversations, followCurrentSeatSession, interruptedStartSession, stoppedSnapshotReason, unexplainedConversationWarning } from "./rehydrate-eligibility.js";
+import { assessSnapshotCurrentOccupants, explicitUpConversations, followCurrentSeatSession, interruptedStartSession, seatHasStartupContext, stoppedSnapshotReason, unexplainedConversationWarning } from "./rehydrate-eligibility.js";
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
@@ -127,7 +127,7 @@ const CLAUDE_UPDATE_AND_RETRY = "If this Claude Code may be older than the one t
 // in the pure leaf module active-occupant.ts, shared with preview, snapshot
 // usability, and lifecycle projection. Imported and re-exported here so the
 // existing export surface and the execution call sites below are unchanged.
-import { resolveActiveSnapshotSession, activeOccupantAmbiguityError, absentSeatResumeHistory, absentSeatResumeHistoryError, freshSeatLaunchCommand, seatStopCommand } from "./active-occupant.js";
+import { resolveActiveSnapshotSession, activeOccupantAmbiguityError, absentSeatResumeHistory, absentSeatResumeHistoryError, freshSeatLaunchCommand, seatStopCommand, type ActiveOccupantResolution } from "./active-occupant.js";
 import { readStandbyStop, type StandbyStop } from "./seat-standby.js";
 import { shellWord } from "../adapters/shell-quote.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
@@ -1810,7 +1810,7 @@ export class RestoreOrchestrator {
         ?? followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
           snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken);
       if (follow.kind === "decide") {
-        const startupContext = this.db.prepare("SELECT 1 FROM node_startup_context WHERE node_id = ? LIMIT 1").get(nodeId);
+        const startupContext = seatHasStartupContext(this.db, nodeId);
         return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", ...(startupContext ? {} : { noStartupContext: true as const }),
           error: follow.error(node.logicalId, startupContext ? this.freshSeatCommand(rigId, data, node.logicalId) : null), ...notStarted };
       }
@@ -2268,7 +2268,7 @@ export class RestoreOrchestrator {
     // A fresh replacement refused for a shutdown undoes its own shells, and says how here.
     const shutdownRollback: { outcome?: ShutdownRollback } = {};
     const restored = await this.postLaunchRestore(entry, rigId, data, launchResult.sessionName, launchResult,
-      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
+      { ...opts, occupantResolution, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
         ...(beforeNativeDispatch ? { beforeNativeDispatch, shutdownRollback } : {}) }, warnings, priorState, seatRehydration, resumeSession,
       activityHookGaps, restoredSkillCatalog);
     if (refusedBeforeNative) {
@@ -2658,6 +2658,8 @@ export class RestoreOrchestrator {
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
     opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; keepModel?: string; onKeptModel?: (kept: KeptModel) => void; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
+      /** The occupant this restore decided on before its launch. Read again from the snapshot, it could refuse beside a running shell. */
+      occupantResolution?: ActiveOccupantResolution<Session>;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
       shutdownRollback?: { outcome?: ShutdownRollback };
@@ -2745,7 +2747,7 @@ export class RestoreOrchestrator {
     const selectedRows = selected ? data.sessions.filter(row => row.nodeId === node.id && row.id === selected.historySessionId) : [];
     const sessionResolution = selected
       ? selectedRows.length === 1 ? { kind: "resolved" as const, session: selectedRows[0]! } : { kind: "none" as const }
-      : resolveActiveSnapshotSession(data, node.id);
+      : opts?.occupantResolution ?? resolveActiveSnapshotSession(data, node.id);
     if (sessionResolution.kind === "ambiguous") {
       return {
         nodeId: node.id,

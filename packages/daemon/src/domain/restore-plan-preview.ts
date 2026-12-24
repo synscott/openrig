@@ -399,7 +399,7 @@ export function buildRestorePlanPreview(
       : stoppedKeptDown
       ? { intendedAction: "kept-down" as const, reason: stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
       : follow.kind === "decide"
-      ? { intendedAction: "awaiting-decision" as const, reason: follow.error(node.logicalId, freshSeatLaunchCommand(node.logicalId, rig.rig.name)) }
+      ? { intendedAction: "awaiting-decision" as const, reason: follow.error(node.logicalId, conversations?.hasStartupContext(node.id) ? freshSeatLaunchCommand(node.logicalId, rig.rig.name) : null) }
       : runtimeError
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
-import type { StartupFailureStage } from "../src/domain/types.js";
+import type { SnapshotData, StartupFailureStage } from "../src/domain/types.js";
 
 // `rig up <rig> --existing` brings each seat back in its own latest conversation, by the same rule as `rig launch <rig>
 // <seat>`. Real SQLite, routes, teardown and restore; the terminal and the agents are inert.
@@ -159,6 +159,18 @@ describe("rig up --existing after more than one stop", () => {
     expect(seat.status).toBe("awaiting-decision");
     expect(seat.resumeCommand).toBeUndefined();
     expect(f.resumed()).toEqual([0, 2].map(conversationOf));
+  });
+
+  it("offers no fresh start, in the plan as in the run, for such a seat without saved startup context", async () => {
+    const f = fixture({ tokenless: ["dev.b"] });
+    f.db.prepare("DELETE FROM node_startup_context WHERE node_id = ?").run(f.seats["dev.b"]!.node.id);
+    await f.down();
+    await f.launch("dev.a");
+    await f.down();
+    const plan = f.seatOf(await f.up("cli", true), "dev.b");
+    const held = f.seatOf(await f.up(), "dev.b");
+    expect(held.error).toContain("no saved startup context, so it can't be started fresh");
+    expect(plan.reason).toBe(held.error);
   });
 
   it("starts a relaunch_fresh seat fresh, since nobody stopped that seat itself", async () => {
@@ -357,6 +369,23 @@ describe("a stop while a seat is being started", () => {
     await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
     expect(f.resumed()).toEqual([NEWER]);
   });
+
+  it.each([["ambiguous", undefined], ["no relation", undefined], ["no relation", "relaunch_fresh"]] as const)(
+    "rig launch starts it whole when the snapshot can't name its occupant (%s, policy %s)", async (saved, policy) => {
+      const f = await cutOffRegistered();
+      if (policy) f.db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, f.nodeId);
+      const { id } = f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
+      const { data } = f.db.prepare("SELECT data FROM snapshots WHERE id = ?").get(id) as { data: string };
+      const { activeOccupantsByNode, ...older } = JSON.parse(data) as SnapshotData;
+      const candidateIds = older.sessions.filter(s => s.nodeId === f.nodeId).map(s => s.id);
+      f.db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(saved === "ambiguous"
+        ? { ...older, activeOccupantsByNode: { ...activeOccupantsByNode, [f.nodeId]: { kind: "ambiguous", candidateIds } } }
+        : { ...older, activeSessionIdByNode: { ...older.activeSessionIdByNode, [f.nodeId]: null } }), id);
+      const result = await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
+      expect(JSON.stringify(result.body)).not.toContain("Active-occupant ambiguity");
+      expect(f.started(), JSON.stringify(result.body)).toBe(1);
+      expect(f.resumed()).toEqual(policy ? [] : [NEWER]);
+    });
 
   it.each([false, true])("queued work that wakes the seat stops for a decision and names the way back (after a periodic snapshot: %s)", async (periodic) => {
     const f = await cutOffRegistered();
