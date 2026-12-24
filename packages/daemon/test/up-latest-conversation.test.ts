@@ -212,14 +212,91 @@ describe("a stop while a seat is being started", () => {
     expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);
     const result = await f.post("/api/up", { sourceRef: f.rig.name });
     expect(result.status, JSON.stringify(result.body)).toBe(200);
-    expect(f.resumed()).toContain(NEWER);
-    expect(f.resumed()).not.toContain(conversationOf(1));
+    expect(f.resumed()).toEqual([conversationOf(0), conversationOf(2), NEWER].sort());
   });
 
   it.each([undefined, "fresh"] as const)("rig launch resumes the latest conversation, not an older one (%s)", async (kind) => {
     const f = await cutOff(kind);
     expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);
     await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
+    expect(f.resumed()).toEqual([NEWER]);
+  });
+
+  /** The computer stops while dev.b's agent is starting: its new session is registered, but has no conversation id. */
+  async function cutOffRegistered(startup: "pending" | "failed" = "pending") {
+    const f = fixture();
+    await f.down();
+    f.run("dev.a", conversationOf(0));
+    f.run("dev.b", NEWER);
+    f.lose("dev.a", "dev.b");
+    let reached!: () => void;
+    const starting = new Promise<void>(done => { reached = done; });
+    const send = vi.mocked(f.tmuxAdapter.sendText).getMockImplementation()!;
+    vi.mocked(f.tmuxAdapter.sendText).mockImplementation(async (target, text, ...rest) => {
+      if (!text.includes(NEWER)) return send(target, text, ...rest);
+      reached();
+      return new Promise(() => {}); // the process ends here
+    });
+    void f.up();
+    await starting;
+    vi.mocked(f.tmuxAdapter.sendText).mockImplementation(send);
+    const nodeId = f.seats["dev.b"]!.node.id;
+    const empty = f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === nodeId).sort((a, b) => a.id < b.id ? -1 : 1).at(-1)!;
+    expect(empty).toMatchObject({ status: "running", resumeToken: null });
+    // What a step that fails before the agent's launch leaves behind.
+    if (startup === "failed") f.sessionRegistry.updateStartupStatus(empty.id, "failed");
+    f.lose("dev.a", "dev.b");
+    f.sent.length = 0;
+    const next = createTestApp(f.db, { tmux: f.tmuxAdapter, wireRuntimeAdapters: true });
+    const post = async (path: string, body: unknown) => {
+      const response = await next.app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      return { status: response.status, body: await response.json() as Body };
+    };
+    return { ...f, post, nodeId };
+  }
+
+  it.each([["pending", false], ["pending", true], ["failed", false]] as const)(
+    "rig up resumes the latest conversation when the new session was registered without an id (%s, rig down first: %s)", async (startup, down) => {
+      const f = await cutOffRegistered(startup);
+      if (down) expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);
+      const plan = await f.post("/api/up", { sourceRef: f.rig.name, plan: true });
+      const result = await f.post("/api/up", { sourceRef: f.rig.name });
+      expect(result.status, JSON.stringify(result.body)).toBe(200);
+      expect(f.resumed()).toEqual([conversationOf(0), conversationOf(2), NEWER].sort());
+      expect(f.seatOf(plan, "dev.b").intendedAction).toBe("resume-original");
+    });
+
+  it.each([false, true])("rig launch resumes it too (after a periodic snapshot: %s)", async (periodic) => {
+    const f = await cutOffRegistered();
+    if (periodic) f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
+    await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
+    expect(f.resumed()).toEqual([NEWER]);
+  });
+
+  it("a deliberate fresh launch after the cut-off one leaves the earlier conversation", async () => {
+    const f = await cutOffRegistered();
+    const fresh = f.sessionRegistry.registerSession(f.nodeId, f.seats["dev.b"]!.name, "fresh");
+    f.sessionRegistry.updateStatus(fresh.id, "running");
+    f.lose("dev.b");
+    await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
+    expect(f.resumed()).toEqual([]);
+  });
+
+  it("a rolled-back relaunch before the cut-off one doesn't hide the latest conversation", async () => {
+    const f = fixture();
+    await f.down();
+    f.run("dev.a", conversationOf(0));
+    const latest = f.run("dev.b", NEWER);
+    f.lose("dev.a", "dev.b");
+    const { node, name } = f.seats["dev.b"]!;
+    // What a rollback leaves: its own row superseded and newest, the earlier row put back.
+    const blank = f.sessionRegistry.registerSession(node.id, name);
+    f.sessionRegistry.updateStatus(blank.id, "superseded");
+    // What the next relaunch leaves when it's cut off before it registers.
+    f.sessionRegistry.markSuperseded(latest.id);
+    f.db.prepare("INSERT INTO events(rig_id,node_id,type,payload) VALUES (?,?,'restore.seat_cleared',?)").run(f.rig.id, node.id,
+      JSON.stringify({ type: "restore.seat_cleared", rigId: f.rig.id, nodeId: node.id, sessionId: latest.id, resuming: true, newestSessionId: blank.id }));
+    await f.launch("dev.b");
     expect(f.resumed()).toEqual([NEWER]);
   });
 
