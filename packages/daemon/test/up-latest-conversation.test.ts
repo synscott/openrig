@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import type { StartupFailureStage } from "../src/domain/types.js";
 
 // `rig up <rig> --existing` brings each seat back in its own latest conversation, by the same rule as `rig launch <rig>
 // <seat>`. Real SQLite, routes, teardown and restore; the terminal and the agents are inert.
@@ -9,6 +11,23 @@ const databases: ReturnType<typeof createFullTestDb>[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 type Body = { snapshotKind?: string; error?: string; warnings?: string[]; nodes: Array<{ logicalId: string; status: string; error?: string; resumeCommand?: string; intendedAction?: string; reason?: string }> };
+
+/** A daemon whose Claude launches are typed into the seat's terminal, as the real ones are, and report the conversation they
+ *  resumed. The agents never run, so nothing proves them: what a seat was asked to resume is what these tests read. */
+function daemonOn(db: ReturnType<typeof createFullTestDb>, tmux: TmuxAdapter) {
+  const claude: RuntimeAdapter = {
+    runtime: "claude-code",
+    listInstalled: async () => [],
+    project: async () => ({ projected: [], skipped: [], failed: [] }),
+    deliverStartup: async () => ({ delivered: 0, failed: [] }),
+    launchHarness: async (binding, { resumeToken }) => {
+      await tmux.sendText(binding.tmuxSession!, resumeToken ? `claude --resume ${resumeToken}` : "claude");
+      return resumeToken ? { ok: true, resumeToken, resumeType: "claude_id" } : { ok: true };
+    },
+    checkReady: async () => ({ ready: true }),
+  };
+  return createTestApp(db, { tmux, wireRuntimeAdapters: true, adapters: { "claude-code": claude }, listProcesses: async () => [{ pid: 100, ppid: 1, command: "bash" }] });
+}
 
 /** A rig with three running Claude seats, each in its own conversation. `fresh` names seats last started fresh. */
 function fixture(opts: { seats?: string[]; fresh?: string[]; tokenless?: string[] } = {}) {
@@ -31,7 +50,7 @@ function fixture(opts: { seats?: string[]; fresh?: string[]; tokenless?: string[
     sendKeys: vi.fn(async () => ({ ok: true })),
     setSessionOption: vi.fn(async () => ({ ok: true })),
   } as unknown as TmuxAdapter;
-  const h = createTestApp(db, { tmux, wireRuntimeAdapters: true });
+  const h = daemonOn(db, tmux);
   const rig = h.rigRepo.createRig("latest");
   db.prepare("INSERT INTO pods (id, rig_id, label) VALUES ('pod', ?, 'Latest')").run(rig.id);
   const names = opts.seats ?? ["dev.a", "dev.b", "dev.c"];
@@ -199,7 +218,7 @@ describe("a stop while a seat is being started", () => {
     await starting;
     vi.mocked(f.tmuxAdapter.createSession).mockImplementation(create);
     // The next daemon: new objects on the same database, none of the old one's leases.
-    const next = createTestApp(f.db, { tmux: f.tmuxAdapter, wireRuntimeAdapters: true });
+    const next = daemonOn(f.db, f.tmuxAdapter);
     const post = async (path: string, body: unknown) => {
       const response = await next.app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       return { status: response.status, body: await response.json() as Body };
@@ -224,7 +243,7 @@ describe("a stop while a seat is being started", () => {
   });
 
   /** The computer stops while dev.b's agent is starting: its new session is registered, but has no conversation id. */
-  async function cutOffRegistered(startup: "pending" | "failed" = "pending") {
+  async function cutOffRegistered(failedAt?: StartupFailureStage | "unrecorded", status: "failed" | "attention_required" = "failed") {
     const f = fixture();
     await f.down();
     f.run("dev.a", conversationOf(0));
@@ -244,11 +263,14 @@ describe("a stop while a seat is being started", () => {
     const nodeId = f.seats["dev.b"]!.node.id;
     const empty = f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === nodeId).sort((a, b) => a.id < b.id ? -1 : 1).at(-1)!;
     expect(empty).toMatchObject({ status: "running", resumeToken: null });
-    // What a step that fails before the agent's launch leaves behind.
-    if (startup === "failed") f.sessionRegistry.updateStartupStatus(empty.id, "failed");
+    // What a failed startup step leaves behind.
+    if (failedAt) {
+      f.sessionRegistry.updateStartupStatus(empty.id, status);
+      f.eventBus.emit({ type: "node.startup_failed", rigId: f.rig.id, nodeId, sessionId: empty.id, error: "no", ...(failedAt === "unrecorded" ? {} : { stage: failedAt }) });
+    }
     f.lose("dev.a", "dev.b");
     f.sent.length = 0;
-    const next = createTestApp(f.db, { tmux: f.tmuxAdapter, wireRuntimeAdapters: true });
+    const next = daemonOn(f.db, f.tmuxAdapter);
     const post = async (path: string, body: unknown) => {
       const response = await next.app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       return { status: response.status, body: await response.json() as Body };
@@ -256,16 +278,47 @@ describe("a stop while a seat is being started", () => {
     return { ...f, post, nodeId };
   }
 
-  it.each([["pending", false], ["pending", true], ["failed", false]] as const)(
-    "rig up resumes the latest conversation when the new session was registered without an id (%s, rig down first: %s)", async (startup, down) => {
-      const f = await cutOffRegistered(startup);
+  it.each([[undefined, "failed", false], [undefined, "failed", true], ["projection", "failed", false], ["harness_not_started", "attention_required", false]] as const)(
+    "rig up resumes the latest conversation when no agent had started in the new session (%s, %s, rig down first: %s)", async (failedAt, status, down) => {
+      const f = await cutOffRegistered(failedAt, status);
       if (down) expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);
       const plan = await f.post("/api/up", { sourceRef: f.rig.name, plan: true });
       const result = await f.post("/api/up", { sourceRef: f.rig.name });
       expect(result.status, JSON.stringify(result.body)).toBe(200);
       expect(f.resumed()).toEqual([conversationOf(0), conversationOf(2), NEWER].sort());
       expect(f.seatOf(plan, "dev.b").intendedAction).toBe("resume-original");
+      const resumedRow = f.sessionRegistry.getSessionsForRig(f.rig.id).find(s => s.nodeId === f.nodeId && s.resumeToken === NEWER)!;
+      const said = result.body.warnings?.filter(text => text.startsWith("dev.b: this seat's last start didn't finish"));
+      expect(said).toHaveLength(1);
+      expect(said![0]).toContain(`(session ${resumedRow.id}, from ${resumedRow.createdAt})`);
+      expect(said![0]).toContain("Nothing was deleted: the newer one can still be opened by hand.");
+      expect(result.body.warnings?.join(" ")).not.toContain("dev.b: the selected snapshot predates");
     });
+
+  // An agent may have been in the pane, whatever its state reads: it can have moved to a conversation nobody recorded.
+  it.each([["harness_launch", "failed"], ["harness_launch", "attention_required"], ["readiness_check", "failed"], ["identity_verification", "attention_required"], ["unrecorded", "attention_required"]] as const)(
+    "waits for a decision when an agent may have started in the new session (%s, %s)", async (failedAt, status) => {
+      const f = await cutOffRegistered(failedAt, status);
+      const plan = f.seatOf(await f.post("/api/up", { sourceRef: f.rig.name, plan: true }), "dev.b");
+      const held = f.seatOf(await f.post("/api/up", { sourceRef: f.rig.name }), "dev.b");
+      expect(plan.intendedAction).toBe("awaiting-decision");
+      expect(held.status).toBe("awaiting-decision");
+      expect(f.resumed()).toEqual([conversationOf(0), conversationOf(2)]);
+      f.sent.length = 0;
+      await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
+      expect(f.resumed()).toEqual([]);
+    });
+
+  it("waits for a decision when a new daemon found the seat's terminal still there after its start was cut off", async () => {
+    const f = await cutOffRegistered();
+    // The daemon stopped alone: the terminal lived on, with whatever ran in it, until the computer stopped later.
+    const row = f.sessionRegistry.getSessionsForRig(f.rig.id).filter(s => s.nodeId === f.nodeId).sort((a, b) => a.id < b.id ? -1 : 1).at(-1)!;
+    f.sessionRegistry.updateStatus(row.id, "running");
+    expect(f.startupOrchestrator.markInterruptedStartups()).toEqual([f.seats["dev.b"]!.name]);
+    f.sessionRegistry.markDetached(row.id);
+    expect(f.seatOf(await f.post("/api/up", { sourceRef: f.rig.name }), "dev.b").status).toBe("awaiting-decision");
+    expect(f.resumed()).toEqual([conversationOf(0), conversationOf(2)]);
+  });
 
   it.each([false, true])("rig launch resumes it too (after a periodic snapshot: %s)", async (periodic) => {
     const f = await cutOffRegistered();
@@ -277,7 +330,7 @@ describe("a stop while a seat is being started", () => {
   it.each([false, true])("queued work that wakes the seat stops for a decision and names the way back (after a periodic snapshot: %s)", async (periodic) => {
     const f = await cutOffRegistered();
     if (periodic) f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
-    const next = createTestApp(f.db, { tmux: f.tmuxAdapter, wireRuntimeAdapters: true });
+    const next = daemonOn(f.db, f.tmuxAdapter);
     // As cold start launches the seat.
     const result = await next.restoreOrchestrator.launchSingleNode(f.rig.id, "dev.b", { requireCurrentOccupant: true });
     expect(result.launched?.[0]).toMatchObject({ status: "awaiting-decision", resumeCommand: RESUME_B, error: expect.stringContaining(RESUME_B) });
@@ -299,7 +352,7 @@ describe("a stop while a seat is being started", () => {
     await (second === "undone" ? relaunch : starting);
     vi.mocked(f.tmuxAdapter.createSession).mockImplementation(create);
     f.sent.length = 0;
-    const next = createTestApp(f.db, { tmux: f.tmuxAdapter, wireRuntimeAdapters: true });
+    const next = daemonOn(f.db, f.tmuxAdapter);
     const launch = () => next.app.request(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seats: ["dev.b"] }) });
     if (corrected) {
       // `rig seat set-resume-token` writes on the seat's newest session, the empty one.
@@ -339,6 +392,7 @@ describe("a stop while a seat is being started", () => {
     f.db.prepare("INSERT INTO events(rig_id,node_id,type,payload) VALUES (?,?,'restore.seat_cleared',?)").run(f.rig.id, node.id,
       JSON.stringify({ type: "restore.seat_cleared", rigId: f.rig.id, nodeId: node.id, sessionId: older.id, resuming: true, newestSessionId: latest.id }));
     const empty = f.sessionRegistry.registerSession(node.id, name);
+    f.eventBus.emit({ type: "node.startup_pending", rigId: f.rig.id, nodeId: node.id });
     f.sessionRegistry.markDetached(empty.id);
     await (command === "rig up" ? f.up() : f.launch("dev.b"));
     expect(f.resumed()).toEqual(command === "rig up" ? [conversationOf(0), conversationOf(2), NEWER].sort() : [NEWER]);

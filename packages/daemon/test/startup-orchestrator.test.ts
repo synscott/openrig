@@ -175,24 +175,6 @@ describe("StartupOrchestrator", () => {
     };
   }
 
-  describe("a resume that fails before its agent starts", () => {
-    const resumeOf = (seed: ReturnType<typeof seedSession>) =>
-      (({ resumeToken, resumeType }) => ({ resumeToken: resumeToken ?? null, resumeType: resumeType ?? null }))(sessionRegistry.getSessionsForRig(seed.rigId).at(-1)!);
-    const asked = { resumeToken: "conversation-1", resumeType: "claude_id" };
-
-    it.each([
-      ["the launch is refused", async () => ({ ok: false as const, error: "the shell never took the command" }), asked],
-      ["the launch throws", async () => { throw new Error("tmux is gone"); }, asked],
-      ["the conversation doesn't exist", async () => ({ ok: false as const, error: "no such conversation", missingConversation: true }), { resumeToken: null, resumeType: null }],
-    ] as const)("%s: the session keeps the conversation id only when that conversation can still exist", async (_case, launchHarness, kept) => {
-      const seed = seedSession();
-      const adapter = mockAdapter({ launchHarness: launchHarness as RuntimeAdapter["launchHarness"] });
-      const result = await createOrchestrator().startNode(makeInput(seed, { adapter, ...asked, isRestore: true, allowFreshFallback: false }));
-      expect(result.ok).toBe(false);
-      expect(resumeOf(seed)).toEqual(kept);
-    });
-  });
-
   it.each(["ready", "marker-scrolled-out", "marker-unavailable", "process-only", "different-id", "rejected", "earlier-rejection", "generation-changed"] as const)(
     "records what a later Claude start proves about a zero-turn fork (%s)", async outcome => {
       const earlier = seedSession();

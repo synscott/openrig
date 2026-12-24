@@ -1108,12 +1108,10 @@ export class StartupOrchestrator {
               undefined, false, undefined, false, "harness_launch", true, launchResult.probe);
           }
           errors.push(`Harness launch failed: ${launchResult.error}`);
-          if (!launchResult.missingConversation) this.keepResumeIdentity(input, launchResumeToken);
           return this.fail(input, "failed", errors, undefined, false, launchResult.recovery, launchResult.missingConversation === true, "harness_launch", true, launchResult.probe);
         }
       } catch (err) {
         errors.push(`Harness launch error: ${(err as Error).message}`);
-        this.keepResumeIdentity(input, continuityOutcome === "resumed" ? input.resumeToken : undefined);
         return this.fail(input, "failed", errors, undefined, false, undefined, false, "harness_launch", true);
       }
     }
@@ -1580,13 +1578,6 @@ export class StartupOrchestrator {
 
   private safeReadFile(path: string): string {
     try { return this.readFile(path); } catch { return ""; }
-  }
-
-  /** A resume that failed before its agent reported anything leaves the session without an id. Record the one it was asked
-   *  for, unverified, so the next launch still knows the conversation. An id already recorded stands. */
-  private keepResumeIdentity(input: StartupInput, token: string | undefined): void {
-    if (!token?.trim() || !input.resumeType?.trim()) return;
-    try { this.sessionRegistry.recordResumeAttempt(input.sessionId, input.resumeType, token); } catch { /* best-effort */ }
   }
 
   private fail(
