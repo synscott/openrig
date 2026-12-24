@@ -8,6 +8,7 @@ import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 import { restoredUsageLimitEvidence } from "../src/routes/activity.js";
 import { CODEX_ACTIVITY_RUNG_INVENTORY } from "../src/domain/activity-taxonomy.js";
 import { clearRecordedBanner, detectCodexLimitBanner, observeCodexLimitBanner } from "../src/domain/provider/codex-limit-banner.js";
+import { codexResetAt } from "../src/domain/provider/codex-limit-reset.js";
 
 // A Codex seat's usage limit ends at the reset its banner states, though an idle seat keeps the banner on screen.
 // Times are built in the host's local time, as Codex prints them, so the tests hold in any time zone.
@@ -74,6 +75,27 @@ describe("a Codex usage limit's stated reset", () => {
     f.sweep(local(23, 2, 12), pane(text));
     expect(f.roster()).toBe(reset.toISOString());
     expect(f.reason()).toBe("usage_limit");
+  });
+
+  it("reads a time in the hour that the clock shows twice as the later one, and holds the limit until then", () => {
+    const zone = process.env.TZ;
+    cleanups.push(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+    process.env.TZ = "America/New_York";
+    // The clock goes back from 2:00 to 1:00 on November 1st, 2026, at 06:00 UTC.
+    const at = (utc: string) => new Date(`2026-11-01T${utc}:00.000Z`);
+    expect([at("05:10").getHours(), at("06:10").getHours()]).toEqual([1, 1]);
+    const f = fixture(at("06:10"));
+    for (const utc of ["06:10", "06:12", "06:45"]) {
+      f.sweep(at(utc), pane("1:45 AM"));
+      expect(f.roster()).toBe(at("06:45").toISOString());
+    }
+    f.sweep(at("06:46"), pane("1:45 AM"));
+    expect(f.roster()).toBeUndefined();
+
+    for (const [text, utc] of [["12:59 AM", "04:59"], ["1:00 AM", "06:00"], ["1:59 AM", "06:59"], ["2:00 AM", "07:00"]]) {
+      expect(codexResetAt(text!, at("04:00"))).toBe(at(utc!).toISOString());
+    }
+    expect(codexResetAt("2:30 AM", new Date("2026-03-08T12:00:00Z"))).toBe("2026-03-08T07:30:00.000Z");
   });
 
   it("ends the limit once the stated minute is over, and keeps it ended past midnight and a restart", async () => {
