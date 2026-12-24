@@ -77,13 +77,21 @@ describe("asking to be woken when handed-out work is finished", () => {
   });
 
   it("keeps the created work and says so when the waiting row is refused or its answer is lost", async () => {
-    for (const second of [{ status: 409, data: { error: "blocker_not_found", message: "no such qitem here" } }, new Error("socket hang up")]) {
+    for (const second of [{ status: 409, data: { error: "blocker_not_found", message: "no such qitem here" } }, { status: 503, data: { message: "busy" } }, new Error("socket hang up")]) {
       sent = []; errors = [];
       await run(create("--wake-me"), [{ status: 201, data: row() }, second]);
       expect(errors.join("\n")).toContain(`${WORK} is saved, but no wake is confirmed for it`);
-      expect(errors.join("\n")).toContain(`rig queue wake-me ${WORK}`);
+      // Asking again can't help for a row that isn't on this machine.
+      expect(errors.join("\n").includes(`rig queue wake-me ${WORK}`)).toBe(!("status" in second && second.status === 409));
       expect(process.exitCode).toBeUndefined();
     }
+  });
+
+  it.each([["leaves network work to the waiting task the daemon made", { continuationQitemId: "qitem-20261224010303-cccccccccccccccc" }, 1],
+    ["waits on the local request when the daemon made none", {}, 2]] as const)("%s", async (_case, over, requests) => {
+    await run(create("--wake-me"), [{ status: 201, data: { network: {}, state: "sent", localQitemId: WORK, message: "sent", ...over } }, { status: 201, data: row({ state: "blocked" }) }]);
+    expect(sent).toHaveLength(requests);
+    if (requests === 2) expect(sent[1]!.body).toMatchObject({ destinationSession: ME, blockedOn: WORK });
   });
 
   it("refuses --wake-me before anything is sent when there's no seat to wake", async () => {
@@ -111,6 +119,21 @@ describe("asking to be woken when handed-out work is finished", () => {
     await run(["wake-me", WORK, "--json"], [{ status: 201, data: waiting(first) }]);
     expect(sent[0]!.body).toEqual(first);
     expect(JSON.parse(logs.at(-1)!)).toMatchObject({ qitemId: WORK, arranged: true, waitingRow: first.qitemId });
+  });
+
+  it("wake-me on handed-on work points to the row it went on in", async () => {
+    await run(["wake-me", WORK], [{ status: 409, data: { error: "blocker_not_live", blockerState: "handed-off", message: "is 'handed-off'" } }]);
+    expect(logs.join("\n")).toContain("was handed on");
+    expect(logs.join("\n")).toContain("successors");
+    expect(logs.join("\n")).not.toContain("already ended");
+  });
+
+  it.each(["pending", "in-progress", "done"])("wake-me repeated once its waiting row is %s says so, and not to ask again", async (state) => {
+    await run(["wake-me", WORK], [{ status: 201, data: row({ state }) }]);
+    expect(logs.join("\n")).toContain(`is ${state}, so it had its wake or was taken up`);
+    expect(logs.join("\n")).toContain(`rig queue block <your row> --on ${WORK}`);
+    expect(logs.join("\n")).not.toContain("repeating it is safe");
+    expect(process.exitCode).toBe(1);
   });
 
   it("wake-me on finished work says so and how to read it", async () => {

@@ -1393,6 +1393,14 @@ describe("S03 R25 — a park records its wake on the append-only transition", ()
     expect(sent.find((call) => call.session === "asker@rig")!.text).toContain(`rig queue show ${created.qitemId} --full --json`);
   });
 
+  it("tells the asker the work was handed on when its row is closed with handoff-and-complete", async () => {
+    const work = await repo.create({ sourceSession: "asker@rig", destinationSession: "gate@rig", body: "review it", nudge: false });
+    await repo.create({ sourceSession: "asker@rig", destinationSession: "asker@rig", body: "wait", blockedOn: work.qitemId, nudge: false });
+    await repo.handoffAndComplete({ qitemId: work.qitemId, fromSession: "gate@rig", toSession: "worker-2@rig", nudge: false });
+    await vi.waitFor(() => expect(sent.filter((call) => call.session === "asker@rig")).toHaveLength(1));
+    expect(sent.find((call) => call.session === "asker@rig")!.text).toContain(`It ended as done, handed on. Read it: rig queue show ${work.qitemId}`);
+  });
+
   it("auto-unpark publishes the dependent event and records the real post-commit delivery outcome", async () => {
     const blocker = await item("gate@rig");
     const row = await item();

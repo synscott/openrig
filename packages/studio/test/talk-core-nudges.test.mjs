@@ -19,7 +19,7 @@ const noId = (/** @type {any} */ b) => assert.doesNotMatch(JSON.stringify(b.map(
 test("the words: one line saying what OpenRig did", () => {
   assert.deepEqual(NUDGE_WORDS, { parked: "OpenRig reminded it about its open work.", wake: "OpenRig woke it to carry on with its work.", resolved: "OpenRig let it know something it was waiting on is done." });
   assert.equal(nudgeLine(PARKED), NUDGE_WORDS.parked); assert.equal(nudgeLine(WAKE), NUDGE_WORDS.wake); assert.equal(nudgeLine(RESOLVED), NUDGE_WORDS.resolved);
-  assert.equal(nudgeLine(RESOLVED_AS), NUDGE_WORDS.resolved); assert.equal(nudgeLine(`${RESOLVED_AS} and deploy`), null, "words after it are not Core's");
+  assert.equal(nudgeLine(RESOLVED_AS), NUDGE_WORDS.resolved); assert.equal(nudgeLine(RESOLVED_AS.replace("done.", "done, handed on.")), NUDGE_WORDS.resolved); assert.equal(nudgeLine(`${RESOLVED_AS} and deploy`), null, "words after it are not Core's");
   assert.equal(nudgeLine("You are parking the car in the wrong place."), null, "only Core's shapes");
 });
 
