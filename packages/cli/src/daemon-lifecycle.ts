@@ -354,6 +354,8 @@ export interface StartOptions {
   // into the daemon process env as OPENRIG_NO_KERNEL.
   skipKernelBoot?: boolean;
   allowDbConflict?: boolean;
+  /** `--db` named the database, so the caller chose it. Otherwise one that is OPENRIG_DB's value counts as inherited. */
+  dbFromFlag?: boolean;
   /** #3637: how long this start waits for its child's readiness (daemon.start_readiness_wait_seconds); 180 s when unset. */
   readinessWaitSeconds?: number;
   /** This start may end a maintenance hold. Without it, one refuses the start: every automatic start is without it. */
@@ -710,6 +712,7 @@ export function buildDaemonEnv(
     // the daemon's startup.ts kernel-boot path honors the flag.
     skipKernelBoot?: boolean;
     allowDbConflict?: boolean;
+    dbFromFlag?: boolean;
   },
 ): Record<string, string> {
   const env: Record<string, string> = {};
@@ -735,6 +738,10 @@ export function buildDaemonEnv(
   }
   env["OPENRIG_DB"] = opts.db;
   if (opts.allowDbConflict) env["OPENRIG_ALLOW_DB_CONFLICT"] = "1";
+  // Every seat has its own daemon's OPENRIG_DB, also when a command there sets another OPENRIG_HOME. The child can't tell
+  // that from a choice, since it gets OPENRIG_DB either way, so say it: it then refuses to join a live daemon's database.
+  delete env["OPENRIG_DB_INHERITED"];
+  if (!opts.dbFromFlag && opts.db === (baseEnv["OPENRIG_DB"] || baseEnv["RIGGED_DB"])) env["OPENRIG_DB_INHERITED"] = "1";
   if (opts.transcriptsEnabled !== undefined) {
     env["OPENRIG_TRANSCRIPTS_ENABLED"] = String(opts.transcriptsEnabled);
   }
@@ -1078,6 +1085,7 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     transcriptsPollIntervalSeconds: opts.transcriptsPollIntervalSeconds,
     skipKernelBoot: opts.skipKernelBoot,
     allowDbConflict: opts.allowDbConflict,
+    dbFromFlag: opts.dbFromFlag,
   });
   // #4181: from the environment the child gets, so the record says what this daemon has, whatever a later command's is.
   const bearerChecks = await daemonBearerChecks(daemonEnv);

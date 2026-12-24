@@ -329,6 +329,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             // check in startup.ts honors the flag.
             skipKernelBoot: skipKernel,
             allowDbConflict: opts.allowDbConflict,
+            dbFromFlag: opts.db !== undefined,
             readinessWaitSeconds: config.daemon.startReadinessWaitSeconds,
             // A person's start ends a hold. A seat has to say so: any seat may run this only because its command failed.
             endsHold: opts.endMaintenance === true || callingSeat() === undefined,

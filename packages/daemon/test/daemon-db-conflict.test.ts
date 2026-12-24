@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { daemonDatabaseWarnings } from "../src/daemon-db-path.js";
 import { createDaemon } from "../src/startup.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
@@ -144,3 +145,28 @@ it.each([["no output", ""], ["exit status 1", { error: Object.assign(new Error("
     expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining("Couldn't verify"));
     expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining("Another live daemon"));
   });
+
+describe("a start that only inherited the database from its shell", () => {
+  beforeEach(() => { vi.stubEnv("OPENRIG_DB", dbPath); vi.stubEnv("OPENRIG_DB_INHERITED", "1"); });
+
+  it("stops before opening another home's database that a live daemon uses, with the default setting", async () => {
+    await expect(createDaemon({ dbPath })).rejects.toThrow(/OPENRIG_DB_CONFLICT:.*OPENRIG_DB.*--db.*--allow-db-conflict/s);
+    expect(openDb).not.toHaveBeenCalled();
+    expect(process.env.OPENRIG_DB_INHERITED).toBeUndefined();
+  });
+
+  it("goes on with the one-start go-ahead", async () => {
+    vi.stubEnv("OPENRIG_ALLOW_DB_CONFLICT", "1");
+    await expect(createDaemon({ dbPath })).rejects.toThrow("fixture reached database open");
+  });
+
+  it("goes on when no live daemon is confirmed on it", async () => {
+    holders.mockReturnValue("");
+    await expect(createDaemon({ dbPath })).rejects.toThrow("fixture reached database open");
+  });
+
+  it("only warns about this home's own database", async () => {
+    const warnings = await daemonDatabaseWarnings(dbPath, root, "OPENRIG_DB", { conflictPolicy: "warn", allowConflict: false, inherited: true });
+    expect(warnings).toEqual([expect.stringContaining("Another live daemon")]);
+  });
+});
