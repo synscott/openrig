@@ -606,7 +606,9 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       broken = (req) => new URL(req.url).pathname === "/healthz" ? new Response("{}", { status: 500 }) : undefined;
-      expect((await post((await listen()).url, { Authorization: `Bearer ${KEY}` })).status).toBe(503);
+      const refused = await post((await listen()).url, { Authorization: `Bearer ${KEY}` });
+      expect(refused.status).toBe(503);
+      expect(await refused.text()).not.toContain("self id");
       expect(logged.mock.calls.flat().join("\n")).toContain("the daemon's self id lookup answered HTTP 500");
       expect(logged.mock.calls.flat().join("\n")).not.toContain("reports no self id");
     } finally {

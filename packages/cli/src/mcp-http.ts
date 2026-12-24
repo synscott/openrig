@@ -665,16 +665,17 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
   let instance: string | undefined;
   const instanceId = async (signal?: AbortSignal): Promise<string | Refusal> => {
     if (instance) return instance;
-    // Unknown is refused, and asked again on the next request.
+    // Unknown is refused, and asked again on the next request. Another request may have learned it meanwhile.
+    const unread = (why: string) => instance ?? unavailable(why);
     try {
       const res = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/healthz`, { signal: signal ?? lookupLimit() });
-      if (!res.ok) return unavailable(`the daemon's self id lookup answered HTTP ${res.status}`);
+      if (!res.ok) return unread(`the daemon's self id lookup answered HTTP ${res.status}`);
       const self = ((await res.json()) as { selfHostId?: unknown }).selfHostId;
       if (typeof self === "string" && INSTANCE_ID.test(self)) return instance = self;
     } catch (err) {
-      return unavailable(`the daemon's self id lookup failed: ${(err as Error).message}`);
+      return unread(`the daemon's self id lookup failed: ${(err as Error).message}`);
     }
-    return unavailable("this daemon reports no self id, so a credential can't be checked against this instance");
+    return unread("this daemon reports no self id, so a credential can't be checked against this instance");
   };
   // A 401 names the realm. With OAuth discovery it also points at the metadata, and says invalid_token when a bearer
   // credential was presented and refused (RFC 6750 §3); a request with none gets no error.
