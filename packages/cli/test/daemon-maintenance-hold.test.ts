@@ -122,6 +122,14 @@ it("a stop for maintenance that couldn't stop the daemon leaves no hold", async 
   expect(deps.spawn).toHaveBeenCalledOnce();
 });
 
+it("a repeated stop for maintenance that fails keeps the first one's hold", async () => {
+  await rig(["daemon", "stop", "--maintenance"], { seat: "operator-agent@kernel" });
+  vi.mocked(deps.fetch).mockRejectedValueOnce(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }));
+  expect(await rig(["daemon", "stop", "--maintenance"], { seat: SEAT })).toMatch(/cannot stop safely.*The maintenance hold stays/s);
+  expect(await rig(["up", "some-rig"], { seat: SEAT })).toContain("by operator-agent@kernel");
+  expect(deps.spawn).not.toHaveBeenCalled();
+});
+
 it("an ordinary stop ends a hold that a daemon started without ending", async () => {
   await rig(["daemon", "stop", "--maintenance"]);
   running = true; // an older build started it
