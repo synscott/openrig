@@ -3763,6 +3763,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const target = await itemWriteTarget(named, host);
       if ("content" in target) return target;
       const askedId = qitemId;
+      // The receiving daemon finds this sender's item in the handoff itself; an older one ignores the sender, so its item is looked up first.
       try {
         const own = await ownItemId(target, qitemId);
         if (typeof own !== "string") return own;
@@ -3771,7 +3772,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         return caught(err);
       }
       try {
-        const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
+        const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff${senderQuery(target)}`, {
           // The new item keeps the work's return route, so a conversation's key is no caller's to give it.
           toSession: to, body, transitionNote: note, summary, tags: callerTags(tags, !!access?.external), priority, evidenceRef,
         });
