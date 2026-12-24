@@ -825,8 +825,10 @@ describe("current draft-aware delivery through the real transport", () => {
       f.bodies.a === first || f.bodies.a === second ? readable ? frame("[Pasted text #1 +1 line]") : redrawing() : frame(f.bodies.a ?? ""));
     expect(await f.send("stranded-paste", first, { verify: false })).toMatchObject({ sent: true, reason: "draft_input_unknown" });
     f.bodies.a = ""; // cleared
-    // This one asks for no automatic resubmit, so its paste stays for a person.
-    expect(await f.send("now-or-never", second, { verify: false, deliverNowOrNotAtAll: true })).toMatchObject({ ok: false });
+    // This one's paste asks for no automatic resubmit, as a send bound to one conversation does, so it stays for a person.
+    const sendText = f.tmux.sendText.bind(f.tmux);
+    vi.spyOn(f.tmux, "sendText").mockImplementationOnce((session, text, before, options) => sendText(session, text, before, { ...options, noAutomaticResubmit: true }));
+    expect(await f.send("no-resubmit", second, { verify: false })).toMatchObject({ sent: true, reason: "draft_input_unknown" });
     expect(f.bodies.a).toBe(second);
     readable = true;
     expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ sent: false, reason: "draft_input_busy" });
@@ -3688,7 +3690,8 @@ describe("draft-held order across routes and refusals", () => {
     // Past the quiet window, the next offer meets A's own paste refusal, which withdraws A; the same pass goes on to B.
     f.hooks.clients = () => `0|${nowSec() - 10}\n`;
     for (let i = 0; i < 4; i++) { clock += 4_500; await sweep(); }
-    expect(f.outbox.getById(idB)!.deliveryState).toBe("delivered");
+    // B went in once. This fixture's screen shows no Codex input box after Enter, so nothing confirms it: uncertain.
+    expect(f.outbox.getById(idB)!.deliveryState).toBe("indeterminate");
     expect(f.submissions.filter(s => s.includes("plain follow-up"))).toHaveLength(1);
     expect(f.outbox.getById(idA)!.deliveryState).toBe("retained"); expect(eligible(idA)).toBe(false);
     expect(f.submissions.some(s => s.includes("tab"))).toBe(false);

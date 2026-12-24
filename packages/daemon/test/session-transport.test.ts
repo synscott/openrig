@@ -1612,7 +1612,8 @@ describe("SessionTransport", () => {
     expect(result.attempts).toBe(2);
     expect(result.activity?.state).toBe("idle");
     expect(sendTextSpy).toHaveBeenCalledWith("dev-impl@my-rig", "hello");
-    expect(callOrder).toEqual(["capture", "capture", "sendText", "sendKeys"]);
+    // The last read, just before Enter, looks for a prompt that opened since the paste.
+    expect(callOrder).toEqual(["capture", "capture", "sendText", "capture", "sendKeys"]);
   });
 
   it("send with wait-for-idle waits through current Claude thinking evidence and sends after idle", async () => {
@@ -1666,7 +1667,8 @@ describe("SessionTransport", () => {
     expect(result.attempts).toBe(2);
     expect(result.activity?.state).toBe("idle");
     expect(sendTextSpy).toHaveBeenCalledWith("dev-impl@my-rig", "hello");
-    expect(callOrder).toEqual(["capture", "capture", "sendText", "sendKeys"]);
+    // The last read, just before Enter, looks for a prompt that opened since the paste.
+    expect(callOrder).toEqual(["capture", "capture", "sendText", "capture", "sendKeys"]);
   });
 
   it.each([0, 5])("send with wait-for-idle times out on running activity without sending text (capture cost %ims)", async (captureCostMs) => {
@@ -2239,7 +2241,7 @@ describe("SessionTransport", () => {
 
     expect(result.ok).toBe(true);
     expect(result.warning).toContain("target pane appears mid-task");
-    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture).toHaveBeenCalledTimes(2); // before the paste, and just before Enter
     expect(sendTextSpy).toHaveBeenCalledTimes(1);
   });
 
