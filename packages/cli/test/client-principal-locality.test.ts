@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DaemonClient } from "../src/client.js";
+import { DaemonClient, requestMayHaveArrived } from "../src/client.js";
 
 const PRINCIPAL = { source: "file" as const, id: "alice" };
 const BASE = "http://127.0.0.1:7999";
@@ -63,5 +63,75 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
     ]) {
       expect(headers["X-OpenRig-Principal"]).toBeUndefined();
     }
+  });
+
+  describe("while the daemon is slow to say which one it is", () => {
+    /** The daemon's /healthz answer, which a test may hold or change, and the headers of every other request. */
+    let healthz: () => Response | Promise<Response>;
+    let sent: Array<{ method: string; headers: Record<string, string> }>;
+    let client: DaemonClient;
+    const answer = (selfHostId?: string) => Response.json({ ok: true, ...(selfHostId ? { selfHostId } : {}) });
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.stubEnv("OPENRIG_URL", "");
+      sent = [];
+      client = new DaemonClient(BASE, { sessionName: "alice@team", principal: PRINCIPAL, fetchImpl: (async (url: string | URL, init?: RequestInit) => {
+        if (String(url).endsWith("/healthz")) return healthz();
+        sent.push({ method: init?.method ?? "GET", headers: { ...(init?.headers as Record<string, string>) } });
+        return Response.json({});
+      }) as typeof fetch });
+      client.originSelfHostId = "this-host";
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each([["no direct endpoint", ""], ["a direct endpoint", BASE]])("a write waits for an answer that takes 1.6 s, and keeps its grant (%s)", async (_name, url) => {
+      vi.stubEnv("OPENRIG_URL", url);
+      healthz = () => new Promise((resolve) => setTimeout(() => resolve(answer("this-host")), 1_600));
+      const write = client.post("/api/queue/create", {});
+      await vi.advanceTimersByTimeAsync(1_600);
+      await write;
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([JSON.stringify(PRINCIPAL)]);
+    });
+
+    it("a write the daemon never confirms is refused after 5 s, unsent, and the next one asks again", async () => {
+      healthz = () => new Promise<Response>(() => {});
+      const refused = client.post("/api/queue/create", {}).then(() => null, (err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const err = await refused;
+      expect(String(err)).toContain("Nothing was sent");
+      expect(requestMayHaveArrived(err)).toBe(false);
+      expect(sent).toEqual([]);
+
+      healthz = () => answer("this-host");
+      await client.post("/api/queue/create", {});
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([JSON.stringify(PRINCIPAL)]);
+    });
+
+    it("a read goes ahead without the grant, and the write after it still asks", async () => {
+      healthz = () => new Response(null, { status: 503 });
+      await client.get("/api/queue/list");
+      healthz = () => answer("this-host");
+      await client.post("/api/queue/create", {});
+      expect(sent.map(({ method, headers }) => [method, headers["X-OpenRig-Principal"]])).toEqual([["GET", undefined], ["POST", JSON.stringify(PRINCIPAL)]]);
+    });
+
+    it.each(["other-host", undefined])("a write to a daemon that answers as another one (%s) goes ahead without the grant, asked once", async (id) => {
+      let asked = 0;
+      healthz = () => { asked++; return answer(id); };
+      await client.post("/api/queue/create", {});
+      await client.post("/api/queue/create", {});
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([undefined, undefined]);
+      expect(asked).toBe(1);
+    });
+
+    it("a caller that gives up ends the wait", async () => {
+      healthz = () => new Promise<Response>(() => {});
+      const caller = new AbortController();
+      const write = client.post("/api/queue/create", {}, { signal: caller.signal }).then(() => null, (err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(100);
+      caller.abort();
+      expect(await write).toBeInstanceOf(Error);
+      expect(sent).toEqual([]);
+    });
   });
 });

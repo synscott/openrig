@@ -26,7 +26,7 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 });
 
 interface Seen { method: string; path: string; query?: string; headers: http.IncomingHttpHeaders; body: unknown }
-type Answer = (req: Seen) => { status: number; data: unknown };
+type Answer = (req: Seen) => { status: number; data: unknown; afterMs?: number };
 
 async function serve(answer: Answer): Promise<{ url: string; seen: Seen[]; close: () => Promise<void> }> {
   const seen: Seen[] = [];
@@ -38,9 +38,9 @@ async function serve(answer: Answer): Promise<{ url: string; seen: Seen[]; close
       const [path, query] = (req.url ?? "").split("?");
       const entry: Seen = { method: req.method ?? "", path: path ?? "", query: query ? `?${query}` : "", headers: req.headers, body: raw ? JSON.parse(raw) : undefined };
       seen.push(entry);
-      const { status, data } = answer(entry);
-      res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(data));
+      const { status, data, afterMs } = answer(entry);
+      const send = () => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
+      if (afterMs) setTimeout(send, afterMs); else send();
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -324,25 +324,46 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(err.join("\n")).toContain("Note: the write went to qitem-moved-2.");
   });
 
-  // Maintainer review 7331158220, item 2: a host id that can't be read (a busy daemon's status read failing or timing
-  // out) is treated as a missing one, and the remote decides on the items it has.
-  it("update --host when this CLI can't read the selected daemon's host id: sent with senderUnknown, and the row is written", async () => {
+  // Without the sender's name the remote writes the row under the id, which can be another sender's item.
+  it.each([
+    ["update", ["--state", "done", "--closure-reason", "no-follow-on"]],
+    ["block", ["--on", "external:ci"]],
+  ])("%s --host when the selected daemon's host id can't be read: refused, and the remote is asked for nothing", async (verb, flags) => {
+    local.close();
+    local = await serve(() => ({ status: 503, data: { error: "busy" } }));
+    localPort = Number(new URL(local.url).port);
+    await run(verb, "qitem-remote-1", "--host", "devbox", ...flags, "--json");
+    expect(process.exitCode).toBe(1);
+    const printed = JSON.parse(out.join("\n"));
+    expect(printed.error).toBe("sender_host_unconfirmed");
+    expect(printed.message).toContain("Nothing was sent");
+    expect(remote.seen).toEqual([]);
+  });
+
+  it("update --host waits for a selected daemon that takes 1.5 s to give its host id, and names it", async () => {
+    local.close();
+    local = await serve(() => ({ status: 200, data: { healthy: true, selfHostId: "vm-a" }, afterMs: 1_500 }));
+    localPort = Number(new URL(local.url).port);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(process.exitCode).not.toBe(1);
+    expect(remoteQueueCalls().find((entry) => entry.method === "POST")!.query).toBe("?sender=vm-a");
+  });
+
+  it("show --host when the selected daemon's host id can't be read: still shown, with senderUnknown", async () => {
     local.close();
     local = await serve((req) => req.path === "/healthz"
       ? { status: 503, data: { error: "busy" } }
       : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
     localPort = Number(new URL(local.url).port);
-    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    await run("show", "qitem-remote-1", "--host", "devbox", "--json");
     expect(process.exitCode).not.toBe(1);
-    const call = remoteQueueCalls().find((entry) => entry.method === "POST");
-    expect(call).toMatchObject({ path: "/api/queue/qitem-remote-1/update", query: "?senderUnknown=1" });
-    expect(remoteRow.state).toBe("done");
+    expect(remoteQueueCalls()[0]).toMatchObject({ method: "GET", path: "/api/queue/qitem-remote-1", query: "?senderUnknown=1" });
   });
 
-  it("update --host whose host id can't be read, on an id other items arrived under: the row is written and the others are named", async () => {
+  it("update --host from a daemon with no host id, on an id other items arrived under: the row is written and the others are named", async () => {
     local.close();
     local = await serve((req) => req.path === "/healthz"
-      ? { status: 503, data: { error: "busy" } }
+      ? { status: 200, data: { healthy: true } }
       : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
     localPort = Number(new URL(local.url).port);
     const answer = remoteAnswer;

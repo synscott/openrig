@@ -32,13 +32,13 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 const EDGE_URL = "http://edge.test";
 
 /** A real queue daemon: the queue routes on a migrated database, with this host id while it answers. */
-function daemon(hostId: string, registry: unknown, remoteFetchImpl?: typeof fetch, health: () => number = () => 200) {
+function daemon(hostId: string, registry: unknown, remoteFetchImpl?: typeof fetch, health: () => number | "no host id" = () => 200) {
   const db = new Database(":memory:");
   migrate(db, ALL_MIGRATIONS);
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   const app = new Hono();
-  app.get("/healthz", (c) => health() === 200 ? c.json({ healthy: true, selfHostId: hostId }) : c.json({ error: "busy" }, 503));
+  app.get("/healthz", (c) => health() === "no host id" ? c.json({ healthy: true }) : health() === 200 ? c.json({ healthy: true, selfHostId: hostId }) : c.json({ error: "busy" }, 503));
   app.use("*", async (c, next) => {
     const set = c.set.bind(c) as (k: string, v: unknown) => void;
     set("eventBus", bus);
@@ -75,7 +75,7 @@ function brokenAnswer(status: number): Response {
 describe("a lost create's read-back against a real receiving daemon (#3269)", () => {
   let home: string;
   let edge: ReturnType<typeof daemon>;
-  let forwarderHealth = 200;
+  let forwarderHealth: number | "no host id" = 200;
   let forwarder: ReturnType<typeof daemon>;
   let sentToEdge: Array<Record<string, unknown>>;
   let cliCreates: Array<Record<string, unknown>>;
@@ -167,11 +167,38 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
     expect(text).not.toMatch(/isn't this create/);
     expect(text).toContain("An equal create from this sender is there");
   });
-  // Maintainer review 7331158220, items 2 and 4, through both ends: this CLI can't read its daemon's host id (its status
-  // read fails), and the receiving daemon is real. An ordinary row is written; then an id another item also arrived under
-  // is written on the row under it, and the answer names the other item.
-  it("update --host with an unreadable local host id writes on a real receiver, naming other items under the id", async () => {
+  // The receiver keeps this sender's item under another id, because the id sent is already another sender's item there.
+  // While this CLI's daemon can't say which host it is, an update by that id must change neither.
+  it("update --host while the local daemon can't give its host id changes no other sender's item on a real receiver", async () => {
+    await edge.repo.create({ qitemId: "qitem-taken-1", sourceSession: "x@y@host-other", destinationSession: "worker@rig", body: "another sender's", nudge: false });
+    await edge.repo.create({ qitemId: "qitem-own-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "this sender's", nudge: false });
+    recordPushReceipt(edge.db, "qitem-own-1", "qitem-taken-1", "host-forwarder", "sha256:test");
+    const close = async () => {
+      out.length = 0;
+      process.exitCode = undefined;
+      const program = new Command();
+      program.addCommand(queueCommand(deps()));
+      await program.parseAsync(["node", "rig", "queue", "update", "qitem-taken-1", "--state", "done", "--closure-reason", "no-follow-on", "--host", "edge", "--json"]);
+    };
+    const states = () => ["qitem-taken-1", "qitem-own-1"].map((id) => edge.repo.getById(id)?.state);
+
     forwarderHealth = 503;
+    await close();
+    expect(states()).toEqual(["pending", "pending"]);
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).toContain("sender_host_unconfirmed");
+
+    // The daemon answers again: the same command reaches this sender's own item.
+    forwarderHealth = 200;
+    await close();
+    expect(states()).toEqual(["pending", "done"]);
+  });
+
+  // Maintainer review 7331158220, items 2 and 4, through both ends: this CLI's daemon reports no host id, and the
+  // receiving daemon is real. An ordinary row is written; then an id another item also arrived under
+  // is written on the row under it, and the answer names the other item.
+  it("update --host from a daemon with no host id writes on a real receiver, naming other items under the id", async () => {
+    forwarderHealth = "no host id";
     await edge.repo.create({ qitemId: "qitem-plain-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "plain", nudge: false });
     await edge.repo.create({ qitemId: "qitem-shared-1", sourceSession: "dev@fabrica@host-forwarder", destinationSession: "worker@rig", body: "under the id", nudge: false });
     // Another item sent with qitem-shared-1, from a sender that wasn't known, kept under its own id on the receiver.
