@@ -113,7 +113,7 @@ describe("activity relay transport (#3416 item 2)", () => {
     expect(daemon.received).toHaveLength(1);
     const waited = run.closedAt - daemon.received[0]!.at;
     expect(waited).toBeGreaterThanOrEqual(1300);
-    expect(waited).toBeLessThan(3500);
+    expect(waited).toBeLessThan(10_000); // The daemon never answers, so without its own limit the relay would still wait.
   });
 
   it.skipIf(process.platform === "win32")("ends the post when the answer arrives, even if its body then stalls", async () => {

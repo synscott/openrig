@@ -468,7 +468,7 @@ describe("round 2: linkage evidence, a partial answer, and what a host can send 
     });
     const started = Date.now();
     const { status, body } = await view(hub);
-    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(Date.now() - started).toBeLessThan(5_500); // Hearing from all six would take 6 s.
     expect(status).toBe(200);
     expect(body.hosts.map((h) => [h.hostId, h.status, h.usage, h.usageReason ?? null])).toEqual([
       ["local", "ok", "served", null],

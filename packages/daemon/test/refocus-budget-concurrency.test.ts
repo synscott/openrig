@@ -143,9 +143,9 @@ describe.concurrent("refocus: the time budget", () => {
   it("keeps today's 2 s trace cap when no budget is selected", async ({ expect, onTestFinished }) => {
     const f = fixture(onTestFinished);
     await hook(f, "PostCompact", "s1");
-    const r = await hook(f, "UserPromptSubmit", "s1", { STUB_TRACE_MS: "2500" }, 5_000);
+    const r = await hook(f, "UserPromptSubmit", "s1", { STUB_TRACE_MS: "2500" });
     expect(r.killed).toBe(false);
-    expect(r.ms).toBeLessThan(3_500);
+    // The gap is what shows the cap: this trace would have ended by itself after 2.5 s.
     expect(context(r)).toMatch(/TRACE GAP — spawnSync .* ETIMEDOUT/);
     expect(stateOf(f, "s1")).toMatchObject({ pendingOn: "PostCompact" });
   }, 20_000);

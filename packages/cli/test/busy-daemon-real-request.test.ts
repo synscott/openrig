@@ -94,7 +94,7 @@ describe.skipIf(!fs.existsSync(cliEntry))("a busy but alive daemon gets the real
       expect(r.requests).toEqual(["GET /api/stream/list"]);
       expect(r.exit).toBe(0);
       expect(r.stderr).not.toContain("did not respond");
-    }, 30_000);
+    });
   }
 
   it("a read completes when /healthz is slower than the probe's deadline", async () => {
@@ -102,14 +102,14 @@ describe.skipIf(!fs.existsSync(cliEntry))("a busy but alive daemon gets the real
     const r = await rig(["stream", "list", "--json"]);
     expect(r.requests).toEqual(["GET /api/stream/list"]);
     expect(r.exit).toBe(0);
-  }, 30_000);
+  });
 
   it("a write is made exactly once against a busy daemon", async () => {
     healthz = "unhealthy";
     const r = await rig(["stream", "emit", "--source", "lead@build", "--body", "note", "--json"]);
     expect(r.requests).toEqual(["POST /api/stream/emit"]);
     expect(r.exit).toBe(0);
-  }, 30_000);
+  });
 
   it("a write whose real request times out reports an unknown outcome and is sent once", async () => {
     healthz = "unhealthy";
@@ -120,21 +120,21 @@ describe.skipIf(!fs.existsSync(cliEntry))("a busy but alive daemon gets the real
     expect(r.stderr).toContain("outcome is UNKNOWN");
     expect(r.stderr).toContain("before any retry");
     expect(r.stderr).not.toContain("not running");
-  }, 30_000);
+  });
 
   it("a hand-written precheck (rig context list) also lets the real request run", async () => {
     healthz = "unhealthy";
     const r = await rig(["context", "list", "--json"]);
     expect(r.requests).toEqual(["GET /api/context-packs/library"]);
     expect(r.exit).toBe(0);
-  }, 30_000);
+  });
 
   it("a local queue create reaches a busy daemon once", async () => {
     healthz = "unhealthy";
     const r = await rig(["queue", "create", "--destination", "worker@build", "--body", "b", "--summary", "s", "--json"], { OPENRIG_SESSION_NAME: "lead@build" });
     expect(r.requests).toEqual(["POST /api/queue/create"]);
     expect(r.exit).toBe(0);
-  }, 30_000);
+  });
 
   it("a recorded daemon whose process is alive but whose /healthz fails gets the real request", async () => {
     // No OPENRIG_URL: the CLI reads daemon.json, finds the process alive and the health check failing.
@@ -148,7 +148,7 @@ describe.skipIf(!fs.existsSync(cliEntry))("a busy but alive daemon gets the real
     } finally {
       fs.rmSync(recorded, { recursive: true, force: true });
     }
-  }, 30_000);
+  });
 
   it("a daemon confirmed down keeps today's fast not-running refusal, and nothing is sent", async () => {
     const closed = await new Promise<number>((resolve) => {
@@ -159,5 +159,5 @@ describe.skipIf(!fs.existsSync(cliEntry))("a busy but alive daemon gets the real
     expect(r.exit).toBe(1);
     expect(`${r.stdout}${r.stderr}`).toContain("Daemon not running.");
     expect(r.requests).toEqual([]);
-  }, 30_000);
+  });
 });

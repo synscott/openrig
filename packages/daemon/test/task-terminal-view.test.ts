@@ -103,7 +103,7 @@ describe("task terminal membership", () => {
       expect(plan.some(row => row.detail.includes("TEMP B-TREE"))).toBe(false);
       console.info("task shared work", JSON.stringify({ mode, visits, ancestorProbes, complete: result.task.complete }));
     }
-  }, 20000);
+  });
   it("deduplicates actual host/node identities and explains each active obligation", () => {
     const { db, add, seat } = fixture(); add("qitem-root"); add("qitem-alias", "alias@team", "blocked", "qitem-root");
     const result = readTaskTerminalView(db, "qitem-root", address => address === "alias@team" ? seat("a@team") : seat(address))!;
@@ -229,7 +229,7 @@ describe("task terminal membership", () => {
     expect(plan.some(row => /USING INDEX|INTEGER PRIMARY KEY/.test(row.detail))).toBe(true);
     expect(plan.some(row => row.detail.includes("TEMP B-TREE"))).toBe(false);
     console.info("task lineage work", JSON.stringify({ storedRows: 50004, scannedRows: scanned, complete: result.task.complete, plan: plan.map(row => row.detail) }));
-  }, 20000);
+  });
   it("starts the bounded scan at the root after unrelated history and resolves older ancestry", () => {
     const { db, add, read } = fixture();
     db.transaction(() => {
@@ -260,7 +260,7 @@ describe("task terminal membership", () => {
     expect(plan.some(row => /SEARCH queue_items USING INTEGER PRIMARY KEY/.test(row.detail))).toBe(true);
     expect(plan.some(row => row.detail.includes("TEMP B-TREE"))).toBe(false);
     console.info("task root-forward work", JSON.stringify({ storedRows: 50004, scannedRows: scanned, complete: result.task.complete, plan: plan.map(row => row.detail) }));
-  }, 20000);
+  });
   it("does not parse an oversized lineage record or report a complete team", () => {
     const { add, read } = fixture(); add("qitem-root");
     add("qitem-big", "b@team", "pending", null, ["qitem-root", "x".repeat(20000)]);

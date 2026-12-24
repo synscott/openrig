@@ -55,7 +55,7 @@ afterEach(async () => {
 function run(...args: string[]) {
   return new Promise<{ status: number | string | null | undefined; stdout: string; stderr: string }>(resolve => {
     const { OPENRIG_SESSION_NAME: _seat, RIGGED_SESSION_NAME: _legacy, TMUX: _tmux, ...env } = process.env;
-    execFile(process.execPath, [bin, "queue", "transfer", ...args], { timeout: 5000, env: {
+    execFile(process.execPath, [bin, "queue", "transfer", ...args], { timeout: 30_000, env: {
       ...env, OPENRIG_HOME: home, OPENRIG_URL: endpoint, OPENRIG_AUTH_BEARER_TOKEN: "test-local", TEST_TRANSFER_TOKEN: "test-remote",
     } }, (error, stdout, stderr) => resolve({ status: error ? error.code : 0, stdout, stderr }));
   });

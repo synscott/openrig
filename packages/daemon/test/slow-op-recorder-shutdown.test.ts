@@ -161,7 +161,7 @@ describe("drainSlowOpRecorderOnShutdown — bounded shutdown drain", () => {
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
-  }, 20_000);
+  });
 });
 
 function getFreePort(): Promise<number> {

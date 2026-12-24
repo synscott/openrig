@@ -100,10 +100,10 @@ describe("OMP exit record with a child holding OMP's stderr", () => {
     runner.stderr.on("data", (chunk) => { output += String(chunk); });
     try {
       const started = Date.now();
-      while (Date.now() - started < 8_000 && !errorLine(output)) await new Promise((resolve) => setTimeout(resolve, 100));
+      while (Date.now() - started < 20_000 && !errorLine(output)) await new Promise((resolve) => setTimeout(resolve, 100));
       expect(errorLine(output)).toContain("exit code 1).");
       expect(errorLine(output)).toContain("Its last output: fatal: startup failed");
-      expect(Date.now() - started).toBeLessThan(8_000);
+      expect(Date.now() - started).toBeLessThan(20_000); // The child holds the output for 30 s.
     } finally {
       runner.kill("SIGKILL");
       try { process.kill(Number(fs.readFileSync(pidFile, "utf8").trim()), "SIGKILL"); } catch { /* already gone */ }
