@@ -20,6 +20,7 @@ import { readRosters, rosterTeamName, teamPhrase, type RosterMember } from "./co
 import { mcpPresenceFilePath, readPresence } from "./mcp-presence.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "./queue-artifact.js";
 import { noteAdvisoriesForHost } from "./queue-receipt.js";
+import { queueSenderFor, senderQuery, type QueueSender } from "./queue-sender.js";
 
 /** Endpoint-owned content, delivered beside Core's caller-scoped coordination guidance. */
 export type McpInstructionExtension = {
@@ -971,7 +972,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
   { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
-  { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work" },
+  { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update", "GET /healthz"], effect: "destructive", access: "work" },
   { tool: "rig_environment_export", routes: ["GET /api/queue/:qitemId", "POST /api/environments/:bindingId/export"], effect: "additive", access: "work" },
   { tool: "rig_startup_proof_submit", routes: ["POST /api/activity/hooks"], effect: "additive", access: "grant" },
   { tool: "rig_telemetry_events", routes: ["GET /api/telemetry/v1/events"], effect: "read", access: "owner" },
@@ -986,7 +987,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_question_answer", routes: ["GET /api/attention", "GET /api/queue/:qitemId", "POST /api/mission-control/action"], effect: "destructive", access: "person" },
   { tool: "rig_human_decision_room", routes: ["GET /api/queue/:qitemId", "GET /api/gateway/human/:entityId/decision-room"], effect: "read", access: "work" },
   { tool: "rig_queue_decide", routes: ["POST /api/queue/:qitemId/delegated-decision"], effect: "destructive", access: "work" },
-  { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff", "GET /api/attention"], effect: "destructive", access: "work" },
+  { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff", "GET /api/queue/:qitemId", "GET /healthz", "GET /api/attention"], effect: "destructive", access: "work" },
   { tool: "rig_queue_unclaim", routes: ["POST /api/queue/:qitemId/unclaim"], effect: "destructive", access: "work" },
   { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work" },
 ];
@@ -1409,6 +1410,15 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     if (!bearer.ok) return errorResult(bearer.error, "host_bearer_unavailable", bearer.error);
     return { client: remoteDaemonClient(clientFactory, match.host.url, undefined, seatOf()), headers: bearer.headers, remote: true, name: match.host.id,
       ...(bearer.extra ? { redirect: "manual" as const } : {}) };
+  };
+  type HostTarget = Exclude<ReturnType<typeof hostTarget>, TextResult>;
+  /** `target` for a write to an item by its id, with the sender it names to another host: the rule `rig queue update
+   *  --host` follows. */
+  const itemWriteTarget = async (target: HostTarget, host: string | undefined): Promise<(HostTarget & QueueSender) | TextResult> => {
+    if (!target.remote) return target;
+    const sender = await queueSenderFor(client, host!.trim(), true);
+    if (sender === "local") return { client, headers: {}, remote: false };
+    return "error" in sender ? errorResult(sender.message, sender.error, sender.message) : { ...target, ...sender };
   };
   /** Request options for a host target: a remote call carries that host's bearer; a local one keeps the terminal token. */
   const hostOptions = (target: { headers: Record<string, string>; remote: boolean; redirect?: "manual" }, timeout?: { timeoutMs?: number; signal?: AbortSignal }) =>
@@ -2823,8 +2833,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ qitemId, state, closureReason, closureTarget, note, resolution, reopen, summary, evidenceRef, blockedOn, wakeAfterSeconds, host }) => {
       try {
-        const target = hostTarget(host);
-        if ("content" in target) return target;
+        const named = hostTarget(host);
+        if ("content" in named) return named;
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
         // An explicitly named external gate needs no lookup. Keep address-shaped values out: the daemon may classify
@@ -2835,7 +2845,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const blocker = blockedOn?.startsWith("qitem-") ? await client.get(`/api/queue/${encodeURIComponent(blockedOn)}`) : null;
           if (!blocker || blocker.status >= 400 || !scope?.item(blocker.data)) return outOfScope(`Blocker ${blockedOn ?? "(none named)"}`);
         }
-        const res = await hostPost(host ? target : { ...target, client: await clientFor(qitemId) }, `/api/queue/${encodeURIComponent(qitemId)}/update`, {
+        const target = await itemWriteTarget(named, host);
+        if ("content" in target) return target;
+        const res = await hostPost(host ? target : { ...target, client: await clientFor(qitemId) }, `/api/queue/${encodeURIComponent(qitemId)}/update${senderQuery(target)}`, {
           state, closureReason, closureTarget, summary, evidenceRef, blockedOn, wakeAfterSeconds, transitionNote: note, resolution, reopen,
         });
         // A note on another host's item gets that daemon's advice; its commands run from here, so they carry the host.
@@ -3709,8 +3721,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       annotations: DESTRUCTIVE,
     },
     async ({ qitemId, to, body, note, summary, tags, priority, evidenceRef, host }) => {
-      const target = hostTarget(host);
-      if ("content" in target) return target;
+      const named = hostTarget(host);
+      if ("content" in named) return named;
       // An agent address at this machine's id is this machine's seat; elsewhere, a scoped caller doesn't reach it.
       const here = await scopedDestination(to);
       if (here === false) return outOfScope(`Destination ${to}`, ELSEWHERE);
@@ -3726,11 +3738,35 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       } catch (err) {
         return caught(err);
       }
+      const target = await itemWriteTarget(named, host);
+      if ("content" in target) return target;
+      const askedId = qitemId;
+      if (target.sender) {
+        // The handoff route takes the id as it is, so the item this sender's id means there is looked up first.
+        try {
+          const read = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`);
+          const { senderLocalQitemId, senderLocalQitemIds, localQitemId } = structured(read.data);
+          if (read.status >= 400 && typeof localQitemId !== "string") return mapResult(read);
+          if (Array.isArray(senderLocalQitemIds)) {
+            const message = `${target.sender} has more than one item under ${qitemId} on ${target.name}: ${senderLocalQitemIds.join(", ")}. Nothing was changed. Act on one by its id there, on that host.`;
+            return errorResult(message, "sender_item_ambiguous", message, { localQitemIds: senderLocalQitemIds });
+          }
+          const own = senderLocalQitemId ?? localQitemId;
+          if (typeof own === "string") qitemId = own;
+        } catch (err) {
+          return caught(err);
+        }
+      }
       try {
-        return mapResult(await withRequestsAdvisory(await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
+        const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
           // The new item keeps the work's return route, so a conversation's key is no caller's to give it.
           toSession: to, body, transitionNote: note, summary, tags: callerTags(tags, !!access?.external), priority, evidenceRef,
-        }), to, target.remote), undefined, { structured: true });
+        });
+        const moved = qitemId !== askedId && res.status < 400 ? structured(res.data) : undefined;
+        const answer = moved ? { ...res, data: { ...moved, senderQitemId: askedId, advisories: [{ code: "qitem_id_reassigned", localQitemId: qitemId,
+          message: `${target.sender}'s item ${askedId} is ${qitemId} on ${target.name}; the handoff went to ${qitemId}.` },
+          ...(Array.isArray(moved.advisories) ? moved.advisories : [])] } } : res;
+        return mapResult(await withRequestsAdvisory(answer, to, target.remote), undefined, { structured: true });
       } catch (err) {
         const failure = caught(err);
         const text = `${(err as Error).message} The outcome is unknown: check rig_queue_show with qitemId ${qitemId}${target.remote && target.name ? ` and host ${target.name}` : ""} before retrying. If it reads handed off, its successor is the new item, so don't hand it off again.`;

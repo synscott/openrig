@@ -18,6 +18,7 @@ import { queueCommand, readBackFieldsOf, type QueueDeps } from "../src/commands/
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
+import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 import { queueRoutes } from "../../daemon/src/routes/queue.js";
@@ -40,6 +41,7 @@ function daemon(hostId: string, registry: unknown, remoteFetchImpl?: typeof fetc
   migrate(db, ALL_MIGRATIONS);
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+  repo.attachOutbox(new OutboxHandler(db));
   const app = new Hono();
   app.get("/healthz", (c) => health() === "no host id" ? c.json({ healthy: true }) : health() === 200 ? c.json({ healthy: true, selfHostId: hostId }) : c.json({ error: "busy" }, 503));
   app.use("*", async (c, next) => {
