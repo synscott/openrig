@@ -51,8 +51,9 @@ export function parseGateLog(text) {
     const counted = /^\s*Tests\s+(\d+) failed/.exec(line);
     if (counted) { suite.failed = Number(counted[1]); continue; }
     if (/^\s*Errors\s+\d+ errors?/.test(line) || /Unhandled (Errors?|Rejection)/.test(line)) { suite.errors = true; continue; }
-    if (!/(^|\s)FAIL(\s|$)/.test(line)) continue;
-    const fail = /^\s*FAIL {1,2}(?:\|[^|]+\| )?(\S+\.test\.[cm]?[jt]sx?) > (.+)$/.exec(line);
+    // A passed test's own line can have FAIL in its name.
+    if (/^\s*✓ /.test(line) || !/(^|\s)FAIL(\s|$)/.test(line)) continue;
+    const fail = /^\s*FAIL +(?:\|[^|]+\| +|\S+ {2})?(\S+\.test\.[cm]?[jt]sx?) > (.+)$/.exec(line);
     failures.push(fail ? { package: current, file: fail[1], test: fail[2] }
       : { package: current, file: line.trim().split(/\s+/).find((part) => /\.test\./.test(part)) ?? null, test: null });
   }
