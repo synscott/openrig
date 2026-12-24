@@ -78,7 +78,11 @@ export async function restoreTest({ backup, keep = false, daemonDist = DAEMON_DI
     }
     return { ok: steps.every(({ ok }) => ok !== false), backup, home: keep ? home : undefined, steps };
   } finally {
-    if (!keep) rmSync(home, { recursive: true, force: true });
+    if (!keep) {
+      // Read-only folders in the backup can't be emptied; chmod -R doesn't follow the links it meets.
+      spawnSync("chmod", ["-R", "u+rwx", home]);
+      rmSync(home, { recursive: true, force: true });
+    }
   }
 }
 
