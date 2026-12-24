@@ -30,8 +30,8 @@ const stoppedWithRig = (db: Database.Database, nodeId: string): boolean => lastS
 /** The session whose conversation the seat's last relaunch set out to resume, when that relaunch was cut off or failed
  *  before its own session had a conversation (the daemon or the computer stopped, or a step before the agent's start
  *  failed): still the seat's latest conversation, although its row reads superseded or a newer, empty one exists.
- *  Null once a later session recorded an id or reached ready, after a deliberate fresh launch, handover or adoption, and
- *  when an undone relaunch put the earlier rows back, since they then say it themselves. */
+ *  Null once a later session recorded an id or reached ready, and after a deliberate fresh launch, handover or adoption.
+ *  An undone relaunch records again what this named before it. */
 export function interruptedStartSession(db: Database.Database, nodeId: string): string | null {
   const event = db.prepare(`SELECT payload FROM events
     WHERE node_id = ? AND type = 'restore.seat_cleared' ORDER BY seq DESC LIMIT 1`).get(nodeId) as { payload: string } | undefined;
@@ -49,7 +49,10 @@ export function interruptedStartSession(db: Database.Database, nodeId: string): 
     if (!cleared.resuming || tenure?.kind !== "initial"
       || later.some(row => row.origin !== "launched" || row.token?.trim() || row.startup === "ready" || row.completedAt)) return null;
   }
-  return setAside.status === "superseded" || later.some(row => row.status !== "superseded") ? cleared.sessionId : null;
+  // An id recorded since on a newer session, a person's correction included, makes that one the latest.
+  if (db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND id > ? AND status <> 'superseded' AND trim(coalesce(resume_token, '')) <> '' LIMIT 1")
+    .get(nodeId, cleared.sessionId)) return null;
+  return cleared.resuming || setAside.status === "superseded" ? cleared.sessionId : null;
 }
 
 /**

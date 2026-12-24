@@ -243,7 +243,8 @@ export type RigEvent =
   | { type: "restore.started"; rigId: string; snapshotId: string; snapshotSelection?: RestoreSnapshotSelection; intendedRoster?: Array<{ nodeId: string; logicalId: string }>; excludedNodes?: RestoreExcludedNode[]; kernelRecovery?: import("./kernel-restore-recovery.js").KernelRestoreWitness }
   /** A restore cleared the seat for its relaunch, in the same transaction (interruptedStartSession). `sessionId`: the
    *  session whose conversation the relaunch resumes, or without one (`resuming` false) the newest it set aside.
-   *  `newestSessionId`: the seat's newest session then, so any newer one came after. */
+   *  `newestSessionId`: the seat's newest session then, so any newer one came after. An undone relaunch writes it again
+   *  with what held before it: null when the seat's own rows say it. */
   | { type: "restore.seat_cleared"; rigId: string; nodeId: string; sessionId: string | null; resuming: boolean; newestSessionId: string | null }
   | { type: "restore.kernel_seat_cleared"; rigId: string; nodeId: string; attemptId: number }
   | { type: "restore.kernel_seat_compensated"; rigId: string; nodeId: string; attemptId: number }

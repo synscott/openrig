@@ -263,6 +263,9 @@ export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtim
 type ShutdownRollback = { compensated: boolean; unconfirmed?: string };
 /** A seat's session as it was before a launch changed it, so a launch that doesn't go ahead can put it back exactly. */
 type PriorSession = { id: string; status: string; endedAt: string | null };
+/** A seat as it was before its relaunch. `interruptedSession`: what interruptedStartSession named then; an undo records it
+ *  again. Undefined for a kept pane, whose sessions aren't put back. */
+type PriorNodeState = { binding: import("./types.js").Binding | null; sessions: PriorSession[]; interruptedSession?: string | null };
 
 export interface NarrowLaunchResult {
   ok: boolean;
@@ -1366,13 +1369,13 @@ export class RestoreOrchestrator {
     return null;
   }
 
-  private captureNodeState(nodeId: string, rigId: string): { binding: import("./types.js").Binding | null; sessions: PriorSession[] } {
+  private captureNodeState(nodeId: string, rigId: string): PriorNodeState {
     const binding = this.sessionRegistry.getBindingForNode(nodeId);
     const endedAt = this.db.prepare("SELECT ended_at FROM sessions WHERE id = ?");
     const sessions = this.sessionRegistry.getSessionsForRig(rigId)
       .filter((s) => s.nodeId === nodeId && s.status !== "superseded" && s.status !== "exited")
       .map((s) => ({ id: s.id, status: s.status, endedAt: (endedAt.get(s.id) as { ended_at: string | null } | undefined)?.ended_at ?? null }));
-    return { binding, sessions };
+    return { binding, sessions, interruptedSession: interruptedStartSession(this.db, nodeId) };
   }
 
   /**
@@ -1473,34 +1476,41 @@ export class RestoreOrchestrator {
     });
   }
 
-  private restoreNodeState(nodeId: string, priorState: { binding: import("./types.js").Binding | null; sessions: PriorSession[] }): void {
-    // Restore prior binding EXACTLY, not as a partial merge. The launch path
-    // may have created a binding for this node (NodeLauncher), and
-    // updateBinding alone is an upsert MERGE: a null prior binding would
-    // leave the launched binding pointing at a killed session, and null
-    // prior fields would silently preserve launched-row values. Clear first,
-    // then recreate from the prior fields — or leave absent when no prior
-    // binding existed. Shared by launch-failure compensation and
-    // rollbackToZeroSession so both carry the same exact semantics.
-    this.sessionRegistry.clearBinding(nodeId);
-    if (priorState.binding) {
-      this.sessionRegistry.updateBinding(nodeId, {
-        attachmentType: priorState.binding.attachmentType ?? undefined,
-        tmuxSession: priorState.binding.tmuxSession ?? undefined,
-        tmuxWindow: priorState.binding.tmuxWindow ?? undefined,
-        tmuxPane: priorState.binding.tmuxPane ?? undefined,
-        externalSessionName: priorState.binding.externalSessionName ?? undefined,
-        cmuxWorkspace: priorState.binding.cmuxWorkspace ?? undefined,
-        cmuxSurface: priorState.binding.cmuxSurface ?? undefined,
-      });
-    }
-    // Restore prior session statuses, and the end each row had: clearing stale state marked these rows ended, which stamped
-    // ended_at (migration 210), and a row put back as not ended must not keep that stamp or its real end would go unrecorded.
-    const putBackEnd = this.db.prepare("UPDATE sessions SET ended_at = ? WHERE id = ?");
-    for (const sess of priorState.sessions) {
-      this.sessionRegistry.updateStatus(sess.id, sess.status);
-      putBackEnd.run(sess.endedAt, sess.id);
-    }
+  private restoreNodeState(nodeId: string, rigId: string, priorState: PriorNodeState): void {
+    this.eventBus.withNotifyEnvelope(register => {
+      // Restore prior binding EXACTLY, not as a partial merge. The launch path
+      // may have created a binding for this node (NodeLauncher), and
+      // updateBinding alone is an upsert MERGE: a null prior binding would
+      // leave the launched binding pointing at a killed session, and null
+      // prior fields would silently preserve launched-row values. Clear first,
+      // then recreate from the prior fields — or leave absent when no prior
+      // binding existed. Shared by launch-failure compensation and
+      // rollbackToZeroSession so both carry the same exact semantics.
+      this.sessionRegistry.clearBinding(nodeId);
+      if (priorState.binding) {
+        this.sessionRegistry.updateBinding(nodeId, {
+          attachmentType: priorState.binding.attachmentType ?? undefined,
+          tmuxSession: priorState.binding.tmuxSession ?? undefined,
+          tmuxWindow: priorState.binding.tmuxWindow ?? undefined,
+          tmuxPane: priorState.binding.tmuxPane ?? undefined,
+          externalSessionName: priorState.binding.externalSessionName ?? undefined,
+          cmuxWorkspace: priorState.binding.cmuxWorkspace ?? undefined,
+          cmuxSurface: priorState.binding.cmuxSurface ?? undefined,
+        });
+      }
+      // Restore prior session statuses, and the end each row had: clearing stale state marked these rows ended, which stamped
+      // ended_at (migration 210), and a row put back as not ended must not keep that stamp or its real end would go unrecorded.
+      const putBackEnd = this.db.prepare("UPDATE sessions SET ended_at = ? WHERE id = ?");
+      for (const sess of priorState.sessions) {
+        this.sessionRegistry.updateStatus(sess.id, sess.status);
+        putBackEnd.run(sess.endedAt, sess.id);
+      }
+      if (priorState.interruptedSession === undefined) return;
+      // The relaunch's own record no longer holds. Say what held before it: the rows put back can't show an undone relaunch.
+      const newest = this.db.prepare("SELECT MAX(id) AS id FROM sessions WHERE node_id = ?").get(nodeId) as { id: string | null };
+      register(this.eventBus.persistWithinTransaction({ type: "restore.seat_cleared", rigId, nodeId,
+        sessionId: priorState.interruptedSession, resuming: priorState.interruptedSession !== null, newestSessionId: newest.id }));
+    });
   }
 
   /**
@@ -2167,10 +2177,10 @@ export class RestoreOrchestrator {
     const savedStartup = data.nodeStartupContext?.[nodeId];
     const onSessionLaunched = opts?.onSessionLaunched;
     const compensateLaunch = () => {
-      if (!kernelClear) return this.restoreNodeState(seatNodeId, priorState);
+      if (!kernelClear) return this.restoreNodeState(seatNodeId, rigId, priorState);
       // A restart must see both the prior seat state and the reversal of this attempt's clear.
       this.eventBus.withNotifyEnvelope(register => {
-        this.restoreNodeState(seatNodeId, priorState);
+        this.restoreNodeState(seatNodeId, rigId, priorState);
         register(this.eventBus.persistWithinTransaction({
           type: "restore.kernel_seat_compensated", rigId, nodeId: seatNodeId, attemptId: kernelClear.attemptId,
         }));
@@ -2520,7 +2530,7 @@ export class RestoreOrchestrator {
     nodeId: string,
     sessionName: string,
     launchedSessionId: string | undefined,
-    priorState: { binding: import("./types.js").Binding | null; sessions: PriorSession[] } | undefined,
+    priorState: PriorNodeState | undefined,
     assertCurrent?: () => boolean,
     keepPane = false,
   ): Promise<{ rolledBack: boolean; terminalStopped: boolean; stopUnconfirmed?: true }> {
@@ -2537,9 +2547,10 @@ export class RestoreOrchestrator {
     if (launchedSessionId) {
       try { this.sessionRegistry.updateStatus(launchedSessionId, "superseded"); } catch { /* best-effort */ }
     }
-    if (priorState) {
+    const rigId = (this.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string } | undefined)?.rig_id;
+    if (priorState && rigId) {
       // Pane takeover already ended the predecessor; keep its retired status.
-      this.restoreNodeState(nodeId, keepPane ? { ...priorState, sessions: [] } : priorState);
+      this.restoreNodeState(nodeId, rigId, keepPane ? { ...priorState, sessions: [], interruptedSession: undefined } : priorState);
     }
     return { rolledBack: true, terminalStopped };
   }
@@ -2648,7 +2659,7 @@ export class RestoreOrchestrator {
       earlyCatalogRejections?: string[];
       codexGuidance?: CodexGuidanceObservation },
     warnings?: string[],
-    priorState?: { binding: import("./types.js").Binding | null; sessions: PriorSession[] },
+    priorState?: PriorNodeState,
     seatRehydration?: SeatSkillRehydration,
     resumeSource?: import("./types.js").Session | null,
     /** Collected out-of-band (this method has many return points): activity-hook
@@ -3148,7 +3159,7 @@ export class RestoreOrchestrator {
         const restoreBeforeReplacement = () => {
           if (priorState) {
             // Pane takeover already ended the predecessor; the provisional shell still owns the kept terminal.
-            this.restoreNodeState(launchResult.session.nodeId, opts?.keepPane ? { ...priorState, sessions: [] } : priorState);
+            this.restoreNodeState(launchResult.session.nodeId, rigId, opts?.keepPane ? { ...priorState, sessions: [], interruptedSession: undefined } : priorState);
           }
         };
         // Asked again after the retire's await, right before the replacement's native start: a shutdown that began
