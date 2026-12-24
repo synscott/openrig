@@ -6,7 +6,7 @@ import { localSeatAddress, requireSenderIdentity, resolveRecordedIdentity, trans
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { runtimeSwitchCommittedSince, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
 import type Database from "better-sqlite3";
-import type { OutboxHandler } from "../domain/outbox-handler.js";
+import { inputMayHaveLanded, type OutboxHandler } from "../domain/outbox-handler.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { recordRefusal } from "../domain/refusal-trace.js";
 import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-repository.js";
@@ -305,6 +305,25 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (self) Object.assign(result, { fromDestinationSeat: true });
     if (result.outcome === "retained") return c.json(result);
 
+    // `delivered` false: the text went in or may have, but nothing confirms that the seat took it.
+    const recordSend = (delivered: boolean) => {
+      if (!derivedActor || body.submitOnly || result.outboxIds?.length) return; // Deferred sends already own their original outbox rows.
+      const outbox = c.get("outboxHandler" as never) as OutboxHandler | undefined;
+      if (!outbox) return;
+      try {
+        const entry = outbox.record({
+          senderSession: derivedActor,
+          destinationSession: body.session!,
+          body: result.envelopeOmitted && exactText !== undefined ? exactText : text,
+          ...sendIdentity,
+        });
+        if (delivered) outbox.markDelivered(entry.outboxId);
+        else outbox.markIndeterminate(entry.outboxId);
+      } catch (err) {
+        console.warn(`[transport/send] outbox auto-record failed (the text already went in): ${(err as Error).message}`);
+      }
+    };
+
     if (!result.ok) {
       const statusMap: Record<string, number> = {
         expected_identity_mismatch: 409,
@@ -337,6 +356,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         dangerously_interact_requires_reason: 400,
         wait_for_idle_timeout: 409,
         target_needs_input: 409,
+        prompt_opened_before_enter: 409,
+        screen_unread_before_enter: 409,
         target_activity_unknown: 409,
         target_runtime_conflict: 409,
         target_runtime_not_running: 409,
@@ -355,6 +376,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         Object.assign(result, { runtimeSwitch: moved,
           error: `${result.error ?? "The seat changed while this send waited."} ${target} moved to ${moved.to} (runtime switch ${moved.id}) while this send waited, so nothing was typed. Send it again to reach its new occupant.` });
       }
+      // The text went into the seat's input, or may have: not delivered, and not lost either.
+      if (inputMayHaveLanded(result)) recordSend(false);
       return c.json(result, status);
     }
 
@@ -367,23 +390,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // never the relay). A null-actor send has no derived sender to attribute (no fabricated row). The
     // send is already committed, so a rare audit-write failure is LOGGED, never a false-negative on a
     // delivered send.
-    if (derivedActor && !body.submitOnly && !result.outboxIds?.length) { // Deferred sends already own their original outbox rows.
-      const outbox = c.get("outboxHandler" as never) as OutboxHandler | undefined;
-      if (outbox) {
-        try {
-          const entry = outbox.record({
-            senderSession: derivedActor,
-            destinationSession: body.session,
-            body: result.envelopeOmitted && exactText !== undefined ? exactText : text,
-            ...sendIdentity,
-          });
-          // The input was dispatched successfully; mark its audit row as broadcast does.
-          outbox.markDelivered(entry.outboxId);
-        } catch (err) {
-          console.warn(`[transport/send] outbox auto-record failed (send already delivered): ${(err as Error).message}`);
-        }
-      }
-    }
+    // As broadcast does: a send that couldn't confirm the seat took the message isn't recorded as delivered.
+    recordSend(result.outcome !== "rendered-unconfirmed");
 
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed delivery tells the sender, on the
     // success payload the CLI renderers surface, that the recipient cannot know who sent it.
@@ -596,8 +604,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
               body: body.text,
               identityProvenance: "transport:v1",
             });
-            if (r.ok) outbox.markDelivered(entry.outboxId);
-            else if (r.inputPhase === "attempted" || r.inputPhase === "written" || r.sent === true) outbox.markIndeterminate(entry.outboxId);
+            if (r.ok && r.outcome !== "rendered-unconfirmed") outbox.markDelivered(entry.outboxId);
+            else if (r.ok || inputMayHaveLanded(r)) outbox.markIndeterminate(entry.outboxId);
             else outbox.markFailed(entry.outboxId);
           } catch (err) {
             console.warn(`[transport/broadcast] outbox auto-record failed for ${r.sessionName} (fan-out already dispatched): ${(err as Error).message}`);

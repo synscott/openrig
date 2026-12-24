@@ -18,7 +18,7 @@ import {
 } from "./native-resume-probe.js";
 import { runAsyncSite } from "./sync-site-wrap.js";
 import { isClaudeSidecarFromEarlierProcess, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, observeClaudePaneRuntime, listNativeProcessesOrThrow, listNativeProcesses, type NativeProcessLister } from "./native-process-lineage.js";
+import { claudeCommandSessionToken, mergeNativeProcessEvidence, nativeProcessEvidence, observeClaudePaneRuntime, observeClaudeResumeLaunch, listNativeProcessesOrThrow, listNativeProcesses, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { validateResumeToken } from "./resume-token-validation.js";
 import { readProcessTable, readProcessTableCensusNow } from "./process-table.js";
 import type { HomeRuntime } from "./seat-runtime-home.js";
@@ -26,6 +26,7 @@ import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { ObservationPass } from "./process-observation-pass.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
+import { restartInFlight } from "./seat-restart-in-place.js";
 
 export interface ResumeRefreshSession {
   /** The seat, when known, so its own runtime home is read. */
@@ -145,10 +146,13 @@ export class ResumeMetadataRefresher {
    *      is unacceptable recurring blast radius (rev1-r1). Resumability VERIFICATION
    *      is FR-6's on-demand job, not a recurring-snapshot op.
    *
-   * At shutdown (`fillNullOnly` falsy), first read Claude's live PID-keyed session
-   * file: /clear changes its sessionId without changing the launch argv, and the
-   * old conversation can still be resumable. If unavailable, retain the existing
-   * probe behavior. Never clear a token or add a shutdown refusal.
+   * Both modes follow a seat's own Claude to the conversation it is in now
+   * (`followOwnClaude`), from its live PID-keyed session file: /clear changes its
+   * sessionId without changing the launch argv, its hook can be lost, and the
+   * old conversation can still be resumable. The snapshot mode does so only for the
+   * process the launch recorded, and lists processes only when that file names
+   * another conversation. If unavailable, retain the existing behavior. Never
+   * clear a token or add a shutdown refusal.
    */
   async refresh(
     sessions: ResumeRefreshSession[],
@@ -208,12 +212,8 @@ export class ResumeMetadataRefresher {
 
       if (session.runtime === "claude-code") {
         if (!fillNullOnly) {
-          const current = await this.captureClaudeSessionId(session.sessionName, session);
-          if (current && this.sessionRegistry.resumeTokenMatches(session.sessionId, "claude_id", current)) {
-            this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
-            continue;
-          }
-          if (current && this.sessionRegistry.updateResumeToken(session.sessionId, "claude_id", current, "scrape")) {
+          const { current, recorded } = await this.followOwnClaude(session);
+          if (recorded || (current && this.sessionRegistry.updateResumeToken(session.sessionId, "claude_id", current, "scrape"))) {
             continue;
           }
         }
@@ -244,6 +244,8 @@ export class ResumeMetadataRefresher {
         // FR-6 to surface as `stale/unverified — re-verify`. Only the legacy/teardown
         // default path probes and records freshness without clearing the token.
         if (fillNullOnly) {
+          const lister = claudePass?.lister(this.listClaudeProcesses ?? listNativeProcessesOrThrow, this.listClaudeProcesses ?? listNativeProcesses);
+          if ((await this.followOwnClaude(session, { onlyIfMoved: true, listProcesses: lister })).recorded) continue;
           // OPR.0.4.3.20 FR-6.1 — equal-value freshness RE-STAMP on the periodic path
           // (NO probe; never spawns `claude --resume`). Re-derive via the pure-read
           // status-line sidecar and refresh freshness ONLY on an EXACT match to the
@@ -287,9 +289,79 @@ export class ResumeMetadataRefresher {
     }
   }
 
+  /** Bring a Claude session's stored conversation to the one its own Claude is in now, when a hook that should have told
+   * was lost. What decides is the session file of the seat's own process; `recordOwnClaudeConversation` says which process
+   * that is and what is never overwritten. `recorded`: the row stores that conversation now. `current`: what the pane's
+   * Claude is in, whether or not it is the seat's own.
+   *
+   * `onlyIfMoved` is the recurring path's: it reads the recorded process's file first, and observes the pane only when that
+   * names another conversation. */
+  async followOwnClaude(session: { nodeId?: string; sessionId: string; sessionName: string; cwd?: string | null },
+    opts: { onlyIfMoved?: boolean; listProcesses?: NativeProcessLister } = {}): Promise<{ current?: string; recorded: boolean }> {
+    const { sessionId } = session;
+    try {
+      const interrupted = await this.interruptedLaunch(session, opts.listProcesses);
+      if (interrupted) this.sessionRegistry.recordResumeLaunchProcess(sessionId, interrupted.token, interrupted.process);
+      const stored = this.sessionRegistry.claudeConversationState(sessionId);
+      if (opts.onlyIfMoved) {
+        const named = stored.process ? readClaudePidSessionId({ configDir: this.configDirOf(session.nodeId, session.cwd), ...stored.process }) : undefined;
+        if (!named || named === stored.token) return { recorded: false };
+      }
+      const live = await this.observeClaudeConversation(session.sessionName, { ...session, listProcesses: opts.listProcesses });
+      if (!live) return { recorded: false };
+      if (this.sessionRegistry.resumeTokenMatches(sessionId, "claude_id", live.token)) {
+        this.sessionRegistry.markResumeProbeResult(sessionId, "resumable");
+        return { current: live.token, recorded: true };
+      }
+      return { current: live.token, recorded: this.sessionRegistry.recordOwnClaudeConversation(sessionId, stored.token, live) };
+    } catch { return { recorded: false }; }
+  }
+
+  /** The seat's conversation record as `followOwnClaude` would leave it, with nothing written: what a plan reads. Undefined
+   * when it couldn't be worked out; the record as it stands then applies, as it does for `followOwnClaude`. */
+  async previewOwnClaude(session: { nodeId?: string; sessionId: string; sessionName: string; cwd?: string | null }): Promise<ReturnType<SessionRegistry["claudeConversationAfter"]>> {
+    const { sessionId } = session;
+    try {
+      const interrupted = await this.interruptedLaunch(session);
+      const stored = this.sessionRegistry.claudeConversationState(sessionId);
+      const live = await this.observeClaudeConversation(session.sessionName, session);
+      return this.sessionRegistry.claudeConversationAfter(sessionId, () => {
+        if (interrupted) this.sessionRegistry.recordResumeLaunchProcess(sessionId, interrupted.token, interrupted.process);
+        if (live && !this.sessionRegistry.resumeTokenMatches(sessionId, "claude_id", live.token)) {
+          this.sessionRegistry.recordOwnClaudeConversation(sessionId, stored.token, live);
+        }
+      });
+    } catch { return undefined; }
+  }
+
+  /** A restart in place that ended without publishing its process (the daemon stopped, say) leaves the seat's launch fence
+   * pending, and every later identity report refused. This finds the process the launch path would have published: the
+   * pane's one stable foreground Claude, started on the conversation that launch resumed. Anything else stays pending. */
+  private async interruptedLaunch(session: { nodeId?: string; sessionId: string }, listProcesses?: NativeProcessLister): Promise<{ token: string; process: ClaudeLaunchedProcess } | undefined> {
+    const { nodeId, sessionId } = session;
+    if (!nodeId) return;
+    const pending = () => restartInFlight(nodeId) ? null : this.sessionRegistry.pendingLaunchConversation(nodeId, sessionId);
+    const token = pending();
+    const target = token ? this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane : null;
+    if (!token || !target) return;
+    const process = await observeClaudeResumeLaunch({ target, tmux: this.tmuxAdapter, token, listProcesses: listProcesses ?? this.listClaudeProcesses });
+    return process && pending() === token ? { token, process } : undefined;
+  }
+
+  private configDirOf(nodeId: string | undefined, cwd: string | null | undefined): string {
+    const seatHome = nodeId ? this.seatHome?.(nodeId, "claude-code") : undefined;
+    return nodePath.resolve(cwd ?? process.cwd(), seatHome ?? this.claudeConfigDir);
+  }
+
+  /** The conversation the pane's Claude is in now (`observeClaudeConversation`). */
+  async captureClaudeSessionId(sessionName: string, opts?: { nodeId?: string; cwd?: string | null; listProcesses?: NativeProcessLister }): Promise<string | undefined> {
+    return (await this.observeClaudeConversation(sessionName, opts))?.token;
+  }
+
   /** Read the stable foreground Claude process's own PID file, in its selected config home.
    * A native title or launch argument cannot identify the current conversation. Missing/ambiguous evidence stays absent. */
-  async captureClaudeSessionId(sessionName: string, opts?: { nodeId?: string; cwd?: string | null; listProcesses?: NativeProcessLister }): Promise<string | undefined> {
+  private async observeClaudeConversation(sessionName: string, opts?: { nodeId?: string; cwd?: string | null; listProcesses?: NativeProcessLister }):
+    Promise<{ token: string; process: ClaudeLaunchedProcess; startedOn: string | null } | undefined> {
     try {
       const nodeId = opts?.nodeId ?? this.sessionRegistry.findResumeContextByName(sessionName)?.nodeId;
       let target = nodeId ? this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane : undefined;
@@ -301,15 +373,17 @@ export class ResumeMetadataRefresher {
       }
       const input = { target, tmux: this.tmuxAdapter, listProcesses: opts?.listProcesses ?? this.listClaudeProcesses };
       const first = await observeClaudePaneRuntime(input);
-      if (!first) return undefined;
-      const seatHome = nodeId ? this.seatHome?.(nodeId, "claude-code") : undefined;
-      const configDir = nodePath.resolve(opts?.cwd ?? process.cwd(), seatHome ?? this.claudeConfigDir);
-      const token = readClaudePidSessionId({ configDir, pid: first.process.pid, startedAt: first.process.startedAt });
+      if (!first?.process.startedAt) return undefined;
+      const process = { pid: first.process.pid, startedAt: first.process.startedAt };
+      const read = () => readClaudePidSessionId({ configDir: this.configDirOf(nodeId, opts?.cwd), ...process });
+      const token = read();
       if (!token) return undefined;
       const final = await observeClaudePaneRuntime(input);
       if (!final || !mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(final))) return undefined;
       // A pane moved to another session mid-capture shows that session's process, so membership is read again last.
-      return (await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target) ? token : undefined;
+      if (!(await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target)) return undefined;
+      // Claude may be changing conversation right now, its hook sent before its file is written: the file must say the same twice.
+      return read() === token ? { token, process, startedOn: claudeCommandSessionToken(first.process) } : undefined;
     } catch { return undefined; }
   }
 

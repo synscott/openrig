@@ -1612,7 +1612,8 @@ export class TmuxAdapter {
       if (probe.state !== "present") return false;
       const panes = await this.listSessionPanes(target.session);
       return panes.length === 1 && panes[0]!.id === target.pane && await this.isPaneDead(target.pane);
-    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session));
+    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session),
+      target => this.lastTerminalActivity(target.session));
   }
 
   /** When a writable tmux client attached to this session last had activity (epoch ms, whole seconds), or null when no
@@ -1635,6 +1636,19 @@ export class TmuxAdapter {
       if (readonly === "0") latest = Math.max(latest ?? 0, Number(activity) * 1000);
     }
     return latest;
+  }
+
+  /** When anyone last used this session from a terminal (epoch ms, whole seconds), also someone who has detached since:
+   *  the later of its writable clients' activity and tmux's session_activity, which keeps the time of a client's last key
+   *  or attach. OpenRig's own pastes and keys and the pane's output don't move it (tmux 3.4). An attach counts, a
+   *  read-only one too. A time that can't be read throws, so a caller asking whether text is OpenRig's holds. */
+  async lastTerminalActivity(session: string): Promise<number> {
+    const exact = exactTarget(session);
+    const clients = await this.lastClientActivity(session);
+    const output = (await this.run(["tmux", "display-message", "-p", "-t", exact, "#{session_activity}"],
+      `tmux display-message -p -t ${shellQuote(exact)} '#{session_activity}'`)).trim();
+    if (!/^[1-9]\d*$/.test(output)) throw new Error(`tmux display-message: unreadable activity for ${session}`);
+    return Math.max(clients ?? 0, Number(output) * 1000);
   }
   protected readonly freshProbes = new Map<string, string>();
   protected readonly freshManaged = new Map<string, {nodeId: string; pane: string}>();

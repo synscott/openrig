@@ -96,7 +96,7 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
-import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, inputMayHaveLanded, WAKE_INTENT_PREFIX, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
@@ -1002,6 +1002,8 @@ export interface QueueTagAddInput {
 export interface QueueUpdateInput {
   qitemId: string;
   actorSession: string;
+  /** The actor's own generation when its seat's registered one isn't its (SessionRegistry.unadoptedSuccessorGeneration). */
+  actorGeneration?: string;
   state?: QueueState;
   /**
    * The caller's compare-and-set condition: the state it last read for the row. Checked inside the
@@ -1134,6 +1136,8 @@ export interface QueueClaimInput {
   /** With `principal:v1`: the caller the local MCP adapter named (resolveRecordedIdentity). */
   identityPrincipal?: string | null;
   writerRuntime?: string;
+  /** The claimant's own generation when the seat's registered one isn't its (SessionRegistry.unadoptedSuccessorGeneration). */
+  claimantGeneration?: string;
 }
 
 /** A row as a handoff successor shows it (QueueRepository.handoffSuccessorReads). */
@@ -2192,7 +2196,7 @@ export class QueueRepository {
     if (res.ok) return res.verified ? { classified: "verified", nudgeResult: "verified", ...usageLimit } : { classified: "indeterminate", nudgeResult: "delivered-ack-pending", ...usageLimit };
     const detail = res.error ?? res.reason ?? "unknown";
     // Input evidence survives receipt removal: an issued paste or uncertain Enter is never an unsent failure.
-    const inputUncertain = res.sent === true || res.inputPhase === "attempted" || res.inputPhase === "written"
+    const inputUncertain = inputMayHaveLanded(res)
       || (res.sent !== false && res.inputPhase !== "not_reached" && (res.reason === "delivery_indeterminate" || res.reason === "submit_failed"));
     if (inputUncertain || isWakeTimeoutSignal(res.reason) || isWakeTimeoutSignal(res.error)) {
       return { classified: "indeterminate", nudgeResult: `indeterminate:${detail}`, ...usageLimit };
@@ -3531,10 +3535,16 @@ export class QueueRepository {
         AND transition_note LIKE '${LADDER_ATTEMPT_PREFIX}%'`).get(qitem_id, after) as { n: number }).n;
       if (tries >= cap) { held = true; continue; }
       // The row's held wake, whichever intent holds it: its own, an unpark's or a reroute's, as the ladder's retry selects.
-      const intents = this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?
-        AND delivery_state = 'retained' ORDER BY rowid`).all(qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string }>;
-      for (const { outbox_id: intent } of intents) {
-        if (!this.outbox.reopenHeld(intent)) continue;
+      const heldWakes = this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?
+        AND delivery_state = ? ORDER BY rowid`);
+      const intentsIn = (deliveryState: "retained" | "retired" | "pending" | "sending") =>
+        (heldWakes.all(qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, deliveryState) as Array<{ outbox_id: string }>).map(entry => entry.outbox_id);
+      const retained = intentsIn("retained");
+      // With none held, the row's newest wake may have been folded into its sender's newer held message. That one announces
+      // another row, so this row's is still owed, unless another wake of this row is on its way.
+      const folded = () => intentsIn("pending").length || intentsIn("sending").length ? [] : intentsIn("retired").slice(-1);
+      for (const intent of retained.length ? retained : folded()) {
+        if (!(retained.length ? this.outbox.reopenHeld(intent) : this.outbox.reopenCoalesced(intent))) continue;
         const outcome = await this.deliverWakeIntent(intent);
         // Not sent: a drain or a restore met it at its claim. No try is recorded, and the offer is kept. The entry stays
         // owed as pending, which the drain's end (or wake recovery) sends again.
@@ -4195,8 +4205,12 @@ export class QueueRepository {
         const canClose = ask.state === "pending" && !ask.blockedOn;
         const sameWords = (answer: { by: string; text: string; optionId?: string }) =>
           answer.by === input.actorSession && answer.text === text && answer.optionId === optionId;
+        // Words match only what was said since the latest reopen: a reopen asks again, so the same words then are a new answer.
+        const transitions = this.transitionLog.listForQitem(ask.qitemId);
+        const reopenedAt = transitions.filter((transition, index) => index > 0 && isBlockerLive(transition.state)
+          && !isBlockerLive(transitions[index - 1]!.state)).at(-1)?.ts ?? "";
         const replay = eventId ? history.find(answer => answer.eventId === eventId)
-          : history.filter(answer => closing ? sameWords(answer)
+          : history.filter(answer => answer.at >= reopenedAt).filter(answer => closing ? sameWords(answer)
             && ((answer.kind === "direct-answer" && answer.questionId === null) || (!canClose && answer.kind === "unplaced-reply"))
             : named ? answer.questionId === named.id
             : answer.questionId === null || (submission.questionId === undefined && "placement" in answer && answer.placement === "first-unanswered"))
@@ -5943,7 +5957,7 @@ export class QueueRepository {
     // discriminator — under a handover the successor reuses the seat name, so a name-scoped release
     // would neutralize the successor's own claims; the retiring generation's claims are released by gen.
     const claimedByGeneration = this.hasClaimedGenColumn
-      ? (this.resolveOccupantGeneration?.(input.destinationSession) ?? null)
+      ? (input.claimantGeneration ?? this.resolveOccupantGeneration?.(input.destinationSession) ?? null)
       : null;
 
     const txn = this.db.transaction(() => {
@@ -6746,7 +6760,8 @@ export class QueueRepository {
     if (this.hasClaimedGenColumn && input.state === "in-progress" && fromState !== "in-progress") {
       this.db
         .prepare("UPDATE queue_items SET claimed_by_generation_uuid = ? WHERE qitem_id = ?")
-        .run(this.resolveOccupantGeneration?.(qitem.destinationSession) ?? null, input.qitemId);
+        .run((this.sessionAddressesOf(qitem.destinationSession).includes(input.actorSession) ? input.actorGeneration : undefined)
+          ?? this.resolveOccupantGeneration?.(qitem.destinationSession) ?? null, input.qitemId);
     }
 
     // FR-6: summary/evidence_ref are PERSISTED onto the existing item (not
@@ -7113,10 +7128,13 @@ export class QueueRepository {
           transitionNote: `blocker custody moved from ${input.qitemId} to ${successor.qitemId}`,
           identityProvenance: input.identityProvenance });
         const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
-        const retainedTimer = oldWake?.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, successor.qitemId);
-        if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
+        // The row is still parked, so the wake its owner asked for stays, with its deadline. Only a spent one gives way
+        // to the blocker. The successor's close releases the row by blocked_on, whichever wake is recorded.
+        const keptWake = oldWake && oldWake.kind !== "blocker"
+          && ((oldWake.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, successor.qitemId))
+            || jobs.getById(oldWake.ref)?.state === "active") ? oldWake : null;
         this.wakeRepo.record({ transitionId: rebound.transitionId, qitemId: r.qitem_id, phase: "armed",
-          kind: retainedTimer ? "timer" : "blocker", ref: retainedTimer ? oldWake!.ref : successor.qitemId, deliveryStatus: null });
+          kind: keptWake?.kind ?? "blocker", ref: keptWake?.ref ?? successor.qitemId, deliveryStatus: null });
         const event = this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId: r.qitem_id,
           fromState: "blocked", toState: "blocked", closureReason: null, closureTarget: null,
           actorSession: input.actorSession, summary: this.getById(r.qitem_id)?.summary ?? null });

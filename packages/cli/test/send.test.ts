@@ -489,6 +489,30 @@ describe("Send CLI", () => {
   });
 
   it.each([
+    ["an empty box", "", 0, undefined],
+    ["the message still in the box", "ok", 1, 1],
+  ] as const)("--verify looks for a short message inside the input box only, not in the footer (%s)", async (_case, draft, submitCount, exit) => {
+    let submits = 0;
+    const rule = "─".repeat(40);
+    const pane = ["● Done", rule, `❯ ${draft}`, rule, "  12k tokens", "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { content: pane } };
+        if (body["submitOnly"]) { submits++; return { status: 409, data: { ok: false, reason: "staged_mismatch", inputPhase: "not_reached", sent: false, error: "changed" } }; }
+        return { status: 200, data: { ok: true, sessionName: "worker@rig", verified: true, outcome: "delivered" } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "worker@rig", "ok", "--verify",
+      ]);
+    });
+    expect(submits).toBe(submitCount);
+    expect(exitCode).toBe(exit);
+    if (!draft) expect(logs.join("\n")).not.toContain("unconfirmed");
+  });
+
+  it.each([
     { json: false, missingPrompt: false }, { json: true, missingPrompt: false },
     { json: false, missingPrompt: true }, { json: true, missingPrompt: true },
   ])("keeps the send unresolved when the post-submit capture is unusable ($json, $missingPrompt)", async ({ json, missingPrompt }) => {
@@ -626,6 +650,16 @@ describe("Send CLI", () => {
     expect(logs).toContain("Note: sent as exact text, without the From/To envelope, because sibling@test is a terminal seat.");
     expect(logs.join("\n")).not.toContain("sibling@test: sent");
     expect(logs).toContain("1/2 delivered, 1 submission-unconfirmed");
+    expect(exitCode ?? 0).toBe(0);
+  });
+
+  it("fan-out to a rig names the seats that weren't running", async () => {
+    const client = { post: async () => ({ status: 200, data: { total: 1, sent: 1, failed: 0,
+      results: [{ sessionName: "worker@test", ok: true }],
+      notRunning: [{ sessionName: "sibling@test", status: "exited" }] } }) } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client })
+      .parseAsync(["node", "rig", "send", "--rig", "test", "hello"]));
+    expect(logs).toContain("1/1 delivered; not running: sibling@test (exited)");
     expect(exitCode ?? 0).toBe(0);
   });
 

@@ -1227,9 +1227,9 @@ recovery command where one applies:
   the stop: look at the pane (`rig capture <seat>`) first.
 
 After `incomplete`, or `native_unknown` before the replacement's process was recorded, the seat stays fenced until
-OpenRig next launches Claude in it: sends are typed and its session identity isn't recorded. The result's
-`remainingStep` says so. Meanwhile each hook-bridge waiter the seat starts asks to arm for at most two minutes, then
-exits.
+OpenRig next launches Claude in it, or its periodic check finds the pane's one Claude running the conversation the
+restart resumed: sends are typed and its session identity isn't recorded. The result's `remainingStep` says so.
+Meanwhile each hook-bridge waiter the seat starts asks to arm for at most two minutes, then exits.
 
 If the CLI's wait for the reply times out, it reports `restart_outcome_unknown` (exit 1) and never sends the restart
 again. Run `--plan`: it refuses with `restart_in_progress` while the restart is still running, then shows its result
@@ -1267,7 +1267,8 @@ setting took effect.
 - Whether a Claude started by hand is adopted depends on how far the restart got. After a restart that recorded its
   replacement, a Claude later started by hand in the pane, once that replacement is gone, is adopted as the seat's
   launch. After `incomplete`, or `native_unknown` before the replacement was recorded, running the recovery command
-  by hand doesn't lift the fence; relaunching the seat through OpenRig does.
+  by hand lifts the fence at the next periodic check, when that finds the pane's one Claude on the conversation the
+  restart resumed. Relaunching the seat through OpenRig lifts it too.
 - It restarts one seat. To restart a rig's Claude Code seats one after another, see the fleet form below.
 - An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
   installs (about 2.1.120 and later) are.

@@ -98,6 +98,25 @@ describe("PsProjectionService", () => {
     expect(ps.getEntries()[0]).toMatchObject({ lifecycleState: "degraded", runningCount: 1, attentionCount: 1 });
   });
 
+  it("launching other seats adds no attention to a seat stopped on purpose, and does to one that ended by itself", () => {
+    const rigId = seedRig("held-after-stop");
+    seedSession(seedNode(rigId, "worker"), "running");
+    const stopped = seedNode(rigId, "stopped");
+    const ended = seedNode(rigId, "ended");
+    new SessionRegistry(db).markIntentionallyStopped(seedSession(stopped, "running"));
+    seedSession(ended, "exited");
+    // What a launch of `worker` alone records for the two seats that aren't running.
+    for (const node of [stopped, ended]) {
+      db.prepare("INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES (?, ?, 'node.held', ?, datetime('now'))")
+        .run(rigId, node, JSON.stringify({ reason: "excluded_from_subset" }));
+    }
+
+    const row = (node: string) => attachTerminalActivityAndWork(getNodeInventory(db, rigId), { db }).find((n) => n.nodeId === node)!;
+    expect(row(stopped)).toMatchObject({ heldReason: "excluded_from_subset", intentionallyStopped: true, needsAttention: false });
+    expect(row(ended)).toMatchObject({ heldReason: "excluded_from_subset", needsAttention: true });
+    expect(ps.getEntries()[0]).toMatchObject({ runningCount: 1, attentionCount: 1 });
+  });
+
   it("does not count all held seats as running or hide an unexpected detached seat", () => {
     const rigId = seedRig("held-only");
     const held = seedNode(rigId, "optional.worker");

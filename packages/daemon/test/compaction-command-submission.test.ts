@@ -38,6 +38,7 @@ function fixture(compactInstruction = '') {
   const policy = {enabled: true, thresholdPercent: 80, preCompactInstruction: 'Write a restore map.', get compactInstruction() { return policyRef.compactInstruction; }, messageInline: '', messageFilePath: '', postRestoreAuditInstruction: ''};
   const tmux = {
     probeSession: vi.fn(async () => ({state: 'present'})),
+    capturePaneContent: vi.fn(async () => '❯ '), // a readable screen with no prompt
     isPaneInMode: vi.fn(async () => paneInMode),
     cancelPaneMode: vi.fn(async () => undefined),
     sendText: vi.fn(async (_: string, text: string, _before?: unknown, options?: {bracketed?: boolean}) => { events.push({kind: 'text', text, bracketed: options?.bracketed !== false}); body += text; return onText?.(text) ?? {ok: true}; }),

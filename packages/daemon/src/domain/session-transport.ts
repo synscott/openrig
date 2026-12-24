@@ -83,8 +83,13 @@ export const SEND_READINESS_FRESHNESS_MS = 15_000;
 // transport.verify_input_box: each extra input-box read gives up after this long and reads `unavailable`. A deadline
 // budget, not a guarantee: the pre-Enter read comes after the existing 200 ms wait and can add about this much before
 // Enter, and the post-Enter process read about this much before the reply. A read that misses it leaves the send
-// unconfirmed, and Enter is still sent once.
+// unconfirmed; whether Enter goes is the prompt check's (PRE_ENTER_READ_LIMIT_MS).
 const INPUT_BOX_READ_DEADLINE_MS = 500;
+
+// The look for a prompt just before Enter: a late or failed read gets this long in all, with a short wait between tries,
+// before Enter is withheld. A slow read is waited for, not started again: on a busy machine a new one is as slow.
+const PRE_ENTER_READ_LIMIT_MS = 3_000;
+const PRE_ENTER_READ_RETRY_MS = 200;
 
 // #14: a typed message to a Claude seat counts as taken on Claude's own UserPromptSubmit report, as a fresh seat's
 // startup prompt does (#4096). On Claude Code 2.1.330 the report came about 0.15 s after the send, both for an idle seat
@@ -242,6 +247,11 @@ export interface PaneActivityClassification {
   evidence: string | null;
 }
 
+/** A prompt opened on the seat's screen after the paste, so Enter would have answered it. */
+const PROMPT_OPENED_BEFORE_ENTER = "prompt_opened_before_enter";
+/** The seat's screen couldn't be read after the paste, so an Enter could have answered a prompt nobody saw. */
+const SCREEN_UNREAD_BEFORE_ENTER = "screen_unread_before_enter";
+
 /** Refusal codes from the checks that run before Enter reaches the adapter (the seat's input guard, the expected
  *  conversation and managed compaction): a written send that stopped with one left its text without Enter. */
 /** The written text's fingerprint, byte length and paste time, to match a harness's own prompt hook against; nulls when
@@ -252,9 +262,19 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
   return { wireSha256: createHash("sha256").update(bytes).digest("hex"), wireBytes: bytes.length, writtenAt: wire.at };
 }
 
+/** A captured screen, or null when nothing was read or it's blank (a full redraw): neither shows whether a prompt is there. */
+function shownScreen(screen: string | null | undefined): string | null {
+  return screen?.trim() ? screen : null;
+}
+
+/** One plain line per message left in a seat's input without its Enter, so the log can be counted by seat and reason. */
+function logEnterWithheld(sessionName: string, reason: string): void {
+  console.warn(`[transport] Enter withheld for ${sessionName}: ${reason}; the pasted message may still be in its input box`);
+}
+
 function enterWithheld(reason: string | undefined): boolean {
   return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
-    || reason.startsWith("draft_") || reason === "managed_compaction_pending");
+    || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === PROMPT_OPENED_BEFORE_ENTER || reason === SCREEN_UNREAD_BEFORE_ENTER);
 }
 
 /** What a send's own result shows reached the seat's input. A send that succeeded without being retained issued the text
@@ -415,6 +435,15 @@ function findCurrentClaudeQuestion(paneContent: string): string | null {
     if (!/^(?: {2}\d+\.\s+\S| {5}\S| {34,}\S|─{3,}$)/.test(line)) break;
   }
   return null;
+}
+
+/** A prompt or menu the program shows in place of its input box, where Enter picks the highlighted answer. Only the readers
+ *  that recognize one whole, at the bottom of the screen: a message that quotes a prompt isn't one.
+ *  Claude's resume picker is left out: it only shows at a launch, and its reader looks at the whole screen. */
+function promptInPlaceOfInput(paneContent: string, runtime: "claude-code" | "codex"): string | null {
+  return runtime === "codex" ? currentCodexCommandApproval(paneContent) ?? currentCodexModelPicker(paneContent)
+    : currentClaudePermissionDialog(paneContent) ?? findCurrentClaudeQuestion(paneContent) ?? currentClaudeModelMenu(paneContent)
+      ?? currentClaudeThemeMenu(paneContent) ?? currentClaudeMcpMenu(paneContent);
 }
 
 // Current Claude status rows need not end in "thinking)" or show "esc to interrupt".
@@ -1543,8 +1572,11 @@ export type TargetSpec =
   | { pod: string; rig?: string }
   | { global: true };
 
+/** A seat of the addressed group that a group send leaves out, and why: its session's status, or that it has none. */
+export interface SkippedSeat { sessionName: string; status: string }
+
 export type ResolveResult =
-  | { ok: true; sessions: Array<{ sessionName: string; rigName: string; nodeLogicalId: string }> }
+  | { ok: true; sessions: Array<{ sessionName: string; rigName: string; nodeLogicalId: string }>; notRunning?: SkippedSeat[] }
   | { ok: false; code: "not_found" | "ambiguous"; error: string };
 
 /** The existing submit-only identity check, also used to inspect startup's own paste.
@@ -1595,7 +1627,7 @@ export function hasExpectedStagedText(pane: string | null, expected: string, run
       //   SANITY    — the segment-count sum must not exceed the piece's own line count
       //               (small slack), and with NO residual anchor must reach at least 60% of
       //               it — a bare unrelated placeholder cannot masquerade as this piece.
-      const placeholderRe = /\[Pasted text #\d+ \+(\d+) lines\]/g;
+      const placeholderRe = /\[Pasted text #\d+ \+(\d+) lines?\]/g;
       const regionFlat = region.replace(/\s+/g, " ");
       const counts = [...regionFlat.matchAll(placeholderRe)].map((m) => Number(m[1]));
       if (counts.length === 0) {
@@ -2553,6 +2585,8 @@ export interface BroadcastResult {
   retained?: number;
   failed: number;
   results: SendResult[];
+  /** A rig, pod or global send: the seats it left out because they weren't running. `total` doesn't count them. */
+  notRunning?: SkippedSeat[];
 }
 
 export interface TransportReadinessChecker {
@@ -2815,17 +2849,11 @@ export class SessionTransport {
     if (allRigs.length === 0) {
       return { ok: false, code: "not_found", error: "No rigs found. Check status with: rig ps" };
     }
-    const sessions: ResolvedTarget[] = [];
-    const seenRigIds = new Set<string>();
-    for (const rig of allRigs) {
-      if (seenRigIds.has(rig.id)) continue;
-      seenRigIds.add(rig.id);
-      sessions.push(...this.collectTransportTargetsForRig(rig.id, rig.name));
-    }
-    if (sessions.length === 0) {
+    const group = this.collectTransportTargets(allRigs);
+    if (group.sessions.length === 0) {
       return { ok: false, code: "not_found", error: "No running sessions found. Check status with: rig ps" };
     }
-    return { ok: true, sessions };
+    return { ok: true, ...group };
   }
 
   private resolveBySessionName(sessionName: string): ResolveResult {
@@ -2914,12 +2942,8 @@ export class SessionTransport {
       };
     }
 
-    const sessions: ResolvedTarget[] = [];
-    for (const rig of rigs) {
-      sessions.push(...this.collectTransportTargetsForRig(rig.id, rig.name));
-    }
-
-    if (sessions.length === 0) {
+    const group = this.collectTransportTargets(rigs);
+    if (group.sessions.length === 0) {
       return {
         ok: false,
         code: "not_found",
@@ -2927,7 +2951,7 @@ export class SessionTransport {
       };
     }
 
-    return { ok: true, sessions };
+    return { ok: true, ...group };
   }
 
   private resolveByPod(podName: string, rigName?: string): ResolveResult {
@@ -2946,22 +2970,8 @@ export class SessionTransport {
       };
     }
 
-    // Collect running sessions across all matching rigs, deduplicated by rig ID
-    const sessions: ResolvedTarget[] = [];
-    const seenRigIds = new Set<string>();
-    for (const rig of rigs) {
-      if (seenRigIds.has(rig.id)) continue;
-      seenRigIds.add(rig.id);
-
-      for (const target of this.collectTransportTargetsForRig(rig.id, rig.name)) {
-        const podPart = target.nodeLogicalId.split(".")[0];
-        if (podPart === podName) {
-          sessions.push(target);
-        }
-      }
-    }
-
-    if (sessions.length === 0) {
+    const group = this.collectTransportTargets(rigs, podName);
+    if (group.sessions.length === 0) {
       return {
         ok: false,
         code: "not_found",
@@ -2969,10 +2979,24 @@ export class SessionTransport {
       };
     }
 
-    return { ok: true, sessions };
+    return { ok: true, ...group };
   }
 
-  private collectTransportTargetsForRig(rigId: string, rigName: string): ResolvedTarget[] {
+  /** The running seats of these rigs (of one pod, when named), deduplicated by rig ID, and the seats left out. A rig with
+   *  no running seat in the group is stopped, so its seats aren't listed as left out. */
+  private collectTransportTargets(rigs: Array<{ id: string; name: string }>, podName?: string): { sessions: ResolvedTarget[]; notRunning?: SkippedSeat[] } {
+    const sessions: ResolvedTarget[] = [];
+    const notRunning: SkippedSeat[] = [];
+    for (const [id, name] of new Map(rigs.map((rig) => [rig.id, rig.name]))) {
+      const found = this.collectTransportTargetsForRig(id, name, podName);
+      if (found.targets.length === 0) continue;
+      sessions.push(...found.targets);
+      notRunning.push(...found.notRunning);
+    }
+    return { sessions, ...(notRunning.length > 0 ? { notRunning } : {}) };
+  }
+
+  private collectTransportTargetsForRig(rigId: string, rigName: string, podName?: string): { targets: ResolvedTarget[]; notRunning: SkippedSeat[] } {
     const rigSessions = this.sessionRegistry.getSessionsForRig(rigId);
     const latestByNode = new Map<string, typeof rigSessions[0]>();
     for (const session of rigSessions) {
@@ -2983,10 +3007,10 @@ export class SessionTransport {
     }
 
     const rig = this.rigRepo.getRig(rigId);
-    if (!rig) return [];
-
     const targets: ResolvedTarget[] = [];
-    for (const node of rig.nodes) {
+    const notRunning: SkippedSeat[] = [];
+    for (const node of rig?.nodes ?? []) {
+      if (podName !== undefined && node.logicalId.split(".")[0] !== podName) continue;
       const binding = this.sessionRegistry.getBindingForNode(node.id);
       const latestSession = latestByNode.get(node.id);
 
@@ -3005,10 +3029,16 @@ export class SessionTransport {
           rigName,
           nodeLogicalId: node.logicalId,
         });
+        continue;
       }
+
+      notRunning.push({
+        sessionName: latestSession?.sessionName ?? `${node.logicalId.replace(".", "-")}@${rigName}`,
+        status: !latestSession ? "never launched" : latestSession.status === "running" ? "no terminal" : latestSession.status,
+      });
     }
 
-    return targets;
+    return { targets, notRunning };
   }
 
   deliveryTarget(sessionName: string) { return this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName) ?? null; }
@@ -4111,7 +4141,7 @@ export class SessionTransport {
     };
     // #14: OpenRig's own earlier message still in the box is submitted before this one, so this one neither joins it nor,
     // under transport.draft_delivery refuse, is refused as if it were a person's draft. Only exactly that text, for the
-    // same occupant, counts (a collapsed label only with no writable client active since its paste); anything else is
+    // same occupant, counts (a collapsed label only if nobody used the terminal since its paste); anything else is
     // left alone and the draft rules apply as before.
     // A caller that cancels before the leftover's Enter gets none: the leftover stays OpenRig's for a later send.
     // Draft-aware preflight can also recognize a paste whose Enter was withheld. That record belongs to the guard,
@@ -4747,7 +4777,7 @@ export class SessionTransport {
     } : undefined;
     // Set once the text write has been handed to the adapter: from then on a throw is not "nothing sent".
     let writeIssued = false;
-    // #14: when OpenRig's paste went in, so a writable client active since then rules a collapsed label out as its own.
+    // #14: when OpenRig's paste went in, so use of the terminal since then rules a collapsed label out as its own.
     const pastedAt = this.now().getTime();
     const tagIssued = (error: unknown): never => {
       if (writeIssued && error && typeof error === "object") (error as { inputAttempted?: boolean }).inputAttempted = true;
@@ -4839,7 +4869,8 @@ export class SessionTransport {
       } else await this.sleep(200);
 
       // With transport.verify_input_box on, one bounded read of the input box and its pane process before
-      // Enter (a 500 ms budget after the 200 ms wait). It only reports: nothing here decides whether Enter is sent.
+      // Enter (a 500 ms budget after the 200 ms wait). What it says about the box only reports. Its screen also serves
+      // the prompt check below, which can withhold Enter.
       // The seat is read from the existing --verify capture taken before the paste (the whole screen); no new read.
       if (inputBoxRuntime && !promptOverride) {
         const read = await this.readWithinDeadline("session_transport.input_box_capture", () => Promise.all([
@@ -4871,6 +4902,31 @@ export class SessionTransport {
             : "prompt-override: answer sent as unbracketed input; no input box was recognized on the screen, so Enter was sent without confirming the staged answer."].filter(Boolean).join(" ");
       }
 
+      // The readiness check ran before the paste, and a busy seat can open a prompt since. With the typing guard's input check
+      // on, the guard reads the box itself before this Enter. A screen that still can't be read after a few tries gets no
+      // Enter either: a prompt may be there. Like the readiness check, it reads dialogs only where the program is declared to
+      // have a reader for them.
+      if (boxRuntime && !promptOverride && declaredCapabilities("typed", boxRuntime).observe.dialog === "supported"
+        && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName)) {
+        // A restore after a compaction goes out over a pane that stayed unreadable for two polls (#2818): its caller already
+        // waited and accepted that, so only a prompt that is seen stops it.
+        const unreadAccepted = opts?.allowUnknownWhileIdle === true;
+        // The setting's read above serves this too; only one that failed is made again, in what is left of the limit.
+        const screen = shownScreen(boxBefore?.pane)
+          ?? await this.screenBeforeEnter(readTarget, (unreadAccepted ? INPUT_BOX_READ_DEADLINE_MS : PRE_ENTER_READ_LIMIT_MS) - (boxBefore ? INPUT_BOX_READ_DEADLINE_MS : 0));
+        if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
+        const prompt = screen ? promptInPlaceOfInput(screen, boxRuntime) : null;
+        if (prompt || (screen === null && !unreadAccepted)) {
+          const why = prompt ? "a prompt opened before Enter" : "the screen couldn't be read before Enter";
+          logEnterWithheld(sessionName, prompt ? PROMPT_OPENED_BEFORE_ENTER : SCREEN_UNREAD_BEFORE_ENTER);
+          if (!opts?.preserveInput && !opts?.typedExactly && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll && sessionMeta.nodeId)
+            this.noteOwnLeftover(sessionMeta.nodeId, text, pastedAt, { state: "unconfirmed", retries: 0, staged: true, reason: why }, boxRuntime);
+          return observe({ ok: false, sessionName, sent: true, inputPhase: "written", reason: prompt ? PROMPT_OPENED_BEFORE_ENTER : SCREEN_UNREAD_BEFORE_ENTER, outcome: "failed", ...(waitMode ? waitEvidence : {}),
+            error: !prompt ? `Text was pasted into '${sessionName}', but its screen couldn't be read afterwards, so Enter was not sent: it could have answered a prompt. The message may still be in the input box; look at the seat before sending it again.`
+              : `Text was pasted into '${sessionName}', but a prompt opened there before Enter (${prompt}), so Enter was not sent. The message may still be in the input box once the prompt is answered; look at the seat before sending it again.` });
+        }
+      }
+
       // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's
       // UserPromptSubmit hook. A Codex seat is confirmed from its input box, and its report counts only once the box no
       // longer shows this message (`confirmTypedSubmission`). A typed message only: an audited prompt answer and managed compaction's own input keep
@@ -4899,6 +4955,7 @@ export class SessionTransport {
         promptSubmit?.stop();
         if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));
         const policyRefusal = enterWithheld(submitResult.code);
+        if (policyRefusal) logEnterWithheld(sessionName, submitResult.code!);
         return observe({
           ok: false,
           sessionName,
@@ -5071,7 +5128,7 @@ export class SessionTransport {
 
   /** Where OpenRig's own typed text stands in a Claude seat's input box (#14): `full` (this text), `collapsed` (only
    *  Claude's collapsed label for a paste of its line count), `clear`, `other` (anything else, a person's paste of the
-   *  same shape included) or `unreadable`. `full` and `collapsed` also need no writable client active since the paste,
+   *  same shape included) or `unreadable`. `full` and `collapsed` also need nobody to have used the terminal since the paste,
    *  the draft-aware guard's rule for a late label (#1871/#2429): the text compare ignores whitespace so a wrapped row
    *  still matches, so a person's edit of only spaces or line breaks reads the same, and a label shows no text at all. */
   private async ownTypedText(sessionName: string, pane: string | null, text: string, pastedAt: number,
@@ -5100,11 +5157,11 @@ export class SessionTransport {
       shown = state === "staged" ? "full" : startupOwnCollapsedPaste(pane, text, "claude-code") ? "collapsed" : null;
       if (!shown) return startupNoInputLine(pane, "claude-code") ? "unreadable" : "other";
     }
-    if (typeof this.tmuxAdapter.lastClientActivity !== "function") return "other";
+    if (typeof this.tmuxAdapter.lastTerminalActivity !== "function") return "other";
     try {
-      const last = await this.tmuxAdapter.lastClientActivity(sessionName);
+      const last = await this.tmuxAdapter.lastTerminalActivity(sessionName);
       // tmux reports whole seconds, so activity in the paste's own second counts as after it.
-      return last === null || last + 1000 < pastedAt ? shown : "other";
+      return last + 1000 < pastedAt ? shown : "other";
     } catch {
       return "other";
     }
@@ -5134,16 +5191,29 @@ export class SessionTransport {
     try { return this.verifyInputBox?.() === true; } catch { return false; }
   }
 
-  /** One input-box read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
-   *  error; an abandoned read is ignored. A read never decides whether Enter is sent. */
-  private async readWithinDeadline<T>(site: string, read: () => Promise<T>): Promise<T | null> {
+  /** The seat's screen just before Enter, or null when no read showed one within `limitMs`. */
+  private async screenBeforeEnter(readTarget: string, limitMs: number): Promise<string | null> {
+    for (let left = limitMs; left > 0;) {
+      const started = performance.now();
+      const screen = await this.readWithinDeadline("session_transport.pre_submit_capture",
+        () => this.tmuxAdapter.capturePaneContent(readTarget, 50), left);
+      if (shownScreen(screen)) return screen;
+      left -= performance.now() - started + PRE_ENTER_READ_RETRY_MS;
+      if (left > 0) await this.sleep(PRE_ENTER_READ_RETRY_MS);
+    }
+    return null;
+  }
+
+  /** One screen read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
+   *  error; an abandoned read is ignored. */
+  private async readWithinDeadline<T>(site: string, read: () => Promise<T>, deadlineMs = INPUT_BOX_READ_DEADLINE_MS): Promise<T | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const pending = this.runStage(site, read);
       pending.catch(() => undefined);
       return await Promise.race([
         pending,
-        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), INPUT_BOX_READ_DEADLINE_MS); }),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), deadlineMs); }),
       ]);
     } catch {
       return null;
@@ -6114,6 +6184,7 @@ export class SessionTransport {
       retained: results.filter(r => r.outcome === "retained").length,
       failed: results.filter((r) => !r.ok).length,
       results,
+      ...(resolved.notRunning ? { notRunning: resolved.notRunning } : {}),
     };
   }
 

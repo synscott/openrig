@@ -89,7 +89,7 @@ function setup(rows: () => NativeProcessRow[], opts: { stored?: string | null; a
     capturePaneContent: async () => (opts.boxShowsText && pasted ? "• Previous turn\n\n› next task\n\n  gpt-5.5 xhigh fast · ~/project\n  ? for shortcuts" : "idle prompt\n❯ "), getPanePid: async () => { panePidReads += 1; await opts.panePidGate?.(panePidReads); return 1135; },
     listPanes: async () => { paneListings += 1; await opts.listPanesGate?.(paneListings); return [{ id: "%1" }]; },
     getPaneCommand: async () => { paneCommandReads += 1; await opts.paneCommandGate?.(paneCommandReads); return "bash"; },
-    lastClientActivity: async () => null,
+    lastTerminalActivity: async () => 0,
   } as unknown as TmuxAdapter;
   const listProcesses = vi.fn(async () => rows());
   const activity = new AgentActivityStore({ db, eventBus });

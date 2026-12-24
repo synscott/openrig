@@ -5,8 +5,8 @@ written here would soon be out of date:
 
 - The running build: `rig --version`, the commit in brackets.
 - The build before it: `~/openrig-builds/standby/bin/rig --version`, if the last switch used `switch-build.mjs`. Otherwise
-  `ls -dt ~/openrig-builds/*/` lists the kept tarballs' folders, newest first, each named for its commit. Take the newest one
-  below the running build's.
+  `ls -t ~/openrig-builds/*/openrig-cli-*.tgz` lists the kept tarballs, newest first, each in a folder named for its commit.
+  Take the newest one below the running build's.
 
 Go back with [the 0.8.4 runbook](upgrade-0.8.4.md#go-back). It keeps the live database, also when there are migrations
 between the two builds.

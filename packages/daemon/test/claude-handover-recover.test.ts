@@ -24,6 +24,10 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { queueRoutes } from "../src/routes/queue.js";
+import { watchdogRoutes } from "../src/routes/watchdog.js";
 import { abandonOpenHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SessionAddressConflict } from "../src/domain/session-registry.js";
@@ -247,6 +251,80 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     expect(await service().recover({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: false, code: "no_handover_to_recover" });
   });
 
+  // The running successor can work before anyone recovers it. The seat still has its predecessor's generation then, so
+  // only the generation its own requests carry tells the two agents' work apart.
+  describe("work the successor did before the recovery", () => {
+    function store() {
+      const resolve = (session: string) => sessionRegistry.currentOccupantGenerationForSession(session);
+      const queue = new QueueRepository(db, eventBus, { validateRig: () => true, resolveOccupantGeneration: resolve });
+      const jobs = new WatchdogJobsRepository(db, undefined, resolve);
+      queue.attachWatchdogJobsRepository(jobs);
+      const invalidator = new DefaultOccupantInvalidator({ enforcer: { invalidateOccupant() {} }, contextUsage: { invalidateOccupantSidecar() {} },
+        watchdog: jobs, queue, addresses: sessionRegistry, generations: sessionRegistry });
+      const app = new Hono();
+      app.use("*", async (c, go) => {
+        for (const [key, value] of Object.entries({ db, eventBus, sessionRegistry, queueRepo: queue, watchdogJobsRepo: jobs })) c.set(key as never, value as never);
+        await go();
+      });
+      app.route("/queue", queueRoutes());
+      app.route("/watchdog", watchdogRoutes());
+      /** As the CLI in a seat asks: its session name, and the generation it was launched with. */
+      const post = async (path: string, generation: string, body: Record<string, unknown>) => {
+        const res = await app.request(path, { method: "POST", body: JSON.stringify(body),
+          headers: { "content-type": "application/json", "x-openrig-session": SEAT, "x-openrig-occupant-generation": generation } });
+        const answer = await res.json() as Record<string, unknown>;
+        expect(res.ok, JSON.stringify(answer)).toBe(true);
+        return answer;
+      };
+      const row = async () => (await queue.create({ sourceSession: "orch-lead@seat-rig", destinationSession: SEAT, body: "work", nudge: false })).qitemId;
+      /** One reminder, one claimed row, and one row taken up again from blocked: the three places a generation is stamped. */
+      const work = async (generation: string) => {
+        const [claimed, resumed] = [await row(), await row()];
+        const { jobId } = await post("/watchdog/register", generation, { policy: "periodic-reminder", targetSession: SEAT, intervalSeconds: 600,
+          registeredBySession: SEAT, specYaml: `policy: periodic-reminder\ntarget:\n  session: ${JSON.stringify(SEAT)}\nmessage: "own reminder"\n` });
+        await post(`/queue/${claimed}/claim`, generation, {});
+        queue.update({ qitemId: resumed, actorSession: SEAT, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: check CI", wakeAfterSeconds: 1800 });
+        await post(`/queue/${resumed}/update`, generation, { state: "in-progress", transitionNote: "continuing" });
+        return () => ({ job: (db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(jobId) as { state: string }).state,
+          claimed: queue.getById(claimed)!.state, resumed: queue.getById(resumed)!.state });
+      };
+      return { invalidator, work };
+    }
+
+    it("stays its own when it is recovered, and its predecessor's ends", async () => {
+      const { invalidator, work } = store();
+      const predecessors = await work(sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid);
+      const generation = await failedHandover();
+      const successors = await work(generation);
+
+      expect(await service({ occupantInvalidator: invalidator }).recover({ seatRef: SEAT, reason: "adopt the running successor" })).toMatchObject({ ok: true });
+
+      expect(successors()).toEqual({ job: "active", claimed: "in-progress", resumed: "in-progress" });
+      expect(predecessors()).toEqual({ job: "stopped", claimed: "pending", resumed: "pending" });
+    });
+
+    it("ends with it when it is never recovered and the seat is handed over again", async () => {
+      const { invalidator, work } = store();
+      const retiring = sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid;
+      const lost = await work(await failedHandover());
+
+      invalidator.invalidateRetiringOccupant({ retiringSessionName: SEAT, successorSessionName: SEAT, retiringGeneration: retiring, successorGeneration: "next" });
+
+      expect(lost()).toEqual({ job: "stopped", claimed: "pending", resumed: "pending" });
+    });
+
+    it("a generation the seat's open handover doesn't name is not taken from the request", async () => {
+      const { invalidator, work } = store();
+      const retiring = sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid;
+      await failedHandover();
+      const stamped = await work("not-this-seats");
+
+      invalidator.invalidateRetiringOccupant({ retiringSessionName: SEAT, successorSessionName: SEAT, retiringGeneration: retiring });
+
+      expect(stamped()).toEqual({ job: "stopped", claimed: "pending", resumed: "pending" });
+    });
+  });
+
   // The adopted successor's generation goes into the seat's tmux session, so a later pane or relaunch there starts
   // as it. A failed write is a warning on the committed recovery, which stands.
   it.each([true, false])("the recovery names the adopted successor's generation in the seat's session (write ok: %s)", async (ok) => {
@@ -265,6 +343,58 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
   // CodeRabbit on #3044 (the activity grant): only a Claude successor is adopted, and the Claude launch issues no
   // run-bound activity grant, so the failure revoked none and the recovered seat has none to restore. The recovery
   // refuses any other runtime, which keeps it that way.
+  /** A handover cut off by a daemon stop: from the first time `stopped` holds at a wait, the old service never goes on. */
+  async function interruptedHandover(source: string, stopped: () => boolean): Promise<string> {
+    let cut!: () => void;
+    const reached = new Promise<void>((resolve) => { cut = resolve; });
+    void service({ sleep: async (ms) => {
+      if (stopped()) { cut(); return new Promise<void>(() => {}); }
+      elapsed += ms; vi.setSystemTime(startedAtMs + elapsed);
+    } }).handover({ seatRef: SEAT, source, reason: "context-wall" });
+    await reached;
+    elapsed = nativeAt + 1000;
+    vi.setSystemTime(startedAtMs + elapsed);
+    return (calls.respawnPane.mock.calls[0]?.[2] as { env: Record<string, string> }).env.OPENRIG_OCCUPANT_GENERATION!;
+  }
+
+  describe("a daemon stop during the handover", () => {
+    it.each(["fresh", "rebuild"])("%s: the successor it had launched is named at the next start and can be adopted", async (source) => {
+      const generation = await interruptedHandover(source, () => requested);
+      expect(sessionRegistry.isOccupantGenerationRegistered(nodeId, generation)).toBe(false);
+      const next = service();
+      expect(next.interruptedHandovers()).toEqual([expect.stringContaining(`rig seat handover '${SEAT}' --recover`)]);
+
+      const before = inputs();
+      const result = await next.recover({ seatRef: SEAT, reason: "adopt it" });
+      if (!result.ok || !("result" in result)) throw new Error(`expected a committed recovery: ${JSON.stringify(result)}`);
+      expect(result.result.recoveredFrom).toMatchObject({ failureCode: "handover_interrupted" });
+      expect(sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid).toBe(generation);
+      expect(inputs()).toEqual(before);
+      expect(service().interruptedHandovers()).toEqual([]);
+    });
+
+    it("before it launched a successor, nothing is offered", async () => {
+      vi.mocked(tmuxRef.respawnPane).mockImplementation(() => new Promise(() => {}));
+      void service().handover({ seatRef: SEAT, source: "fresh", reason: "context-wall" });
+      await vi.waitFor(() => expect(tmuxRef.respawnPane).toHaveBeenCalled());
+      expect(service().interruptedHandovers()).toEqual([]);
+      expect(await service().recover({ seatRef: SEAT, reason: "adopt it" })).toMatchObject({ ok: false, code: "no_handover_to_recover" });
+    });
+
+    it("a handover that ended by itself, committed or failed, isn't reported as cut off", async () => {
+      await failedHandover();
+      expect(service().interruptedHandovers()).toEqual([]);
+      expect(openHandoverAttempt(db, nodeId)).toMatchObject({ failureCode: "successor_not_ready" });
+
+      requested = false; elapsed = 0; nativeAt = 0;
+      const again = await service().handover({ seatRef: SEAT, source: "fresh", reason: "once more" });
+      expect(again).toMatchObject({ ok: true });
+      expect(service().interruptedHandovers()).toEqual([]);
+      expect(openHandoverAttempt(db, nodeId)).toBeNull();
+      expect(db.prepare("SELECT phase FROM seat_handover_attempts").all()).toEqual([{ phase: "abandoned" }]);
+    });
+  });
+
   it("adopts a Claude successor with no activity grant to restore, and refuses a seat whose runtime is no longer Claude", async () => {
     await failedHandover();
     expect(db.prepare("SELECT COUNT(*) AS n FROM activity_grants WHERE node_id = ?").get(nodeId)).toEqual({ n: 0 });

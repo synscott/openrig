@@ -33,6 +33,7 @@ function fixture() {
   let onLoad: (() => void) | undefined;
   let renderPaste: ((text: string) => string) | undefined;
   const tmux = new TmuxAdapter(async command => {
+    if (command.includes("#{session_activity}")) return "1\n"; // tmux always knows it: nobody has used this terminal
     if (command.includes("load-buffer")) onLoad?.();
     if (command.includes("paste-buffer")) {
       const name = command.includes("%2") ? "b" : "a";

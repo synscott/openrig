@@ -223,7 +223,9 @@ describe("ordinary transport under current and historical questions", () => {
         expect(paste).toHaveBeenCalledTimes(sent ? 1 : 0);
         expect(enter).toHaveBeenCalledTimes(sent ? 1 : 0);
         if (!sent) expect(result.reason).toBe("target_needs_input");
-        expect(capture).toHaveBeenCalledTimes(freshDialogCheck ? 1 : hook.name.startsWith("fresh_") ? 0 : 1);
+        // A send that pastes reads the screen once more before Enter, for a prompt that opened since.
+        const readiness = freshDialogCheck ? 1 : hook.name.startsWith("fresh_") ? 0 : 1;
+        expect(capture).toHaveBeenCalledTimes(readiness + (sent ? 1 : 0));
       } finally { db.close(); }
     });
   }

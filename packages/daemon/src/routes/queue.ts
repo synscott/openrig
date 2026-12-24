@@ -6,7 +6,7 @@ import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
 import { classifierOccupant } from "../domain/classification-sources.js";
-import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
+import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal, unadoptedCallerGeneration } from "./runtime-switch-custody.js";
 import { queueWriterRuntime, resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import type { ClassifierLeaseManager } from "../domain/classifier-lease-manager.js";
 import { streamSSE } from "hono/streaming";
@@ -2536,7 +2536,8 @@ export function queueRoutes(opts: {
     const destinationSession = identity.session;
     { const held = switchCustody(c, destinationSession); if (held) return held; }
     try {
-      const item = getRepo(c).claim({ qitemId, destinationSession, ...resolveQueueWriterIdentity(c, identity) });
+      const item = getRepo(c).claim({ qitemId, destinationSession, claimantGeneration: unadoptedCallerGeneration(c, destinationSession),
+        ...resolveQueueWriterIdentity(c, identity) });
       return c.json(item);
     } catch (err) {
       return errorResponse(c, err);
@@ -2631,6 +2632,7 @@ export function queueRoutes(opts: {
       const item = getRepo(c).update({
         qitemId: target.qitemId,
         actorSession,
+        actorGeneration: unadoptedCallerGeneration(c, actorSession),
         state: body.state,
         // Optional compare-and-set: the repository checks it inside the update's transaction.
         expectState: body.expectState,

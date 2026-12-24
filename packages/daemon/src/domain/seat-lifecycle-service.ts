@@ -61,6 +61,7 @@ import {
   claudeCommandSessionToken, codexProcessResumeToken, processArgv,
 } from "./native-process-lineage.js";
 import { defaultInPlaceRestartIo } from "./seat-restart-in-place.js";
+import type { ResumeMetadataRefresher } from "./resume-metadata-refresher.js";
 import nodePath from "node:path";
 import { readNodeStartupSnapshot } from "./restore-guidance.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
@@ -163,6 +164,8 @@ export interface SeatLifecycleDeps {
   inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
   /** The hook bridge: a Claude in-place restart ends the seat's in-memory waiter arm before its stop (#3766). */
   hookBridge?: { retireArm(nodeId: string): void } | null;
+  /** Finds the conversation a Claude seat is in now, so its restart in place doesn't resume an older one. */
+  resumeMetadataRefresher?: Pick<ResumeMetadataRefresher, "followOwnClaude" | "previewOwnClaude">;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
   transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPathForSession(threadId: string, sessionName: string): string | null | Promise<string | null> };
@@ -485,6 +488,7 @@ export class SeatLifecycleService {
   private readonly inPlaceRestartIo?: Partial<InPlaceRestartIo>;
   private readonly claudeRestartIo?: Partial<ClaudeRestartIo>;
   private readonly hookBridge?: { retireArm(nodeId: string): void } | null;
+  private readonly resumeMetadataRefresher: SeatLifecycleDeps["resumeMetadataRefresher"];
   private readonly inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
   private readonly inPlaceRestartDaemonStartedAt?: Date;
   private readonly transcripts: SeatLifecycleDeps["transcripts"] | null;
@@ -514,6 +518,7 @@ export class SeatLifecycleService {
     this.inPlaceRestartIo = deps.inPlaceRestartIo;
     this.claudeRestartIo = deps.claudeRestartIo;
     this.hookBridge = deps.hookBridge;
+    this.resumeMetadataRefresher = deps.resumeMetadataRefresher;
     this.inPlaceRestartTiming = deps.inPlaceRestartTiming;
     this.inPlaceRestartDaemonStartedAt = deps.inPlaceRestartDaemonStartedAt;
     this.transcripts = deps.transcripts ?? null;
@@ -2804,6 +2809,7 @@ export class SeatLifecycleService {
       claude: adapter as InPlaceClaudeLauncher, activity, listProcesses: this.listProcesses,
       ...(this.claudeRestartIo ? { io: this.claudeRestartIo } : {}),
       ...(this.hookBridge ? { hookBridge: this.hookBridge } : {}),
+      ...(this.resumeMetadataRefresher ? { conversations: this.resumeMetadataRefresher } : {}),
       ...(this.inPlaceRestartTiming ? { timing: this.inPlaceRestartTiming } : {}),
       ...(this.inPlaceRestartDaemonStartedAt ? { daemonStartedAt: this.inPlaceRestartDaemonStartedAt } : {}),
     });

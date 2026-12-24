@@ -146,6 +146,8 @@ export interface RegisterWatchdogJobInput {
   activeWakeIntervalSeconds?: number | null;
   scanIntervalSeconds?: number | null;
   registeredBySession: string;
+  /** The registrant's own generation when its seat's registered one isn't its (SessionRegistry.unadoptedSuccessorGeneration). */
+  registrantGeneration?: string;
   /** (i-c) opt-in: the occupant-generation this wake is bound to. Omit/null = ROLE-bound (the common
    *  case — fires at whoever occupies the seat, unchanged). Non-null opts into the fire-time gen-gate. */
   targetGenerationUuid?: string | null;
@@ -486,7 +488,7 @@ export class WatchdogJobsRepository {
     // (e/Class-B): stamp the ARMING occupant's generation so a swap can drop THIS gen's armed jobs
     // (a stale wake firing into the successor's context is the ghost). NULL when unresolved/pre-063.
     const registeredByGeneration = this.hasGenColumn
-      ? (this.resolveOccupantGeneration?.(input.registeredBySession) ?? null)
+      ? (input.registrantGeneration ?? this.resolveOccupantGeneration?.(input.registeredBySession) ?? null)
       : null;
     // (i-c) opt-in TARGET generation: caller-supplied (NULL = role-bound). Stored only when the 066
     // column exists; pre-066 dbs silently degrade the opt-in to role-bound. 066 ⟹ 063 (additive order).
@@ -634,6 +636,18 @@ export class WatchdogJobsRepository {
          WHERE job_id = ?`,
       )
       .run(occupantGeneration, firedAt, firedAt, jobId);
+  }
+
+  /** Takes back the fire `recordThresholdFire` stamped before a send that typed nothing: `job`, read before the stamp, has
+   *  the fire to put back. The evaluation time stays, so the next try waits its interval. */
+  undoThresholdFire(job: Pick<WatchdogJob, "jobId" | "lastFiredGeneration" | "lastFireAt">, stampedGeneration: string, stampedAt: string): void {
+    this.db
+      .prepare(
+        `UPDATE watchdog_jobs
+         SET last_fired_generation_uuid = ?, last_fire_at = ?
+         WHERE job_id = ? AND last_fired_generation_uuid = ? AND last_fire_at = ?`,
+      )
+      .run(job.lastFiredGeneration, job.lastFireAt, job.jobId, stampedGeneration, stampedAt);
   }
 
   /**

@@ -9,7 +9,8 @@
 // message). This bridge READS that marker on SessionStart (matcher=compact)
 // and UserPromptSubmit and injects ONE restore directive into Claude context
 // via hookSpecificOutput.additionalContext. PostCompact is a cheap marker
-// timestamp hook. It resolves ONLY this seat's marker (never delivers
+// timestamp hook. A prompt delivers only after the compaction the packet was made
+// for (noteCompacted). It resolves ONLY this seat's marker (never delivers
 // another seat's restore state) and surfaces the per-seat restore-map pointer.
 
 const fs = require("node:fs");
@@ -183,6 +184,17 @@ function noteReported(job, state) {
   try { writeJsonAtomic(job.reportPath, { jobId: job.jobId, state, reportedAt: nowIso() }); } catch { /* reported again next time */ }
 }
 
+// Claude can prepare an automatic compaction well before it compacts, so PreCompact may be followed by hours of ordinary
+// prompts. SessionStart (its hook matches only compact) and PostCompact run once it has compacted; the build's own file
+// records that, for the prompts after it.
+function compactedPath(job) {
+  return job.resultPath.replace(/(\.result)?\.json$/, ".compacted.json");
+}
+
+function noteCompacted(job, eventName) {
+  try { writeJsonAtomic(compactedPath(job), { jobId: job.jobId, event: eventName, at: nowIso() }); } catch { /* the next of the two events, if any, records it */ }
+}
+
 function writeMarker(marker) {
   writeJsonAtomic(marker.filePath, marker.data);
 }
@@ -321,10 +333,16 @@ async function main() {
   // A Claude started elsewhere inside this seat is not the seat: leave its markers alone.
   if (!runsForThisSeatsProject()) return;
   const payload = parseJson(await readStdin());
+  // Nor is a subagent, which shares the seat's session; agent_id marks its events.
+  if (payload.agent_id) return;
   const eventName = hookEventName(payload);
   const found = findSentinel(payload);
   const sentinel = found && premiseMatches(found.data, payload) ? found : null;
   const job = packetJobOf(sentinel);
+  if (job) {
+    if (eventName !== "UserPromptSubmit") noteCompacted(job, eventName);
+    else if (!fs.existsSync(compactedPath(job))) return; // not compacted yet: the offer, or the build's state, waits
+  }
   let marker = findMarker(payload);
   if (job) marker = markerForJob(job, marker, payload);
   if (!marker) {

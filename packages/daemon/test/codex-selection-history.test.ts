@@ -57,8 +57,8 @@ const frames: Frame[] = [
   { id: "wrong runtime does not gain Codex history scope", runtime: "claude-code", pane: supported, needsInput: true },
   { id: "draft fallback stays sendable", pane: box.replace("Ask Codex to do anything", "typed draft"), needsInput: false },
   { id: "unknown fallback stays sendable", pane: "Unrecognized terminal content", needsInput: false },
-  { id: "null capture stays sendable", pane: null, needsInput: false },
-  { id: "failed capture stays sendable", pane: null, captureFails: true, needsInput: false },
+  { id: "null capture is pasted without Enter", pane: null, needsInput: false },
+  { id: "failed capture is pasted without Enter", pane: null, captureFails: true, needsInput: false },
 ];
 for (const name of ["after-enter-0.4s.J.txt", "after-enter-15s.J.txt"]) {
   const lines = readFileSync(new URL(`./fixtures/input-box/codex-0.160.0/${name}`, import.meta.url), "utf8").split("\n");
@@ -139,9 +139,13 @@ describe("Codex adjacent normal-frame selection history through rig-send HTTP", 
         (frame.id === "tall Claude picker" || frame.id === "clipped Claude permission");
       const refuse = hook === "permission" || (hook === "none" && frame.needsInput) ||
         (hook === "running" && currentClaudePrompt);
-      expect(result.response.status).toBe(refuse ? 409 : 200);
-      expect(result.body).toMatchObject(refuse ? { ok: false, reason: "target_needs_input" } : { ok: true });
+      // A screen nobody can read could hold a prompt, so its Enter is withheld.
+      const unread = !refuse && frame.pane === null;
+      expect(result.response.status).toBe(refuse || unread ? 409 : 200);
+      expect(result.body).toMatchObject(refuse ? { ok: false, reason: "target_needs_input" }
+        : unread ? { ok: false, sent: true, reason: "screen_unread_before_enter" } : { ok: true });
       if (refuse) expect(result.effects).toEqual([]);
+      else if (unread) expect(result.effects.map(effect => effect.kind)).toEqual(["paste"]);
       else {
         expect(result.effects.map(effect => effect.kind)).toEqual(["paste", "keys"]);
         expect(result.effects[0]).toMatchObject({ text: "ordinary status update" });

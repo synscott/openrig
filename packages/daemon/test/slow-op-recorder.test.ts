@@ -8,7 +8,9 @@ import type { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createDaemon } from "../src/startup.js";
-import { createSlowOpRequestMiddleware } from "../src/domain/slow-op-recorder.js";
+import { listNativeProcessesOrThrow } from "../src/domain/native-process-lineage.js";
+import { createSlowOpRequestMiddleware, SlowOpRecorder } from "../src/domain/slow-op-recorder.js";
+import { configureSyncSiteRecorder, runAsyncSiteWhenSlow } from "../src/domain/sync-site-wrap.js";
 
 const expectedSites = new Map<string, string[]>([
   ["adapters/codex-resume.ts", ["codex.resume.profile_preflight"]],
@@ -309,6 +311,35 @@ describe("SlowOpRecorder locked instrumentation contract", () => {
     const records = (await readRecords(logPath)).filter((record) => record.site === "queue.decision_revision.replies");
     expect(records.map((record) => [record.phase, record.durationMs, record.outcome])).toEqual([["end", 250, "ok"], ["end", 400, "failed"]]);
     await recorder.close();
+  });
+
+  it.each([
+    { name: "leaves out a quick process listing", slowThresholdMs: 60_000, expected: [] },
+    { name: "records a slow process listing", slowThresholdMs: 0, expected: [["codex.runtime.list_processes", "ok"]] },
+  ])("$name", async ({ slowThresholdMs, expected }) => {
+    const logPath = path.join(tempDir(), "slow-operations.jsonl");
+    const recorder = new SlowOpRecorder({ logPath, slowThresholdMs });
+    configureSyncSiteRecorder(recorder);
+    try {
+      expect((await listNativeProcessesOrThrow()).length).toBeGreaterThan(0);
+    } finally {
+      configureSyncSiteRecorder(undefined);
+      await recorder.close();
+    }
+    expect((await readRecords(logPath)).map((record) => [record.site, record.outcome])).toEqual(expected);
+  });
+
+  it("records a quick failure of a site that otherwise records only slow calls", async () => {
+    const logPath = path.join(tempDir(), "slow-operations.jsonl");
+    const recorder = new SlowOpRecorder({ logPath, slowThresholdMs: 60_000 });
+    configureSyncSiteRecorder(recorder);
+    try {
+      await expect(runAsyncSiteWhenSlow("test.listing", async () => { throw new Error("read failed"); })).rejects.toThrow("read failed");
+    } finally {
+      configureSyncSiteRecorder(undefined);
+      await recorder.close();
+    }
+    expect((await readRecords(logPath)).map((record) => [record.site, record.outcome])).toEqual([["test.listing", "failed"]]);
   });
 
   // The request-timing MIDDLEWARE CONTRACT, hermetic + deterministic. The prior "real server" form

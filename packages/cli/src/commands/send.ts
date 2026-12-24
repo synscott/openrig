@@ -855,7 +855,10 @@ async function detectStagedAtPrompt(
     return { state: "unchecked", why: (cap.data?.["error"] as string | undefined) ?? `capture HTTP ${cap.status}` };
   }
   // r2 F3: isolate the CURRENT input region FIRST — from the LAST prompt-marker
-  // line to the end of the pane. Everything above it is history; a stale
+  // line to the input box's closing line, or the end of the pane when it draws
+  // none, as the daemon's submit check does (hasExpectedStagedText): a short
+  // message can also be part of the footer below ("ok" in "12k tokens").
+  // Everything above the prompt is history; a stale
   // pasted-text placeholder in scrollback is never staged evidence, and the
   // guarded submit must never fire on history.
   const lines = pane.split("\n");
@@ -864,7 +867,8 @@ async function detectStagedAtPrompt(
     if (PROMPT_LINE_PATTERN.test(lines[i]!)) { lastPrompt = i; break; }
   }
   if (lastPrompt === -1) return { state: "unchecked", why: "no input prompt was visible in the capture" };
-  const inputRegionRaw = lines.slice(lastPrompt).join("\n").replace(PROMPT_LINE_PATTERN, "");
+  const closingLine = lines.findIndex((line, i) => i > lastPrompt && /^[─═-]{10,}$/.test(line.trim()));
+  const inputRegionRaw = lines.slice(lastPrompt, closingLine === -1 ? undefined : closingLine).join("\n").replace(PROMPT_LINE_PATTERN, "");
   // IDENTITY FIRST (round-2 F2, desk-binding): the literal-residual match uses
   // the daemon submit-precheck's own normalization (strip ALL whitespace,
   // contiguous containment) so a detector-positive is compatible with the
@@ -878,7 +882,7 @@ async function detectStagedAtPrompt(
   // binds to the same bytes the submit guard would verify. An unrelated
   // placeholder (someone else's staged content) is UNVERIFIABLE — never
   // staged-as-this-send, and the guarded submit must never fire on it.
-  const placeholder = inputRegionRaw.match(/\[Pasted text #\d+ \+(\d+) lines\]/);
+  const placeholder = inputRegionRaw.match(/\[Pasted text #\d+ \+(\d+) lines?\]/);
   if (placeholder) {
     const extra = Number(placeholder[1]);
     const binds = identity.expectedLines > 1 && Math.abs(extra - identity.expectedLines) <= 2;
@@ -1329,7 +1333,7 @@ async function runFanOutSend(params: {
   // Neither a staged-unresolved recipient nor an unconfirmed typed submission is confirmed delivery.
   const deliveredCount = Math.max(0, ((data["sent"] as number) ?? 0) - unresolvedCount - typedUnconfirmedCount);
   const reportedUnconfirmedCount = unconfirmedCount + typedUnconfirmedCount;
-  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${reportedUnconfirmedCount > 0 ? `, ${reportedUnconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}`);
+  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${reportedUnconfirmedCount > 0 ? `, ${reportedUnconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}${notRunningSuffix(data)}`);
   // S2 (OPR.0.5.4.3): surface additive advisories (e.g. the unknown-sender
   // sign-it notice) — an env-less operator must see it, not "sent" lines alone.
   const fanoutAdvisory = data["warning"] as string | undefined;
@@ -1346,6 +1350,12 @@ async function runFanOutSend(params: {
 export function heldSuffix(results: Array<{ outcome?: string }>): string {
   const held = results.filter((r) => r.outcome === "retained").length;
   return held > 0 ? `, ${held} held` : "";
+}
+
+/** The seats of a rig, pod or global send that were left out because they weren't running. An older daemon doesn't name them. */
+export function notRunningSuffix(data: Record<string, unknown>): string {
+  const seats = (data["notRunning"] as Array<{ sessionName: string; status: string }> | undefined) ?? [];
+  return seats.length > 0 ? `; not running: ${seats.map((seat) => `${seat.sessionName} (${seat.status})`).join(", ")}` : "";
 }
 
 function parseWaitForIdleMs(value: string | undefined): number | undefined | null {

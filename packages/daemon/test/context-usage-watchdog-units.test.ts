@@ -2,7 +2,8 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
-import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
+import { WatchdogPolicyEngine, type DeliveryOutcome } from "../src/domain/watchdog-policy-engine.js";
+import { isDue } from "../src/domain/watchdog-scheduler.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
 
@@ -25,6 +26,8 @@ describe("context-usage-threshold token/percent units", () => {
   let sample: typeof FRESH_SAMPLE | null;
   let deliveries: Array<{ targetSession: string; message: string }>;
   let clock: Date;
+  /** What a queue row parked on the watch is told of its attempts. */
+  let wakeAttempts: string[];
 
   beforeEach(() => {
     db = createAllMigrationsTestDb();
@@ -42,6 +45,7 @@ describe("context-usage-threshold token/percent units", () => {
     generation = "gen-1";
     sample = { ...FRESH_SAMPLE };
     deliveries = [];
+    wakeAttempts = [];
     clock = new Date("2026-08-28T09:31:00.000Z");
   });
 
@@ -49,22 +53,23 @@ describe("context-usage-threshold token/percent units", () => {
     db.close();
   });
 
-  function engine() {
+  function engine(result: DeliveryOutcome = { status: "ok" }) {
     return new WatchdogPolicyEngine({
       jobsRepo: repo,
       historyLog: history,
       eventBus: bus,
       deliver: async (request) => {
-        deliveries.push(request);
-        return { status: "ok" as const };
+        if (result.status === "ok") deliveries.push(request);
+        return result;
       },
+      onWakeAttempt: ({ deliveryStatus }) => { wakeAttempts.push(deliveryStatus); },
       resolveTargetGeneration: () => generation,
       resolveContextUsage: () => sample,
       now: () => clock,
     });
   }
 
-  function register(input: { thresholdTokens?: number; thresholdPercent?: number; activeWakeIntervalSeconds?: number } = {}, extraSpec = "") {
+  function register(input: { thresholdTokens?: number; thresholdPercent?: number; activeWakeIntervalSeconds?: number; requiresJobId?: string } = {}, extraSpec = "") {
     return repo.register({
       policy: "context-usage-threshold",
       specYaml:
@@ -76,6 +81,7 @@ describe("context-usage-threshold token/percent units", () => {
       thresholdTokens: input.thresholdTokens ?? null,
       thresholdPercent: input.thresholdPercent ?? null,
       activeWakeIntervalSeconds: input.activeWakeIntervalSeconds ?? null,
+      requiresJobId: input.requiresJobId ?? null,
     });
   }
 
@@ -103,6 +109,50 @@ describe("context-usage-threshold token/percent units", () => {
     const second = await engine().evaluate(repo.getByIdOrThrow(job.jobId));
     expect(second.outcome.action).toBe("skip");
     expect(deliveries).toHaveLength(1);
+  });
+
+  it.each<[string, string, DeliveryOutcome]>([
+    ["refused for a draft", "refused", { status: "failed", sent: false, inputPhase: "not_reached", error: "Refused: 'target@rig' is at an interactive prompt (prompt_draft). No text was sent." }],
+    ["held", "skipped", { status: "retained", sent: false, inputPhase: "not_reached", outboxIds: ["held-1"] }],
+  ])("a notice %s before it was typed isn't a fire: it's tried again an interval later, and the job that requires it waits", async (_how, outcome, unsent) => {
+    const watch = register({ thresholdTokens: 400_000 });
+    const dependent = register({ thresholdTokens: 400_000, requiresJobId: watch.jobId });
+    const stored = () => repo.getByIdOrThrow(watch.jobId);
+    await engine().evaluate(stored());
+    expect(deliveries).toHaveLength(1);
+    const firedAt = clock.toISOString();
+
+    generation = "gen-2";
+    clock = new Date(clock.getTime() + 60_000);
+    await engine(unsent).evaluate(stored());
+    expect(stored()).toMatchObject({ lastFiredGeneration: "gen-1", lastFireAt: firedAt, lastEvaluationAt: clock.toISOString() });
+    expect(history.listForJob(watch.jobId).map((row) => row.outcome)).toEqual([outcome, "sent"]);
+    // A row parked on the watch keeps waiting: this wasn't its wake.
+    expect(wakeAttempts).toEqual(["ok"]);
+    expect(isDue(stored(), clock.getTime() + 59_999)).toBe(false);
+    expect(isDue(stored(), clock.getTime() + 60_000)).toBe(true);
+    expect((await engine().evaluate(repo.getByIdOrThrow(dependent.jobId))).outcome).toMatchObject({ action: "skip", reason: "required_watchdog_receipt_missing" });
+    expect(deliveries).toHaveLength(1);
+
+    clock = new Date(clock.getTime() + 60_000);
+    await engine().evaluate(stored());
+    expect(deliveries).toHaveLength(2);
+    expect(stored().lastFiredGeneration).toBe("gen-2");
+    expect(wakeAttempts).toEqual(["ok", "ok"]);
+    expect((await engine().evaluate(stored())).outcome).toMatchObject({ action: "skip", reason: "threshold_already_fired" });
+  });
+
+  it.each<[string, DeliveryOutcome]>([
+    ["may have been typed", { status: "failed", inputPhase: "attempted", error: "Acknowledgement lost" }],
+    ["was pasted without its Enter", { status: "failed", sent: true, inputPhase: "written", error: "Enter was not sent" }],
+    ["failed without saying how far it got", { status: "failed", error: "no result" }],
+  ])("a notice that %s counts as fired and isn't repeated", async (_how, uncertain) => {
+    const watch = register({ thresholdTokens: 400_000 });
+    await engine(uncertain).evaluate(repo.getByIdOrThrow(watch.jobId));
+    expect(repo.getByIdOrThrow(watch.jobId).lastFiredGeneration).toBe("gen-1");
+    clock = new Date(clock.getTime() + 60_000);
+    expect((await engine().evaluate(repo.getByIdOrThrow(watch.jobId))).outcome.action).toBe("skip");
+    expect(deliveries).toEqual([]);
   });
 
   it("stays below the token threshold while usage is lower", async () => {

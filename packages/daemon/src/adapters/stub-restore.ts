@@ -38,7 +38,7 @@ export interface FireRestoreOpts {
   /** The seat's managed cwd (part of the hook payload). */
   cwd: string;
   /** The delivering hook event (SessionStart / UserPromptSubmit). Defaults to
-   *  UserPromptSubmit — the bridge's own default and a real delivery trigger. */
+   *  SessionStart, the event Claude sends once it has compacted. */
   hookEventName?: string;
   /** Deterministic clock injection (an ISO instant) forwarded to the seam's stamps. */
   injectClockNow?: string;
@@ -77,7 +77,7 @@ export function fireRestore(opts: FireRestoreOpts): RestoreResult {
   }
 
   const hookInput: Record<string, unknown> = {
-    hook_event_name: opts.hookEventName ?? "UserPromptSubmit",
+    hook_event_name: opts.hookEventName ?? "SessionStart",
     cwd: opts.cwd,
     session_name: opts.sessionName,
     // Drive the marker's REAL compaction identity through the bridge's premise gate (the

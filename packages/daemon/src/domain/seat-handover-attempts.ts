@@ -79,12 +79,18 @@ function fromRow(row: AttemptRow): SeatHandoverAttempt {
   };
 }
 
+/** The failure code of a handover that is still going on. It is recorded as soon as its successor is launched, so a daemon
+ *  that stops before the handover ends leaves a successor that can be adopted. */
+export const HANDOVER_INTERRUPTED = "handover_interrupted";
+
 /** Records a failed attempt as the seat's open one; an earlier open attempt of the seat is abandoned in the same
- *  transaction (its pane now holds this later launch). Returns the new attempt's id. */
+ *  transaction (its pane now holds this later launch), and what this handover recorded while it was going on is
+ *  replaced. Returns the new attempt's id. */
 export function recordFailedHandoverAttempt(db: Database.Database, attempt: Omit<SeatHandoverAttempt, "id" | "createdAt">): string {
   const id = randomUUID();
   db.transaction(() => {
-    abandonOpenHandoverAttempt(db, attempt.nodeId, "a later handover of this seat failed too");
+    dropUnfinishedHandover(db, attempt.successorGeneration);
+    abandonOpenHandoverAttempt(db, attempt.nodeId, "a later handover of this seat launched another successor");
     db.prepare(`INSERT INTO seat_handover_attempts (id, node_id, canonical_session, pane, runtime, successor_generation,
       predecessor_generation, predecessor_session_id, source_raw, reason, operator, resume_type, resume_token,
       context_delivery, launch_notes_json, started_without_required_json, applied_launch_json, source_outcome_json, executable,
@@ -120,4 +126,15 @@ export function closeHandoverAttempt(db: Database.Database, id: string, phase: "
 export function abandonOpenHandoverAttempt(db: Database.Database, nodeId: string, outcome: string): void {
   db.prepare(`UPDATE seat_handover_attempts SET phase = 'abandoned', outcome = ?, resume_token = NULL,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE node_id = ? AND phase = 'failed'`).run(outcome, nodeId);
+}
+
+/** Removes what a handover recorded while it was going on: it committed, or a later record says more. */
+export function dropUnfinishedHandover(db: Database.Database, successorGeneration: string): void {
+  db.prepare("DELETE FROM seat_handover_attempts WHERE successor_generation = ? AND failure_code = ?").run(successorGeneration, HANDOVER_INTERRUPTED);
+}
+
+/** The seats' open attempts whose handover never ended. */
+export function unfinishedHandovers(db: Database.Database): SeatHandoverAttempt[] {
+  return (db.prepare("SELECT * FROM seat_handover_attempts WHERE phase = 'failed' AND failure_code = ? ORDER BY created_at")
+    .all(HANDOVER_INTERRUPTED) as AttemptRow[]).map(fromRow);
 }

@@ -46,6 +46,8 @@ export interface SlowOperationInstrumentation {
     site: string,
     fn: () => Promise<T>,
     classify?: (value: T) => "ok" | "failed",
+    /** Leave out a success that took less than the slow threshold. A failure is always recorded. */
+    options?: { onlySlow?: boolean },
   ): Promise<T>;
   recordRequest?(site: string, durationMs: number): void;
   /** A synchronous site's duration, recorded only at or above the slow threshold (runSyncSiteWhenSlow). */
@@ -242,11 +244,16 @@ export class SlowOpRecorder implements SlowOperationInstrumentation {
     site: string,
     fn: () => Promise<T>,
     classify?: (value: T) => "ok" | "failed",
+    options?: { onlySlow?: boolean },
   ): Promise<T> {
     const startedAt = performance.now();
     try {
       const value = await fn();
-      this.recordMeasurement(site, performance.now() - startedAt, classify?.(value) ?? "ok");
+      const durationMs = performance.now() - startedAt;
+      const outcome = classify?.(value) ?? "ok";
+      if (!options?.onlySlow || outcome === "failed" || durationMs >= this.slowThresholdMs) {
+        this.recordMeasurement(site, durationMs, outcome);
+      }
       return value;
     } catch (error) {
       this.recordMeasurement(site, performance.now() - startedAt, "failed");

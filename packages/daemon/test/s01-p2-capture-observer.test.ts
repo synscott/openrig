@@ -109,14 +109,14 @@ describe("S01/S02 P2 capture observer", () => {
     it("null capture is unavailable(empty_or_failed); a thrown capture is capture_error", async () => {
       seed();
       let n = 0;
-      const t = terminal({ capture: async (_t, lines) => { if (lines === 20) return "idle\n❯ "; if (++n === 1) return null; throw new Error("tmux gone"); } });
+      const t = terminal({ capture: async (_t, lines) => { if (lines === 20 || lines === 50) return "idle\n❯ "; if (++n === 1) return null; throw new Error("tmux gone"); } });
       const o = new CaptureObserver();
       const result = await transport(t.adapter, o).send("dev-impl@obs-rig", "x", { verify: true });
       expect(result.outcome).toBe("rendered-unconfirmed");
       const [obs] = await sendObs(o);
       expect(obs!.pre).toMatchObject({ state: "unavailable", cause: "empty_or_failed" });
       expect(obs!.post).toMatchObject({ state: "unavailable", cause: "capture_error" });
-      expect(o.stats().missingCaptures).toBe(2); // the probe's capture succeeded
+      expect(o.stats().missingCaptures).toBe(2); // the probe's capture and the look for a prompt succeeded
     });
 
     it("without verify both slots are not_requested and no verdict is invented", async () => {
@@ -128,7 +128,7 @@ describe("S01/S02 P2 capture observer", () => {
       expect(obs!.pre).toEqual({ state: "not_requested" });
       expect(obs!.post).toEqual({ state: "not_requested" });
       expect(obs!.regexResult).toEqual({ ok: true });
-      expect(t.calls.capture).toBe(1); // only the pre-existing readiness-probe capture; P2 adds none
+      expect(t.calls.capture).toBe(2); // the send's own readiness check and its look for a prompt before Enter; P2 adds none
     });
 
     it("a failed paste leaves the post capture not_reached", async () => {

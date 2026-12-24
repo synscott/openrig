@@ -29,6 +29,7 @@ function fixture(opts: { observe?: boolean; pasteFails?: boolean; enterFails?: b
   const policy = { enabled: true, thresholdPercent: 80, preCompactInstruction: "Write a restore map.", compactInstruction: "", messageInline: "", messageFilePath: "", postRestoreAuditInstruction: "" };
   const tmux = {
     probeSession: vi.fn(async () => ({ state: "present" })),
+    capturePaneContent: vi.fn(async () => "❯ "), // a readable screen with no prompt
     // The work message's paste or Enter can be made to fail, to check that a failed send keeps its result.
     sendText: vi.fn(async (_: string, text: string) => { writes.push(text); opts.onWrite?.(text); return { ok: !(sending && opts.pasteFails) }; }),
     sendKeys: vi.fn(async () => { writes.push("ENTER"); return { ok: !(sending && opts.enterFails) }; }),

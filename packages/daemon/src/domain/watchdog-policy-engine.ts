@@ -61,6 +61,9 @@ export interface DeliveryRequest {
   };
   /** Re-read the recipient after any delivery-side wait, immediately before queue-only or terminal input begins. */
   refreshTarget?: () => string | null;
+  /** Internal: called just before anything of this delivery can go out, by whatever route. A delivery that ends without
+   *  calling it sent nothing. */
+  beforeOutput?: () => void;
   /** Internal synchronous receipt writer, invoked inside the queue effect's transaction. */
   recordQueueDelivery?: (delivery: { code: QueueOnlyDeliveryCode; targetSession: string; queuedQitemId?: string }) => void;
 }
@@ -931,14 +934,14 @@ export class WatchdogPolicyEngine {
     const deferredBeforeEffect = this.deferredJobResult(job, dispatchSession);
     if (deferredBeforeEffect) return deferredBeforeEffect;
 
-    // Plain wakes retain the proven at-most-once ordering. Structured
+    // Plain wakes retain the proven at-most-once ordering, and take the
+    // stamp back below when nothing was typed. Structured
     // continuity custody is retry-safe by deterministic qitem id, so its
     // receipt waits until the durable action has completed.
     // A count or floor fire is recorded (generation and time) only once it succeeded, below: its receipt is the same moment.
     const compactionFire = thresholdFire && (job.thresholdCompactions != null || job.thresholdFloorTokens != null);
-    if (thresholdFire && occupantGeneration && !continuityAction && !compactionFire) {
-      this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
-    }
+    const stampedGeneration = thresholdFire && !continuityAction && !compactionFire ? occupantGeneration : null;
+    if (stampedGeneration) this.jobsRepo.recordThresholdFire(job.jobId, stampedGeneration, evaluatedAt);
     const deliverySchedule = this.jobsRepo.deliverySchedule(job.jobId);
     const refreshTarget = this.dispatchRecheckApplies(job) ? () => {
       const session = this.dispatchTarget(job, dispatchOutcome.target.session);
@@ -950,6 +953,8 @@ export class WatchdogPolicyEngine {
       { targetSession: dispatchSession, message, ...(continuityAction ? { continuityAction } : {}) },
       source,
     );
+    const unsentFire = stampedGeneration !== null && (delivery.sent === false || delivery.inputPhase === "not_reached");
+    if (unsentFire) this.jobsRepo.undoThresholdFire(job, stampedGeneration, evaluatedAt);
     if (
       isContextUsageThreshold &&
       occupantGeneration &&
@@ -968,7 +973,7 @@ export class WatchdogPolicyEngine {
         this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       }
     }
-    return this.recordAttempt({ job, outcome: dispatchOutcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold: thresholdFire, notice: outcome.notice === true, sentMessage: message, continuityRequested: continuityAction !== undefined });
+    return this.recordAttempt({ job, outcome: dispatchOutcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold: thresholdFire, unsentFire, notice: outcome.notice === true, sentMessage: message, continuityRequested: continuityAction !== undefined });
   }
 
   /** The pre-transport guard: a job its owning domain can prove is no longer actionable, or fires itself with no
@@ -1165,6 +1170,8 @@ export class WatchdogPolicyEngine {
     deliverySchedule: WatchdogJob;
     delivery: DeliveryOutcome;
     isContextUsageThreshold: boolean;
+    /** The fire was taken back: a row parked on this job still waits for it. */
+    unsentFire?: boolean;
     /** A notice about the watch itself (PolicyEvaluation `notice`), not its condition firing. */
     notice?: boolean;
     /** The send carried a continuity action: its condition receipt is banked only once that action completed. */
@@ -1279,7 +1286,7 @@ export class WatchdogPolicyEngine {
       deliveryStatus: deliveryStatusLabel(delivery),
       ...(delivery.queuedQitemId ? { queuedQitemId: delivery.queuedQitemId } : {}),
     });
-    if (!delivery.occurrenceTracked) accountWake();
+    if (!delivery.occurrenceTracked && !input.unsentFire) accountWake();
     this.jobsRepo.deliveryAccounted(job.jobId);
     return {
       job: this.jobsRepo.getByIdOrThrow(job.jobId),

@@ -209,7 +209,8 @@ export class DraftAwareDelivery {
       result = await this.deliver(session, text, { ...opts,
         onInputEffect: (phase, written) => { inputWritten = true; opts.onInputEffect?.(phase, written); },
         beforeWrite: () => {
-          if (opts.queueWake && !this.wakeApplicable?.(entries)) throw new DeliveryGuardError("draft_wake_superseded", "The queue wake is no longer applicable; no further input was written.");
+          // Only until the paste: a notice for a row that just moved on is harmless, and one left in the input holds everything after it.
+          if (opts.queueWake && !inputWritten && !this.wakeApplicable?.(entries)) throw new DeliveryGuardError("draft_wake_superseded", "The queue wake is no longer applicable; no further input was written.");
           opts.beforeWrite?.();
         },
       });
@@ -242,7 +243,7 @@ export class DraftAwareDelivery {
       if (claimed.length) {
         const state = confirmedUnwrittenRetry(result, inputWritten) ? "retained"
           : result.inputPhase === "attempted" || result.inputPhase === "written" ? "indeterminate"
-          : result.sent === false ? "failed" : result.ok && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
+          : result.sent === false ? "failed" : result.ok && result.outcome !== "rendered-unconfirmed" && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
         try {
           this.db.transaction(() => {
             for (const id of claimed) {
@@ -291,7 +292,7 @@ export class DraftAwareDelivery {
     // A claimed checked send's ID does deduplicate (one effect), as an activity-bound one does.
     if (opts.deliveryId && !opts.committedOutboxIds && opts.expectedActivity === undefined && !opts.deliveryClaimed) result = { ...result,
       warning: [result.warning, "Delivery IDs do not deduplicate requests; this is a new input attempt."].filter(Boolean).join(" ") };
-    const state = noWrite ? "retained" : result.sent === false ? "failed" : result.ok && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
+    const state = noWrite ? "retained" : result.sent === false ? "failed" : result.ok && result.outcome !== "rendered-unconfirmed" && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
     const superseded: string[] = [];
     if (recorded) {
       try {

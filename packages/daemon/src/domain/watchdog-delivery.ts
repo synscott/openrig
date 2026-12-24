@@ -177,6 +177,7 @@ export function makeWatchdogDeliver(deps: {
         const current = recipientCurrent();
         if (current === null) return unresolved();
         if (!current) return recipientMoved();
+        request.beforeOutput?.();
         return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       if (source.policy === "periodic-reminder") {
@@ -198,6 +199,7 @@ export function makeWatchdogDeliver(deps: {
       if (current === null) return unresolved();
       if (!current) return recipientMoved();
       if (deps.isQueueOnlySeat?.(targetSession) && deps.createQueueRow) {
+        request.beforeOutput?.();
         return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       // A receipt-tracked send never replays uncertain input, so only an untracked one can repeat.
@@ -217,14 +219,17 @@ export function makeWatchdogDeliver(deps: {
         if (!inputPasted && recipientCurrent() !== true) {
           throw new DeliveryGuardError("draft_recipient_changed", "The reminder recipient changed or could not be resolved before input; no text was written.");
         }
-        if (!parkedOwnerGuard) return;
-        checkTerminal();
-        if (deps.hasPendingPostCompactStage?.(targetSession)) throw new DeliveryGuardError("managed_compaction_pending", PARKED_OWNER_COMPACTION_PENDING);
+        if (parkedOwnerGuard) {
+          checkTerminal();
+          if (deps.hasPendingPostCompactStage?.(targetSession)) throw new DeliveryGuardError("managed_compaction_pending", PARKED_OWNER_COMPACTION_PENDING);
+        }
       } : undefined;
       const result = await deps.sessionTransport.send(targetSession, payload,
         // Typed, never queued for a seat's hook bridge: the watchdog's receipts and accounting read only a typed outcome,
         // so a queued reminder would read delivered before anything took it (#3270).
         { actorSession: "watchdog@system", openrigNotice: true, auditPointer: source.jobId, noHookBridge: true, notificationCurrent,
+          // Not beforeWrite: that also runs before the text is loaded and the input box is read, when nothing is typed yet.
+          ...(request.beforeOutput ? { beforeOwnText: request.beforeOutput } : {}),
           ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
       if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
         return recipientChanged ? recipientMoved() : unresolved();

@@ -381,6 +381,8 @@ try {
     process.stderr.write("OPENRIG_TEST_CLOCK_NOW active — timestamps are injected\n");
   }
   const input = readHookInput();
+  // A subagent shares the seat's session; agent_id marks its events. Its compaction isn't the seat's: no packet, no marker.
+  if (input.agent_id) process.exit(0);
   const jobId = randomUUID();
   const { jobPath, resultPath, reportPath } = packetJobPaths(input, jobId);
   writeExpectedSentinel(input, { jobId, resultPath, reportPath }); // R5: sentinel FIRST, before the packet + marker (catches hook-died-partway)

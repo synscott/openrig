@@ -22,6 +22,7 @@ import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
 import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
+import { reconcileAbandonedWatchdogClaims } from "./domain/watchdog-delivery-receipts.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
@@ -658,7 +659,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const outboxHandlerInstance = new OutboxHandler(db);
   const runnerChannel = new RunnerChannel(new ActivityGrantStore(db), outboxHandlerInstance, undefined, eventBus);
   queueRepoInstance.attachOutbox(outboxHandlerInstance);
-  outboxHandlerInstance.reconcileAbandonedSending("watchdog-occurrence-");
+  reconcileAbandonedWatchdogClaims(outboxHandlerInstance);
   // A held row's sender notice the prior process was sending may have landed: it reads unknown, and isn't sent again (#48).
   outboxHandlerInstance.reconcileAbandonedSending(HELD_SENDER_NOTICE_PREFIX);
   // Reconcile only the prior process's claims, before transport/producers/timers can start new sends.
@@ -1393,6 +1394,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter, monotonicNow: monotonicMs,
     readFile: (p: string) => fs.readFileSync(p, "utf-8"), resolveClaudeFragments });
+  // After the reconcile above, so a seat whose terminal is gone is already detached, and before the kernel boot below, the
+  // first thing in this process that can start a seat.
+  try {
+    const interrupted = startupOrchestrator.markInterruptedStartups();
+    if (interrupted.length) console.warn(`startup recovery: the daemon stopped while these seats were starting, so they need attention: ${interrupted.join(", ")}`);
+  } catch (err) {
+    console.warn(`startup recovery: failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  }
   const runtimeSettings = new ContextPackSettingsStore().resolveConfig();
   // #2456: the adapters' guidance writes check and keep OpenRig's record of each managed block.
   const guidanceBlockRecords = managedBlockRecords(db);
@@ -3659,6 +3668,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     watchdog: watchdogJobsRepoInstance,
     // The names that reach a seat, so a job addressed to its logical or physical spelling counts as its own.
     addresses: sessionRegistry,
+    generations: sessionRegistry,
     // (e/Class-B) queue store — in-progress items claimed by the retiring generation release to pending.
     queue: queueRepoInstance,
     log: (msg) => console.warn(msg),
@@ -3676,6 +3686,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     for (const warning of await switches.recoverAll()) console.warn(`[runtime-switch] recovery: ${warning}`);
     const handovers = new SeatHandoverService(lifecycle);
     for (const warning of await handovers.recoverInterruptedClaudeForks()) console.warn(`[claude-fork] recovery: ${warning}`);
+    for (const warning of handovers.interruptedHandovers()) console.warn(`[seat-handover] ${warning}`);
   }
 
   // OPR.0.3.4.9 — periodic snapshot scheduler (crash-insurance floor).

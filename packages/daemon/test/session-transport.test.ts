@@ -1437,13 +1437,13 @@ describe("SessionTransport", () => {
   // OPR.99.0.6.3 — honest delivery-outcome vocabulary
   it("verify capture throwing after a successful send is the middle outcome, not a failure", async () => {
     seedCanonicalRig();
-    let captureCount = 0;
+    let submitted = false;
     const tmux = mockTmux({
+      sendKeys: async () => { submitted = true; return { ok: true }; },
       capturePaneContent: async () => {
-        captureCount++;
-        // Pre-verify + mid-work captures succeed; the post-send verify capture throws
+        // Every capture before Enter succeeds; the post-send verify capture throws
         // (e.g. pane busy mid-redraw).
-        if (captureCount >= 3) throw new Error("pane busy");
+        if (submitted) throw new Error("pane busy");
         return "some output\n❯ ";
       },
     });
@@ -1612,7 +1612,8 @@ describe("SessionTransport", () => {
     expect(result.attempts).toBe(2);
     expect(result.activity?.state).toBe("idle");
     expect(sendTextSpy).toHaveBeenCalledWith("dev-impl@my-rig", "hello");
-    expect(callOrder).toEqual(["capture", "capture", "sendText", "sendKeys"]);
+    // The last read, just before Enter, looks for a prompt that opened since the paste.
+    expect(callOrder).toEqual(["capture", "capture", "sendText", "capture", "sendKeys"]);
   });
 
   it("send with wait-for-idle waits through current Claude thinking evidence and sends after idle", async () => {
@@ -1666,7 +1667,8 @@ describe("SessionTransport", () => {
     expect(result.attempts).toBe(2);
     expect(result.activity?.state).toBe("idle");
     expect(sendTextSpy).toHaveBeenCalledWith("dev-impl@my-rig", "hello");
-    expect(callOrder).toEqual(["capture", "capture", "sendText", "sendKeys"]);
+    // The last read, just before Enter, looks for a prompt that opened since the paste.
+    expect(callOrder).toEqual(["capture", "capture", "sendText", "capture", "sendKeys"]);
   });
 
   it.each([0, 5])("send with wait-for-idle times out on running activity without sending text (capture cost %ims)", async (captureCostMs) => {
@@ -2083,8 +2085,9 @@ describe("SessionTransport", () => {
 
   it("an ordinary send (no wait) is unchanged: one unknown observation proceeds with an advisory, no retry loop", async () => {
     seedCanonicalRig();
-    const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
-    const tmux = mockTmux({ capturePaneContent: async () => { throw new Error("capture failed"); }, sendText: sendTextSpy });
+    let pasted = false;
+    const sendTextSpy = vi.fn(async () => { pasted = true; return { ok: true as const }; });
+    const tmux = mockTmux({ capturePaneContent: async () => { if (!pasted) throw new Error("capture failed"); return "❯ hello"; }, sendText: sendTextSpy });
     const transport = createTransport(tmux, { sleep: async () => undefined, waitForIdlePollMs: 10 });
     const result = await transport.send("dev-impl@my-rig", "hello");
     expect(result.ok).toBe(true);
@@ -2239,7 +2242,7 @@ describe("SessionTransport", () => {
 
     expect(result.ok).toBe(true);
     expect(result.warning).toContain("target pane appears mid-task");
-    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture).toHaveBeenCalledTimes(2); // before the paste, and just before Enter
     expect(sendTextSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -3209,6 +3212,28 @@ describe("SessionTransport", () => {
         }),
       ]),
     );
+  });
+
+  it("a rig or pod broadcast names the seats it skipped because they aren't running", async () => {
+    const { rig } = seedCanonicalRig(); // dev-impl@my-rig, running
+    const exited = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(exited.id, "dev-qa@my-rig");
+    sessionRegistry.updateStatus(session.id, "exited");
+    rigRepo.addNode(rig.id, "ops.new", { role: "worker", runtime: "claude-code" }); // never launched
+    const stopped = rigRepo.addNode(rigRepo.createRig("stopped-rig").id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(stopped.id, "dev-impl@stopped-rig").id, "exited");
+    const transport = createTransport();
+    const qa = { sessionName: "dev-qa@my-rig", status: "exited" };
+    const unlaunched = { sessionName: "ops-new@my-rig", status: "never launched" };
+
+    const toRig = await transport.broadcast({ rig: "my-rig" }, "hello", { force: true });
+    expect(toRig).toMatchObject({ total: 1, sent: 1, failed: 0 });
+    expect(toRig.notRunning).toEqual([qa, unlaunched]);
+
+    // A rig with no running seat in the group is stopped, not a seat that was missed.
+    expect((await transport.broadcast({ pod: "dev" }, "hello", { force: true })).notRunning).toEqual([qa]);
+    expect((await transport.broadcast({ global: true }, "hello", { force: true })).notRunning).toEqual([qa, unlaunched]);
+    expect(await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "hello", { force: true })).not.toHaveProperty("notRunning");
   });
 
   // Send/broadcast header (ruling 03c35295) — the fan-out threads the scale scope + a Sent stamp

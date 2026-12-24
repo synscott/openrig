@@ -121,7 +121,8 @@ recovery does not replay every elapsed cycle.
 time and next action. If input may have reached the recipient, that occurrence ends unconfirmed
 and is not automatically sent again. Inspect the recipient and exact outbox record before any
 manual replay. A recurring reminder keeps its next normal cycle under a new occurrence identity. A confirmed receipt survives a daemon restart, so
-finishing its accounting does not type the same occurrence twice.
+finishing its accounting does not type the same occurrence twice. If the daemon stopped before it
+could type or queue anything, the occurrence stays owed and is sent after the restart.
 
 Exhausted retries end only the failed occurrence, with its cause and next action; a recurring
 reminder keeps its next normal cycle, and a permanent transport failure leaves it a terminal job:
@@ -218,7 +219,8 @@ A stopped job stays stopped, so the successor registers again the wakes it still
   Register a job's prerequisite first, as below.
 
 **A job that requires another.** A `context-usage-threshold` job registered with `--requires-job <jobId>` fires only
-after that job has fired for the current occupant. A stopped job never fires, and registering it again makes a new job
+after that job has fired for the current occupant. A notice refused or held before it was typed isn't a fire: that job
+tries it again at its next interval. A stopped job never fires, and registering it again makes a new job
 with a new id, so a job that still names the stopped one's id never fires, and registration accepts that id without
 an error. So register the prerequisite first, then register each job that requires it with
 `--requires-job <the new id>`. A job the handover kept can name a prerequisite it stopped, and it can't be pointed

@@ -13,6 +13,11 @@ import { reusedStatement } from "../db/reused-statement.js";
 import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
+/** False on a store from before migration 167. */
+function hasHandoverAttempts(db: Database.Database): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_handover_attempts'").get() !== undefined;
+}
+
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
 export type OccupantKind = "initial" | "handover" | "adopt" | "fresh";
 export interface OccupantTenure {
@@ -51,6 +56,7 @@ const CLEAR_ROTATION_ON_TOKEN_CHANGE =
 
 /** The columns `claudeResumeRotation` reads. */
 export const CLAUDE_RESUME_ROTATION_COLUMNS = "resume_token, resume_provenance, resume_rotated_from, resume_rotated_process, resume_launch_process";
+export type ClaudeConversationRow = Record<"resume_type" | "resume_token" | "resume_provenance" | "resume_rotated_from" | "resume_rotated_process" | "resume_launch_process", string | null>;
 
 function launchedProcess(json: string | null | undefined): (ClaudeLaunchedProcess & { token?: unknown }) | null {
   try {
@@ -615,6 +621,33 @@ export class SessionRegistry {
     ).get(nodeId, generationUuid));
   }
 
+  /** Every generation whose work ends when `retiring` gives way: its own, the seat's earlier ones (a restore registers the
+   *  same conversation again, so one agent's work can carry several), and the successors of the seat's failed handovers.
+   *  Never a later one or `successor`. Only `retiring` when the ledger doesn't know it. */
+  generationsRetiredWith(retiring: string, successor?: string): string[] {
+    const tenure = this.db.prepare("SELECT node_id, generation_ordinal FROM occupant_tenures WHERE generation_uuid = ?")
+      .get(retiring) as { node_id: string; generation_ordinal: number } | undefined;
+    if (!tenure) return [retiring];
+    const earlier = this.db.prepare("SELECT generation_uuid AS generation FROM occupant_tenures WHERE node_id = ? AND generation_ordinal <= ?")
+      .all(tenure.node_id, tenure.generation_ordinal) as Array<{ generation: string }>;
+    const unadopted = hasHandoverAttempts(this.db)
+      ? this.db.prepare(`SELECT successor_generation AS generation FROM seat_handover_attempts a WHERE node_id = ?
+          AND NOT EXISTS (SELECT 1 FROM occupant_tenures t WHERE t.generation_uuid = a.successor_generation)`)
+        .all(tenure.node_id) as Array<{ generation: string }>
+      : [];
+    return [...earlier, ...unadopted].map((row) => row.generation).filter((generation) => generation !== successor);
+  }
+
+  /** The generation to stamp on what this request does as `sessionName`, when it isn't the seat's registered one: that of
+   *  a failed handover's successor, which runs and works in the seat before `--recover` registers it. The caller's own
+   *  claim counts only when it names exactly that successor; otherwise undefined, and the registered one is used. */
+  unadoptedSuccessorGeneration(sessionName: string, claimed: string): string | undefined {
+    if (!hasHandoverAttempts(this.db)) return undefined;
+    const nodeId = this.resolveAddress(sessionName)?.nodeId;
+    return nodeId && this.db.prepare("SELECT 1 FROM seat_handover_attempts WHERE node_id = ? AND phase = 'failed' AND successor_generation = ?")
+      .get(nodeId, claimed) ? claimed : undefined;
+  }
+
   /** True when this generation is registered for this node and only no-launch adoptions ('adopt': reconcile, bind,
    * self-attach) were registered after it. Adoption registers the same live process again without replacing it, so
    * that occupant is still the seat's; a launch kind after it (initial, fresh, handover) replaced it. Throws on ledger
@@ -985,6 +1018,60 @@ export class SessionRegistry {
       }
       return written;
     })();
+  }
+
+  /** The conversation this row stores, and the process its launch recorded as the seat's Claude. */
+  claudeConversationState(sessionId: string): { token: string | null; process: ClaudeLaunchedProcess | null } {
+    const row = this.db.prepare("SELECT resume_token, resume_launch_process FROM sessions WHERE id = ?").get(sessionId) as
+      { resume_token: string | null; resume_launch_process: string | null } | undefined;
+    const process = launchedProcess(row?.resume_launch_process);
+    return { token: row?.resume_token?.trim() || null, process: process ? { pid: process.pid, startedAt: process.startedAt } : null };
+  }
+
+  /** This row's conversation record as `write` would leave it; `write`'s changes are rolled back. */
+  claudeConversationAfter(sessionId: string, write: () => void): ClaudeConversationRow | undefined {
+    const undo = new Error("preview only");
+    let row: ClaudeConversationRow | undefined;
+    try {
+      this.db.transaction(() => {
+        write();
+        row = this.db.prepare(`SELECT resume_type, ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`).get(sessionId) as ClaudeConversationRow | undefined;
+        throw undo;
+      })();
+    } catch (error) { if (error !== undo) throw error; }
+    return row;
+  }
+
+  /** Record the conversation the seat's own Claude was read to be in now, for a `/clear` whose hook never arrived. It is
+   *  that Claude's own report, so it is written as its hook would have been, rotation included.
+   *
+   *  Only the seat's own process counts: the one its launch recorded or, for a row whose launch recorded none, one whose
+   *  argv (`startedOn`) names the stored conversation. An operator's token is kept, and so is anything recorded since
+   *  `storedToken` was read. Returns whether it was written. */
+  recordOwnClaudeConversation(sessionId: string, storedToken: string | null,
+    live: { token: string; process: ClaudeLaunchedProcess; startedOn: string | null }): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.prepare("SELECT node_id, resume_provenance FROM sessions WHERE id = ?").get(sessionId) as
+        { node_id: string; resume_provenance: string | null } | undefined;
+      if (!row || row.resume_provenance === "operator" || this.claudeConversationState(sessionId).token !== storedToken) return false;
+      if (this.launchFence(row.node_id)?.state === "pending" || this.isForkClaimingHeldToken(sessionId, "claude_id", live.token)) return false;
+      if (storedToken && live.startedOn === storedToken) this.recordFreshLaunchConversation(sessionId, storedToken, live.process);
+      const own = this.claudeConversationState(sessionId).process;
+      if (own?.pid !== live.process.pid || own.startedAt !== live.process.startedAt) return false;
+      // The launch's first hook has nothing left to tell: its process is known, and so is where it went.
+      this.db.prepare("UPDATE sessions SET resume_launch_token = NULL WHERE id = ?").run(sessionId);
+      return this.recordHookSessionIdentity(sessionId, "claude_id", live.token,
+        { source: "live-process", currentGeneration: true, launchedProcess: live.process });
+    })();
+  }
+
+  /** The conversation this row's Claude was launched on, while the seat's launch fence is still pending: what its process's
+   *  argv must name for the fence to be completed for it. Null when the fence isn't pending or the row isn't the seat's latest. */
+  pendingLaunchConversation(nodeId: string, sessionId: string): string | null {
+    if (this.launchFence(nodeId)?.state !== "pending") return null;
+    const latest = this.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId) as { id: string } | undefined;
+    if (latest?.id !== sessionId) return null;
+    return this.armedResumeLaunch(sessionId) ?? this.launchedConversation(sessionId) ?? this.claudeConversationState(sessionId).token;
   }
 
   /** The conversation this row's launch recorded its process starting on (`resume_launch_process`'s token): what that

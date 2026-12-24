@@ -863,6 +863,74 @@ describe("S03 R25 — a park records its wake on the append-only transition", ()
     expect(terminalReason(ref)).toBe("park_ended:auto-unparked");
   });
 
+  /** Hands a blocker on and returns its successor's id. */
+  async function handOn(qitemId: string, fromSession: string, toSession: string) {
+    return (await repo.handoff({ qitemId, fromSession, toSession, nudge: false })).created.qitemId;
+  }
+
+  it("a handed-off blocker leaves the waiting row's timer and deadline alone; the last successor's close wakes it once", async () => {
+    const blocker = await item("gate@rig");
+    const row = await item();
+    repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId,
+      transitionNote: "two hours at the latest", wakeAfterSeconds: 7200 });
+    const { ref } = repo.getParkWakeStatus(row.qitemId)!;
+    const timer = jobs.getById(ref);
+
+    const second = await handOn(blocker.qitemId, "gate@rig", "gate-2@rig");
+    expect(repo.getById(row.qitemId)).toMatchObject({ state: "blocked", blockedOn: second });
+    expect(jobs.getById(ref)).toEqual(timer);
+    expect(repo.getParkWakeStatus(row.qitemId)).toMatchObject({ kind: "timer", ref, phase: "armed", live: true });
+
+    const third = await handOn(second, "gate-2@rig", "gate-3@rig");
+    expect(repo.getById(row.qitemId)).toMatchObject({ state: "blocked", blockedOn: third });
+    expect(jobs.getById(ref)).toEqual(timer);
+    expect(repo.getParkWakeStatus(row.qitemId)).toMatchObject({ kind: "timer", ref, phase: "armed", live: true });
+
+    repo.update({ qitemId: third, actorSession: "gate-3@rig", state: "done", closureReason: "no-follow-on", transitionNote: "finished" });
+    expect(repo.getById(row.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+    expect(terminalReason(ref)).toBe("park_ended:auto-unparked");
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    await repo.drainPendingWakeIntents();
+    expect(sent).toEqual([{ session: "worker@rig", text: expect.stringContaining(row.qitemId) }]);
+  });
+
+  it("the timer still fires once after its blocker is handed off; a handoff after that falls back to the blocker", async () => {
+    const { deliveries, runUntilRetired } = scriptedEngine(["ok"]);
+    const blocker = await item("gate@rig");
+    const row = await item();
+    repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId,
+      transitionNote: "90 seconds at the latest", wakeAfterSeconds: 90 });
+    const { ref } = repo.getParkWakeStatus(row.qitemId)!;
+    const second = await handOn(blocker.qitemId, "gate@rig", "gate-2@rig");
+
+    await runUntilRetired(ref);
+    expect(deliveries.map((d) => d.status)).toEqual(["ok"]);
+    expect(repo.getParkWakeStatus(row.qitemId)).toMatchObject({ kind: "timer", ref, phase: "fired", live: false, unconsumed: true });
+
+    const third = await handOn(second, "gate-2@rig", "gate-3@rig");
+    expect(repo.getParkWakeStatus(row.qitemId)).toMatchObject({ kind: "blocker", ref: third, live: true });
+  });
+
+  it("a handed-off blocker leaves an attached watchdog attached while its job is active, also after it has fired", async () => {
+    const { jobId } = jobs.register({ policy: "periodic-reminder",
+      specYaml: "policy: periodic-reminder\ntarget:\n  session: \"worker@rig\"\nmessage: \"operator's own\"\n",
+      targetSession: "worker@rig", intervalSeconds: 600, registeredBySession: "operator@rig" });
+    const blocker = await item("gate@rig");
+    const row = await item();
+    repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId,
+      transitionNote: "park on operator watchdog", wakeWatchdogId: jobId });
+    repo.recordWatchdogWakeAttempt(jobId, "ok");
+    const job = jobs.getById(jobId);
+
+    const second = await handOn(blocker.qitemId, "gate@rig", "gate-2@rig");
+    expect(repo.getParkWakeStatus(row.qitemId)).toMatchObject({ kind: "watchdog", ref: jobId, live: true });
+    expect(jobs.getById(jobId)).toEqual(job);
+
+    jobs.markTerminal(jobId, "operator ended it");
+    const third = await handOn(second, "gate-2@rig", "gate-3@rig");
+    expect(repo.getParkWakeStatus(row.qitemId)).toMatchObject({ kind: "blocker", ref: third, live: true });
+  });
+
   it.each((["claim", "handoff", "handoff-and-complete", "cross-host", "complete", "auto-unpark", "re-park", "still-parked"] as const)
     .flatMap(exit => [false, true].map(repeating => ({ exit, repeating }))))(
     "keeps a shared watchdog deliverable after $exit (repeating=$repeating)",

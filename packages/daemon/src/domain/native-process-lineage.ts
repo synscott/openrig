@@ -3,7 +3,7 @@ export { parseWindowsProcesses, readWindowsProcessesStrict } from "./windows-pro
 import { isShellForeground } from "./shell-classifier.js";
 import { EMPTY_CLAUDE_MCP_CONFIG } from "./claude-mcp.js";
 import { isClaudePluginChannel } from "./claude-plugin-channels.js";
-import { runAsyncSite } from "./sync-site-wrap.js";
+import { runAsyncSiteWhenSlow } from "./sync-site-wrap.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { readNativeProcessArguments } from "./native-process-arguments.js";
 import { readProcessChildrenNow, readProcessTable, readProcessTableCensusNow } from "./process-table.js";
@@ -773,7 +773,7 @@ export async function listNativeProcesses(options: { claudeLaunchPaths?: boolean
 export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string; fresh?: boolean } = {}): Promise<NativeProcessRow[]> {
   if (process.platform === "win32") return readWindowsProcessesStrict();
   // Copies: the table is shared with concurrent readers, and executable paths are added below.
-  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes",
+  const rows: NativeProcessRow[] = (await runAsyncSiteWhenSlow("codex.runtime.list_processes",
     options.fresh ? () => readProcessTableCensusNow().then(census => census.rows) : readProcessTable)).map(row => ({ ...row }));
   // `claudeLaunchPaths`: the caller is proving a launch through a `#!` script, which needs the OS path of the
   // foreground path-named Claude too. `frozenExecutable`: the caller is proving a launch that froze that file (the
@@ -1439,7 +1439,7 @@ export async function verifyPaneIdleShell(input: {
     try {
       const pid = await input.tmux.getPanePid(input.target);
       if (!pid) return null;
-      const rows = await (input.listProcesses ?? (() => runAsyncSite("codex.runtime.list_processes", readProcessTable)))();
+      const rows = await (input.listProcesses ?? (() => runAsyncSiteWhenSlow("codex.runtime.list_processes", readProcessTable)))();
       const root = await observedIdleShellRoot(rows, pid, input.consoleProcesses);
       return root ? shellFingerprint(root) : null;
     } catch { return null; }
@@ -1466,7 +1466,7 @@ export async function verifyPaneEmptyShell(input: {
       const pid = await input.tmux.getPanePid(input.target);
       if (!pid) return null;
       const rows = input.listProcesses ? await input.listProcesses()
-        : await runAsyncSite("codex.runtime.list_processes", async () => {
+        : await runAsyncSiteWhenSlow("codex.runtime.list_processes", async () => {
           const census = await readProcessTableCensusNow();
           // A hidden stat can't show its parent; even an unrelated one leaves the shell's children unknown.
           if (census.permissionHiddenPids.length > 0) throw new Error("some processes are hidden from this user");

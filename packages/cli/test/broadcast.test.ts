@@ -70,6 +70,13 @@ describe("Broadcast CLI", () => {
                 { ok: false, sessionName: "c@notice-rig", error: "send failed", managedCompaction: { stage: "compacting", observed: "before_send", notice: "c@notice-rig was being compacted: /compact was submitted." } },
               ],
             }));
+          } else if (parsed.rig === "partly-down-rig") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+              total: 1, sent: 1, failed: 0,
+              results: [{ ok: true, sessionName: "a@partly-down-rig", outcome: "delivered" }],
+              notRunning: [{ sessionName: "b@partly-down-rig", status: "exited" }, { sessionName: "ops-new@partly-down-rig", status: "never launched" }],
+            }));
           } else if (parsed.rig === "held-only-rig") {
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({
@@ -243,6 +250,17 @@ describe("Broadcast CLI", () => {
     });
     expect(heldOnly.stdout.at(-1)).toBe("1/2 delivered, 1 held");
     expect(heldOnly.exitCode ?? 0).toBe(0);
+  });
+
+  it("broadcast names the seats that weren't running, exit code unchanged", async () => {
+    const { stdout, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "broadcast", "--rig", "partly-down-rig", "hello"]);
+    });
+    expect(stdout).toEqual([
+      "a@partly-down-rig: sent",
+      "1/1 delivered; not running: b@partly-down-rig (exited), ops-new@partly-down-rig (never launched)",
+    ]);
+    expect(exitCode ?? 0).toBe(0);
   });
 
   it("broadcast --rig prints per-target summary", async () => {
