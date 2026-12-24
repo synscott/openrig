@@ -1032,6 +1032,11 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     if (pidState === "unresponsive") {
       throw new Error(`Existing daemon process (pid ${existing.pid} on port ${existing.port}) is unresponsive — recover it before starting a new daemon.`);
     }
+    // A refused port and a live PID can also be this home's daemon on its way out: it closes its listener first, then
+    // finishes open requests on the same database. A process that only got its number later doesn't write this home's log.
+    if (pidState === "not_openrig" && deps.writesOutputTo?.(existing.pid, resolveLifecycleFile(deps, "daemon.log")) === true) {
+      throw new Error(`The daemon (pid ${existing.pid}) no longer listens on port ${existing.port} but still runs, most likely because it is stopping. Try again once it has exited.`);
+    }
     // "dead" or "not_openrig": the recorded PID is not a live OpenRig daemon, but another listener may still hold the
     // launch port: a pending start's child (it never writes daemon.json) whose reservation was archived by hand, a
     // daemon started outside this launcher, or a foreign process. Don't spawn a child onto it: its initialization

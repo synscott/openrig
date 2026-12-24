@@ -1311,6 +1311,26 @@ describe("Daemon Lifecycle", () => {
     expect(result.pid).toBe(12345); // new daemon spawned
   });
 
+  it.each([
+    ["writes this home's log, so it's the daemon still stopping", true, 0],
+    ["writes elsewhere, so its number was reused", false, 1],
+    ["can't be read", { failure: "lsof timed out" }, 1],
+  ] as const)("start: a recorded PID that is alive with its port refused and %s", async (_case, writes, spawns) => {
+    const state: DaemonState = { pid: 999, port: 7433, db: "x.db", startedAt: "2026-01-01T00:00:00Z" };
+    const writesOutputTo = vi.fn(() => writes);
+    const deps = startableDeps({
+      exists: vi.fn((p: string) => p === STATE_FILE),
+      readFile: vi.fn((p: string) => p === STATE_FILE ? JSON.stringify(state) : null),
+      isProcessAlive: vi.fn(() => true),
+      writesOutputTo,
+    });
+
+    const outcome = await startDaemon({ port: 7433 }, deps).then(() => "started", (error: Error) => error.message);
+    expect(outcome).toMatch(spawns ? /^started$/ : /pid 999.*still runs/);
+    expect(deps.spawn).toHaveBeenCalledTimes(spawns);
+    expect(writesOutputTo).toHaveBeenCalledWith(999, LOG_FILE);
+  });
+
   it("start: hanging healthz probe on existing pid throws unresponsive error instead of spawning a second daemon", async () => {
     vi.useFakeTimers();
     const state: DaemonState = { pid: 999, port: 7433, db: "x.db", startedAt: "2026-01-01T00:00:00Z" };
