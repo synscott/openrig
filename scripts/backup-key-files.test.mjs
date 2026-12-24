@@ -37,10 +37,14 @@ export function credentialPaths(source) {
   return found;
 }
 
+/** Copies of other packages that build-package.sh puts into the CLI. Git ignores them, and one left behind can be old. */
+const COPIES = ["daemon", "ui", "studio", "work-rules"].map((name) => join(PACKAGES, "cli", name));
+
 function* sources(folder) {
   for (const entry of readdirSync(folder, { withFileTypes: true })) {
     if (["node_modules", "dist", "test", "tests"].includes(entry.name)) continue;
     const path = join(folder, entry.name);
+    if (COPIES.includes(path)) continue;
     if (entry.isDirectory()) yield* sources(path);
     else if (/\.(ts|tsx|mjs|cjs|js)$/.test(entry.name) && !/\.test\./.test(entry.name)) yield path;
   }
