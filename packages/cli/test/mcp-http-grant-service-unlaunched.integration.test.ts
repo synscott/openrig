@@ -14,6 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { prepareHermeticEnv } from "../../daemon/test/helpers/hermetic-env.js";
 import { findFreePort, runRig, spawnScenarioDaemon } from "../../daemon/test/helpers/scenario-daemon.js";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 const rigBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/bin-wrapper.js");
 const KEY = `${"8977f2dc0000aaaa1111bbbb"}.cus_VVMAexample01.${"ab".repeat(24)}`;
@@ -30,6 +31,7 @@ afterEach(async () => {
 it("serves a materialized, never-launched caller seat over a grant service on a real daemon, and the check starts nothing", async () => {
   const scaffold = prepareHermeticEnv({ baseEnv: { PATH: process.env.PATH, TERM: "xterm-256color" } });
   const daemon = await spawnScenarioDaemon(scaffold, { rigBin });
+  allowFetchTarget(daemon.baseUrl); // its port is below the range the guard lets through
   closers.push(() => daemon.stop());
   const dbPath = path.join(scaffold.stateDir, "scenario.db");
 
@@ -80,6 +82,7 @@ it("serves a materialized, never-launched caller seat over a grant service on a 
   server.stderr?.on("data", (chunk) => { log += chunk; });
   closers.push(async () => { server.kill("SIGTERM"); });
   const url = `http://127.0.0.1:${port}/mcp`;
+  allowFetchTarget(url);
   const initialize = () => fetch(url, { method: "POST", body: JSON.stringify(INITIALIZE),
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${KEY}` } });
   let first: Response | undefined;
