@@ -178,7 +178,9 @@ async function switchTo(live, standby, commit, saved) {
     if (running.length > 0) throw new Refused(`The installed daemon still runs (pid ${running.join(", ")}). Stop it with: rig daemon stop. ${then}`);
     if (saved && await listens(saved.port)) throw new Refused(`Something listens on ${saved.port}. ${then}`);
   };
-  await refuseBesideDaemon("If it was started after your backup, make the backup again: this one misses what it wrote.");
+  await refuseBesideDaemon(isBuild(versionIn(live), commit)
+    ? `${commit} is already installed, so keep the backup from before the switch: one made now can hold a database this build has changed.`
+    : "If it was started after your backup, make the backup again: this one misses what it wrote.");
   if (!saved) return install(live, standby, commit);
 
   const keepIn = join(dirname(standby), "copies");

@@ -225,6 +225,8 @@ case "$0" in "${s.live}"/*) [ -e "${pidFile}" ] || { "${process.execPath}" "${pa
   assert.match(r.stderr, /daemon still runs.*started during the switch/s);
   assert.deepEqual([s.build(s.live), ...s.copies()], [NEW, OLD, OLD, OLD]);
 
+  assert.match(s.start(NEW).stderr, /already installed, so keep the backup from before the switch/);
+
   const pid = Number(readFileSync(pidFile, "utf8"));
   stopIntruder();
   const runs = () => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8") !== ""; } catch { return false; } };

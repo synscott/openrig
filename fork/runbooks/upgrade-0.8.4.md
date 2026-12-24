@@ -97,8 +97,9 @@ Never use `rig down`: it stops the seats.
    Go on only if its last line is `the plugin and skill copies are this build's own`. Otherwise:
 
    - **It stops because a daemon runs or something listens on 7433:** some seat started one. Don't install over it. Run
-     `rig daemon stop`. If the message doesn't say the new build is installed, make the backup again. Then run the same
-     command again; it skips what is done.
+     `rig daemon stop`. If the message says the new build is installed, keep the backup you have: a new one can hold a
+     database the new build has changed. Otherwise make the backup again. Then run the same command again; it skips what
+     is done.
    - **It says the build is installed, but didn't start:** read `~/.openrig/daemon.log`, then [go back](#go-back).
    - **The swap itself fails, and no daemon runs:** `npm install -g "$KEEP/$NEW"/openrig-cli-*.tgz` does the swap, with
      `rig` missing for about 30 s. Then run the same command again for the rest.
