@@ -488,6 +488,30 @@ describe("a stop while a seat is being started", () => {
 });
 
 describe("a conversation id that changed after the snapshot", () => {
+  // The snapshot was taken while the seat ran, before its id was known. Reading it completes the id (completeOccupantResumeIds).
+  it.each([["hook", undefined], ["operator", undefined], ["hook", "fresh"]] as const)("resumes an id first recorded after the snapshot (%s, %s)", async (source, kind) => {
+    const f = fixture({ seats: ["dev.a"], tokenless: ["dev.a"], ...(kind ? { fresh: ["dev.a"] } : {}) });
+    f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
+    f.sessionRegistry.updateResumeToken(f.rows["dev.a"]!.id, "claude_id", NEWER, source);
+    await f.stop("dev.a");
+    f.sent.length = 0;
+    const plan = await f.up("cli", true);
+    const result = await f.up();
+    expect(f.seatOf(plan, "dev.a").intendedAction).toBe("resume-original");
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(f.resumed()).toEqual([NEWER]);
+  });
+
+  it("rig launch resumes an id first recorded after the snapshot too", async () => {
+    const f = fixture({ seats: ["dev.a"], tokenless: ["dev.a"] });
+    f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
+    f.sessionRegistry.updateResumeToken(f.rows["dev.a"]!.id, "claude_id", NEWER, "hook");
+    await f.stop("dev.a");
+    f.sent.length = 0;
+    await f.launch("dev.a");
+    expect(f.resumed()).toEqual([NEWER]);
+  });
+
   it.each([undefined, "fresh"] as const)("resumes a corrected id set while the rig is down (%s)", async (kind) => {
     const f = fixture(kind ? { fresh: ["dev.b"] } : {});
     await f.down();

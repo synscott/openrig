@@ -163,6 +163,55 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
       expect(asked).toBe(1);
     });
 
+    // JSON that is no health answer, or an id no host can have: it shows neither this host's daemon nor another one.
+    const unusable = [null, 7, "this-host", [], { selfHostId: null }, { selfHostId: 7 }, { selfHostId: "" }, { selfHostId: "../other" }];
+    it.each(unusable.flatMap((body) => ["", BASE].map((url) => ({ body, url }))))("a write is refused, unsent, after an unusable answer, and the next one asks again ($body, $url)", async ({ body, url }) => {
+      vi.stubEnv("OPENRIG_URL", url);
+      healthz = () => Response.json(body);
+      const err = await client.post("/api/queue/create", {}).then(() => null, (e: unknown) => e);
+      expect(String(err)).toContain("Nothing was sent");
+      expect(requestMayHaveArrived(err)).toBe(false);
+      expect(sent).toEqual([]);
+      healthz = () => answer("this-host");
+      await client.post("/api/queue/create", {});
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([JSON.stringify(PRINCIPAL)]);
+    });
+
+    it.each([["no direct endpoint", ""], ["a direct endpoint", BASE]])("a write is refused while this host's own id can't be read, and a read goes ahead without the grant (%s)", async (_name, url) => {
+      vi.stubEnv("OPENRIG_URL", url);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      healthz = () => answer("other-host");
+      client.originSelfHostId = undefined;
+      fs.writeFileSync(path.join(home, "openrig.sqlite"), "not a database");
+      await expect(client.post("/api/queue/create", {})).rejects.toThrow(/own host id couldn't be read.*Nothing was sent/s);
+      await client.get("/api/queue/list");
+      await client.get("/api/queue/list");
+      expect(sent.map(({ method, headers }) => [method, headers["X-OpenRig-Principal"]])).toEqual([["GET", undefined], ["GET", undefined]]);
+      expect(vi.mocked(console.error).mock.calls.length).toBe(url ? 1 : 0);
+    });
+
+    it.each([["no direct endpoint", ""], ["a direct endpoint", BASE]])("a write from a home that never held a daemon goes ahead without the grant: the daemon it reaches is another's (%s)", async (_name, url) => {
+      vi.stubEnv("OPENRIG_URL", url);
+      vi.stubEnv("OPENRIG_DB", "");
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      healthz = () => answer("other-host");
+      client.originSelfHostId = undefined;
+      await client.post("/api/queue/create", {});
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([undefined]);
+      // A launch record means a daemon ran here, so its id is unread, not absent.
+      fs.writeFileSync(path.join(home, "daemon.json"), "{}");
+      const next = new DaemonClient(BASE, { sessionName: "alice@team", principal: PRINCIPAL, fetchImpl: (async () => { throw new Error("nothing is asked"); }) as typeof fetch });
+      await expect(next.post("/api/queue/create", {})).rejects.toThrow(/Nothing was sent/);
+    });
+
+    it("a write to a remote target goes ahead without the grant although this host's own id can't be read", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      client.originSelfHostId = undefined;
+      client.remoteTarget = true;
+      await client.post("/api/queue/create", {});
+      expect(sent.map((request) => request.headers["X-OpenRig-Principal"])).toEqual([undefined]);
+    });
+
     it("a caller that gives up ends the wait", async () => {
       healthz = () => new Promise<Response>(() => {});
       const caller = new AbortController();

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonClient } from "../src/client.js";
 import { queueCommand, type QueueDeps } from "../src/commands/queue.js";
+import { queueSenderFor } from "../src/queue-sender.js";
 
 let localPort = 0;
 
@@ -338,6 +339,22 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(printed.error).toBe("sender_host_unconfirmed");
     expect(printed.message).toContain("Nothing was sent");
     expect(remote.seen).toEqual([]);
+  });
+
+  it.each([null, 7, [], { selfHostId: 7 }, { selfHostId: "" }, { selfHostId: "../vm-a" }].map((data) => ({ data })))("update --host when the selected daemon's health answer is unusable ($data): refused, and the remote is asked for nothing", async ({ data }) => {
+    local.close();
+    local = await serve(() => ({ status: 200, data }));
+    localPort = Number(new URL(local.url).port);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(out.join("\n")).error).toBe("sender_host_unconfirmed");
+    expect(remote.seen).toEqual([]);
+  });
+
+  it("a client that can't say which seat it is names no sender: a write is refused, a read says so", async () => {
+    const client = { get: async () => ({ status: 200, data: { selfHostId: "vm-a" } }), senderIdentity: async () => { throw new Error("unreadable"); } } as unknown as DaemonClient;
+    expect(await queueSenderFor(client, "devbox", true)).toMatchObject({ error: "sender_unconfirmed" });
+    expect(await queueSenderFor(client, "devbox", false)).toEqual({ senderUnknown: true });
   });
 
   it("update --host waits for a selected daemon that takes 1.5 s to give its host id, and names it", async () => {
