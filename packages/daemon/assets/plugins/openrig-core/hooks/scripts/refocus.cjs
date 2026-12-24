@@ -31,11 +31,13 @@ const PENDING_FAILURE_MAX = 300;
 const DEFAULT_BUDGET_MS = 4_500;
 const MAX_BUDGET_MS = 52_000;
 // The first refocus after a compaction, unless the seat selects its own budget: 6 s a lookup. It is the one that carries
-// the seat's work context, and on a busy machine its `rig` calls take over 2 s each. A retry keeps the default, so a
-// stuck daemon slows one prompt, not every one until it answers.
+// the seat's work context, and on a busy machine its `rig` calls take over 2 s each. Its lookups never get less than the
+// default 2 s, so a stuck one doesn't cost the seat the others; that can take it about 2 s past this budget. A retry
+// keeps the default, so a stuck daemon slows one prompt, not every one until it answers.
 const POST_COMPACTION_BUDGET_MS = 13_500;
-let budgetMs, budgetSelected, lookupCapMs;
-function useBudget(value) {
+let budgetMs, budgetSelected, lookupCapMs, lookupFloorMs;
+function useBudget(value, floorMs = 0) {
+  lookupFloorMs = floorMs;
   budgetSelected = Number.isFinite(value) && value > DEFAULT_BUDGET_MS;
   budgetMs = budgetSelected ? Math.min(value, MAX_BUDGET_MS) : DEFAULT_BUDGET_MS;
   lookupCapMs = Math.round(2_000 * budgetMs / DEFAULT_BUDGET_MS);
@@ -47,7 +49,9 @@ const budgetLeftMs = () => Math.floor(budgetMs - process.uptime() * 1_000);
 const contentReserveMs = () => (process.env.OPENRIG_REFOCUS_CONTENT_REF ? lookupCapMs : 0);
 // A lookup's timeout: its fixed cap by default; with a selected budget, its cap or what's left of the budget after the
 // later lookups' reserve, whichever is less.
-const lookupTimeout = (reserve = 0) => budgetSelected ? Math.min(lookupCapMs, budgetLeftMs() - reserve) : lookupCapMs;
+const lookupTimeout = (reserve = 0) => budgetSelected
+  ? Math.max(lookupFloorMs, Math.min(lookupCapMs, budgetLeftMs() - reserve))
+  : lookupCapMs;
 // Normal managed restore advances on ~30 s polls with a 10 s idle wait.
 // A lost daemon stage must not suppress this occupant's refocus indefinitely.
 const MANAGED_RESTORE_HOLD_MS = 10 * 60_000;
@@ -864,7 +868,7 @@ function runsForThisSeatsProject(env = process.env) {
   // After a compaction (not an on-demand refocus), the refocus also carries the seat's work context, on every runtime.
   const postCompaction = !onDemand && state.pendingOn === "PostCompact";
   workflowPacketsWanted = postCompaction;
-  if (postCompaction && !state.pendingFailure && !budgetSelected) useBudget(POST_COMPACTION_BUDGET_MS);
+  if (postCompaction && !state.pendingFailure && !budgetSelected) useBudget(POST_COMPACTION_BUDGET_MS, 2_000);
   // Run the public trace before resolving a context ref. Besides keeping the
   // content ladder untouched, this makes `rig context get` the last resolver
   // call and preserves the existing observable ref contract.
