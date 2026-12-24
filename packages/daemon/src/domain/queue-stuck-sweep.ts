@@ -1518,7 +1518,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             : humanNotice
               ? `${failure}; check human-notification delivery rather than retrying the agent wake`
               : waitingForStop ? failure
-                : waitsForDraft ? `its notice waits for a draft in ${row.destinationSession}'s input box (last try ${row.lastNudgeAttempt ?? "unknown"}); OpenRig offers it again once the draft is sent or cleared`
+                : waitsForDraft ? `its notice waits for a draft in ${row.destinationSession}'s input box (last try ${row.lastNudgeAttempt ?? "unknown"}); OpenRig offers it again once the draft is sent or cleared; if it doesn't arrive after that, send it again`
                   : `${failure} and nothing retried it`,
       };
     };

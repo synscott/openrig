@@ -68,6 +68,8 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
     await sweep({ now: new Date(start + 61 * 60_000) });
     const [finding] = findingsFor(row);
     expect(finding!.body).toContain("waits for a draft in root@front's input box");
+    // A seat given a new pane before the first retry isn't offered it again, so the finding names that way out too.
+    expect(finding!.body).toContain("if it doesn't arrive after that, send it again");
     expect(finding!.body).not.toContain("nothing retried it");
     // The next pass after the work is done closes the finding.
     queue.claim({ qitemId: row.qitemId, destinationSession: "root@front" });
