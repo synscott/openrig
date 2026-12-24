@@ -436,7 +436,7 @@ function makeFailingLifecycleDeps(): never {
   // anything cross-host.
   return {
     exists: (_p: string) => false,
-    readFileText: (_p: string) => "",
+    readFile: (_p: string) => null,
     spawnDetached: () => ({ pid: 0 }),
     isPidAlive: (_p: number) => false,
     fetchHealthDetail: async () => ({ ok: false, code: "unreachable" }),
