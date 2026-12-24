@@ -169,7 +169,12 @@ export async function daemonDatabaseWarnings(dbPath: string, home: string, selec
   if (confirmed.length && opts?.inherited && !isWithin(resolvedHome, db) && !opts.allowConflict) {
     throw new Error(`OPENRIG_DB_CONFLICT: ${confirmed.join(" ")} Daemon startup stopped before opening the database: this start took it from OPENRIG_DB in its shell's environment, as every seat has it, not from --db. For a daemon of its own, unset OPENRIG_DB or name another file with --db. To share this database deliberately, run rig daemon start --allow-db-conflict with the same options.`);
   }
-  unverified.push(...conflicts.flatMap(result => result && "unknown" in result ? [result.unknown] : []));
+  // A process holds the database open, and it couldn't be ruled out as a daemon (a busy one answers too late).
+  const unidentified = conflicts.flatMap(result => result && "unknown" in result ? [result.unknown] : []);
+  if (unidentified.length && opts?.inherited && !isWithin(resolvedHome, db) && !opts.allowConflict) {
+    throw new Error(`OPENRIG_DB_CONFLICT: Another process has database ${db} open, and whether it is a live daemon couldn't be verified (${unidentified.join("; ")}). Daemon startup stopped before opening the database: this start took it from OPENRIG_DB in its shell's environment, as every seat has it, not from --db. For a daemon of its own, unset OPENRIG_DB or name another file with --db. To share this database deliberately, run rig daemon start --allow-db-conflict with the same options.`);
+  }
+  unverified.push(...unidentified);
   if (unverified.length) {
     warnings.push(`At startup: Couldn't verify whether another daemon has database ${db} open (${unverified.join("; ")}): ownership is unknown, not confirmed clear. Startup and database writes continue${opts?.conflictPolicy === "stop" ? "; daemon.db_conflict=stop stops only on a confirmed conflict" : ""}.`);
   }

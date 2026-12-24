@@ -1425,8 +1425,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   const ownItemId = async (target: HostTarget & QueueSender, qitemId: string): Promise<string | TextResult> => {
     if (!target.sender) return qitemId;
     const read = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`);
-    const { senderLocalQitemId, senderLocalQitemIds, localQitemId } = structured(read.data);
+    const { senderLocalQitemId, senderLocalQitemIds, localQitemId, qitemId: shown } = structured(read.data);
     if (read.status >= 400 && typeof localQitemId !== "string") return mapResult(read);
+    if (read.status < 400 && typeof shown !== "string") {
+      const message = `${target.name} gave no readable answer about ${qitemId}, so whose item it is there isn't known. Nothing was changed.`;
+      return errorResult(message, "sender_item_unconfirmed", message);
+    }
     if (Array.isArray(senderLocalQitemIds)) {
       const message = `${target.sender} has more than one item under ${qitemId} on ${target.name}: ${senderLocalQitemIds.join(", ")}. Nothing was changed. Name one by its id there.`;
       return errorResult(message, "sender_item_ambiguous", message, { localQitemIds: senderLocalQitemIds });
@@ -3763,6 +3767,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const target = await itemWriteTarget(named, host);
       if ("content" in target) return target;
       const askedId = qitemId;
+      // The receiving daemon finds this sender's item in the handoff itself; an older one ignores the sender, so its item is looked up first.
       try {
         const own = await ownItemId(target, qitemId);
         if (typeof own !== "string") return own;
@@ -3771,7 +3776,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         return caught(err);
       }
       try {
-        const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
+        const res = await hostPost(target, `/api/queue/${encodeURIComponent(qitemId)}/handoff${senderQuery(target)}`, {
           // The new item keeps the work's return route, so a conversation's key is no caller's to give it.
           toSession: to, body, transitionNote: note, summary, tags: callerTags(tags, !!access?.external), priority, evidenceRef,
         });

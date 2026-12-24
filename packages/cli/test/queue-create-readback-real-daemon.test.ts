@@ -253,6 +253,32 @@ describe("a lost create's read-back against a real receiving daemon (#3269)", ()
       });
     });
 
+    it("rig_queue_handoff passes on this sender's item, though that item arrives only after the look-up", async () => {
+      edge.db.prepare("DELETE FROM queue_pull_receipts").run();
+      const { request } = edge;
+      edge.request = async (input) => {
+        const answer = await request(input);
+        if (input.method === "GET" && new URL(input.url).pathname === "/api/queue/qitem-taken-1") {
+          recordPushReceipt(edge.db, "qitem-own-1", "qitem-taken-1", "host-forwarder", "sha256:test");
+        }
+        return answer;
+      };
+      const { failed, data } = await callTool("rig_queue_handoff", { qitemId: "qitem-taken-1", to: "next@rig" });
+      expect(states()).toEqual(["pending", "handed-off"]);
+      expect(failed).toBe(false);
+      expect(data).toMatchObject({ senderQitemId: "qitem-taken-1",
+        advisories: expect.arrayContaining([expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: "qitem-own-1" })]) });
+    });
+
+    it.each([["null", null], ["a scalar", "ok"]])("rig_queue_handoff changes nothing when the look-up answers %s", async (_case, body) => {
+      const { request } = edge;
+      edge.request = async (input) => input.method === "GET" ? Response.json(body) : request(input);
+      const { failed, data } = await callTool("rig_queue_handoff", { qitemId: "qitem-taken-1", to: "next@rig" });
+      expect(failed).toBe(true);
+      expect(data).toMatchObject({ code: "sender_item_unconfirmed" });
+      expect(states()).toEqual(["pending", "pending"]);
+    });
+
     const revise = () => callTool("rig_queue_create", { qitemId: "qitem-revision-1", destination: "worker@rig", body: "Also cover the README.", revises: "qitem-taken-1" });
 
     it("rig_queue_create records a revision of this sender's own item", async () => {

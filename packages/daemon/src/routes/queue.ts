@@ -2826,10 +2826,17 @@ export function queueRoutes(opts: {
       return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody, createSuccessorInProcess(c), "in-process");
     }
 
-    const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
+    // #3269: as the update route's write. The handoff below runs to its commit before anything else does.
+    const sender = c.req.query("sender")?.trim();
+    const source = byIdWriteTarget(getRepo(c).db, qitemId, sender ? sender : c.req.query("senderUnknown") === "1" ? null : undefined);
+    if ("error" in source) {
+      const { status, ...refusal } = source;
+      return c.json(refusal, status);
+    }
+    const keptBefore = (() => { const row = getRepo(c).getById(source.qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     try {
       const result = await getRepo(c).handoff({
-        qitemId,
+        qitemId: source.qitemId,
         fromSession,
         toSession: body.toSession,
         body: body.body,
@@ -2855,8 +2862,8 @@ export function queueRoutes(opts: {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
-      return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
+      const advisories = [source.advisory ?? null, destination, scope, ...(keptBefore ? earlierHandoffAdvisories(source.qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      return c.json({ ...result, ...(source.qitemId !== qitemId ? { senderQitemId: qitemId } : {}), ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
       return errorResponse(c, err);

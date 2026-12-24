@@ -1,5 +1,5 @@
 import { signalProbe, createProcessLiveness, readProcessState } from "../process-liveness.js";
-import { clearHold, holdMessage } from "../daemon-hold.js";
+import { clearHold, holdMessage, readHold } from "../daemon-hold.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { Command } from "commander";
 import fs from "node:fs";
@@ -433,9 +433,10 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     .action(async (opts: { maintenance?: boolean }) => {
       try {
         const deps = getDeps();
+        const hold = readHold(deps);
         const outcome = opts.maintenance ? await stopDaemonForMaintenance(deps, callingSeat()) : await stopDaemon(deps);
         // A hold from before this daemon ran is over: something started it without ending the hold (an older build, say).
-        if (!opts.maintenance && outcome === "stopped") clearHold(deps);
+        if (!opts.maintenance && outcome === "stopped") clearHold(deps, hold);
         console.log(outcome === "stopped" ? "Daemon stopped" : "No daemon target recorded; listener refused. Nothing to stop; prior drain not certified.");
         if (opts.maintenance) console.log("Held for maintenance: rig up and rig start won't start it. rig daemon start ends the hold (from a seat: with --end-maintenance).");
       } catch (err) {
