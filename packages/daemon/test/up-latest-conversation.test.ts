@@ -274,6 +274,16 @@ describe("a stop while a seat is being started", () => {
     expect(f.resumed()).toEqual([NEWER]);
   });
 
+  it.each([false, true])("queued work that wakes the seat stops for a decision and names the way back (after a periodic snapshot: %s)", async (periodic) => {
+    const f = await cutOffRegistered();
+    if (periodic) f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
+    const next = createTestApp(f.db, { tmux: f.tmuxAdapter, wireRuntimeAdapters: true });
+    // As cold start launches the seat.
+    const result = await next.restoreOrchestrator.launchSingleNode(f.rig.id, "dev.b", { requireCurrentOccupant: true });
+    expect(result.launched?.[0]).toMatchObject({ status: "awaiting-decision", resumeCommand: RESUME_B, error: expect.stringContaining(RESUME_B) });
+    expect(f.resumed()).toEqual([]);
+  });
+
   it.each([["cut off", false], ["undone", false], ["undone", true]] as const)("a second relaunch that is %s after a rig down keeps the latest conversation (id corrected since: %s)", async (second, corrected) => {
     const f = await cutOffRegistered();
     expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);

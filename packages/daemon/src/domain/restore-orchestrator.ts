@@ -1756,9 +1756,9 @@ export class RestoreOrchestrator {
     const freshRequested = opts?.freshLogicalIds?.includes(node.logicalId) ?? false;
     const declaredRestorePolicy = liveNode?.restorePolicy ?? node.restorePolicy;
     // An explicit up of the whole rig, for a seat it doesn't start fresh or replace: apply decides as its plan does.
+    const conversations = () => explicitUpConversations(this.db, { ...data.rig, id: rigId, name: this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name });
     const upConversations = opts?.preserveStoppedInitial && !selectedHistory && !freshRequested && liveNode?.id === nodeId
-      && !opts.automaticReplacements?.some(target => target.nodeId === nodeId)
-      ? explicitUpConversations(this.db, { ...data.rig, id: rigId, name: this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name }) : undefined;
+      && !opts.automaticReplacements?.some(target => target.nodeId === nodeId) ? conversations() : undefined;
     const upSeat = { id: nodeId, logicalId: node.logicalId, runtime: liveNode?.runtime ?? node.runtime, restorePolicy: declaredRestorePolicy };
     const savedOccupant = selectedHistory
       ? { kind: "resolved" as const, session: selectedRows[0]! }
@@ -1777,6 +1777,13 @@ export class RestoreOrchestrator {
       };
     }
 
+    /** A stop for a decision because the snapshot isn't the seat's latest: it names the way back to the latest when that is known. */
+    const heldAsStale = (why: string): RestoreNodeResult => {
+      const resumeCommand = liveNode?.id === nodeId ? conversations().resumeCommand(upSeat) : undefined;
+      return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
+        error: `${why} No session was started. ${resumeCommand ? `To resume the seat's latest conversation, run: ${resumeCommand}. Or` : "Restore the original session manually, or"} deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
+        ...(resumeCommand ? { resumeCommand } : {}), ...notStarted };
+    };
     // R2 (#2829 review): a stale snapshot must never silently replace the seat's current
     // conversation. If the snapshot's occupant is not the agent's latest session, park for a
     // decision (an explicit history selection or --fresh deliberately overrides this).
@@ -1785,9 +1792,7 @@ export class RestoreOrchestrator {
         .filter(row => row.nodeId === nodeId)
         .reduce<Session | null>((latest, row) => !latest || row.id > latest.id ? row : latest, null);
       if (latestLive && latestLive.id !== occupantResolution.session.id) {
-        return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
-          error: `The snapshot's occupant is no longer ${node.logicalId}'s current session. No session was started. Restore the original session manually, or deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
-          ...notStarted };
+        return heldAsStale(`The snapshot's occupant is no longer ${node.logicalId}'s current session.`);
       }
     }
     const snapshotCarry = opts?.resumePeriodicCarry && !selectedHistory && !freshRequested
@@ -1826,8 +1831,7 @@ export class RestoreOrchestrator {
       // or destination registration. Capture-time eligibility can have expired
       // without another tick; never resume a conversation a fresh launch retired.
       if (!periodicCarryIsCurrent(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId, carried, liveNode?.runtime, node.runtime, declaredRestorePolicy)) {
-        return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
-          error: "The periodic resume source is no longer this seat's current resumable session. No session was started. Review its history or deliberately start this seat fresh." };
+        return heldAsStale("The periodic resume source is no longer this seat's current resumable session.");
       }
     }
     // R2b/C (#2829 review): the same protection for a snapshot that has no occupant for
@@ -1855,9 +1859,7 @@ export class RestoreOrchestrator {
         const why = ranAfterSnapshot
           ? `The seat has a session newer than the snapshot's, and the snapshot records no occupant for it.`
           : `The snapshot records no active occupant for the seat but retains its conversation history under resume_if_possible.`;
-        return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
-          error: `${why} No session was started. Restore the original session manually, or deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
-          ...notStarted };
+        return heldAsStale(why);
       }
     }
     const resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
