@@ -39,6 +39,9 @@ without an owner.
 - **Asking another seat a question, or answering one.** Ask with a queue item
   addressed to them, and park the work that waits on it (`rig queue block <id>
   --on <question id>`): their close of that item returns your work with a wake.
+  With no row of your own to park, add `--wake-me` to the `create` or `handoff`,
+  or run `rig queue wake-me <id>` later. Without one of these, nothing wakes you
+  when they finish, so don't end your turn to wait.
   A note added to a row someone else owns goes into its history and doesn't
   wake them, so send an answer they need now as a message or as a queue item
   of its own, not only as a note.
