@@ -1,8 +1,9 @@
 import type Database from "better-sqlite3";
-import { activeOccupantAmbiguityError, deriveRehydrateOccupantsByNode, freshSeatLaunchCommand, resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
+import { activeOccupantAmbiguityError, deriveRehydrateOccupantsByNode, freshSeatLaunchCommand, resolveActiveOccupantRow, resolveActiveSnapshotSession, resumeSeatCommand } from "./active-occupant.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
-import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation } from "./session-registry.js";
+import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation, SessionRegistry } from "./session-registry.js";
+import { classifyColdStartStop } from "./seat-cold-start.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
@@ -16,6 +17,25 @@ export interface CurrentStateRehydrateEligibility {
   noSeatStarts?: true;
 }
 
+/** Whether the seat's last stop was a stop of the whole rig (`rig down`), not of the seat. A person's `rig seat stop`
+ *  keeps its own record through a later `rig down`. */
+function stoppedWithRig(db: Database.Database, nodeId: string): boolean {
+  const stop = classifyColdStartStop(db, nodeId);
+  return stop.kind === "intentional" && !stop.beforeFirstStart && stop.operator === "rig-teardown" && stop.reason === "rig_down";
+}
+
+/** The session a restore set aside to relaunch the seat, when that restore ended before it registered the successor (the
+ *  daemon stopped meanwhile): still the seat's latest conversation, although its row reads superseded. Once a successor is
+ *  registered it's the newest row, and an undone relaunch puts the old row's status back, so neither reads as this. */
+export function interruptedStartSession(db: Database.Database, nodeId: string): string | null {
+  const newest = db.prepare("SELECT id, status FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+    .get(nodeId) as { id: string; status: string } | undefined;
+  if (newest?.status !== "superseded") return null;
+  const cleared = db.prepare(`SELECT json_extract(payload, '$.sessionId') AS sessionId FROM events
+    WHERE node_id = ? AND type = 'restore.seat_cleared' ORDER BY seq DESC LIMIT 1`).get(nodeId) as { sessionId: string } | undefined;
+  return cleared?.sessionId === newest.id ? newest.id : null;
+}
+
 /**
  * A crash snapshot remains trustworthy only while it names every occupant that
  * durable current state still identifies as active. Boot reconciliation turns
@@ -24,6 +44,10 @@ export interface CurrentStateRehydrateEligibility {
  * the snapshot belongs to an older occupant. Ambiguous current state is also
  * not permission to revive a historical occupant; current-state capture
  * preserves the ambiguity and restore refuses it explicitly.
+ *
+ * `preserveStoppedInitial` marks an explicit whole-rig up. That one brings a seat back in its current conversation
+ * (`explicitUpConversations`), so a snapshot also matches when it names that seat's session with another id, or misses a
+ * seat the rig's own down or an interrupted relaunch ended. Only a seat somebody stopped itself is held.
  */
 export function assessSnapshotCurrentOccupants(
   db: Database.Database,
@@ -56,6 +80,7 @@ export function assessSnapshotCurrentOccupants(
   // Keep that row for snapshot comparison, but exclude unrelated exited history.
   const candidates = rows.filter((row) => row.status !== "superseded" && (row.status !== "exited" || recorded[row.nodeId] === row.id));
   for (const node of rig.nodes) {
+    if (preserveStoppedInitial && interruptedStartSession(db, node.id)) continue;
     const current = resolveActiveOccupantRow(candidates, Object.prototype.hasOwnProperty.call(recorded, node.id) ? recorded : undefined, node.id);
     if (current.kind === "none" && !preserveStoppedInitial) continue;
     if (current.kind === "ambiguous") return mismatch();
@@ -76,7 +101,7 @@ export function assessSnapshotCurrentOccupants(
       const tenure = preserveStoppedInitial && node.runtime && node.runtime !== "terminal" && newest
         ? db.prepare("SELECT kind FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(node.id) as { kind: string } | undefined
         : undefined;
-      if (tenure?.kind === "initial" && newest && stoppedHistoryMatches(newest)) {
+      if (tenure?.kind === "initial" && newest && stoppedHistoryMatches(newest) && !stoppedWithRig(db, node.id)) {
         stoppedNodeIds.add(node.id);
       }
       continue;
@@ -86,9 +111,11 @@ export function assessSnapshotCurrentOccupants(
     // Missing/ambiguous legacy relations never qualify as recorded absence.
     if (stoppedHistoryMatches(current.session) && recorded[node.id] === current.session.id
       && (db.prepare("SELECT kind FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(node.id) as { kind: string } | undefined)?.kind === "fresh") {
-      stoppedNodeIds.add(node.id);
+      if (!preserveStoppedInitial || !stoppedWithRig(db, node.id)) stoppedNodeIds.add(node.id);
       continue;
     }
+    if (preserveStoppedInitial && current.session.status === "exited"
+      && (captured.kind === "resolved" ? captured.session.id === current.session.id : captured.kind === "none" && stoppedWithRig(db, node.id))) continue;
     if (
       captured.kind !== "resolved"
       || captured.session.id !== current.session.id
@@ -128,6 +155,7 @@ export type CurrentSeatSessionFollow =
  * The same session is resumed at an id recorded after the snapshot when that id's source accounts for it: a rotation from
  * the saved id, the seat's own Claude moving on since (`claudeResumeRotation`), or an operator's correction. Any other
  * changed id is distrusted, and the snapshot stands.
+ * A session set aside for a relaunch that was cut off stays the seat's current one (`interruptedStartSession`).
  */
 export function followCurrentSeatSession(
   db: Database.Database,
@@ -138,7 +166,8 @@ export function followCurrentSeatSession(
   runtime: string | null | undefined,
   snapshotSourceToken?: string | null,
 ): CurrentSeatSessionFollow {
-  const rows = rigSessions.filter(row => row.nodeId === nodeId && row.status !== "superseded");
+  const interrupted = interruptedStartSession(db, nodeId);
+  const rows = rigSessions.filter(row => row.nodeId === nodeId && (row.status !== "superseded" || row.id === interrupted));
   const recorded = readFreshOccupantRelations(db, rigId);
   let current: Session | null;
   if (Object.prototype.hasOwnProperty.call(recorded, nodeId)) {
@@ -186,12 +215,53 @@ export function followCurrentSeatSession(
   return { kind: "decide", error: (logicalId, freshCommand) => `${logicalId}'s current session (${id}) isn't the one this snapshot would resume, and its conversation id isn't recorded. No session was started: ${notInstead}. ${next(freshCommand)}` };
 }
 
-export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigWithRelations, snapshot: Snapshot): boolean {
-  return assessSnapshotCurrentOccupants(db, rig, snapshot).matches;
+type ConversationSeat = { id: string; logicalId: string; runtime: string | null; restorePolicy?: string | null };
+
+/** Which conversation each seat's latest is, for an explicit up of the whole rig: apply and its plan both decide by this. */
+export interface ExplicitUpConversations {
+  /** What the seat comes back in, given the snapshot's own choice for it. `snapshot` leaves the decision to the snapshot. */
+  follow(seat: ConversationSeat, source: Pick<Session, "id" | "resumeToken"> | null): CurrentSeatSessionFollow;
+  /** Whether a relaunch of the seat was cut off, so that its record, not a capture, names its conversation. */
+  interrupted(nodeId: string): boolean;
+  /** The command that resumes the seat's latest conversation, when that conversation is known. */
+  resumeCommand(seat: ConversationSeat): string | undefined;
 }
 
-export function stoppedSnapshotReason(logicalId: string, rigName: string): string {
-  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped. To explicitly start this seat in a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
+/**
+ * Whole-rig up follows a seat's current session as `rig launch <rig> <seat>` does, with one difference: it names no seat, so
+ * a seat the snapshot has no occupant for comes back only when the rig's own down or an interrupted relaunch ended it. A seat
+ * somebody stopped itself stays down, and so does one whose end nothing explains; both are told the command that resumes them.
+ * Reads only.
+ */
+export function explicitUpConversations(db: Database.Database, rig: RigWithRelations["rig"]): ExplicitUpConversations {
+  const sessions = new SessionRegistry(db).getSessionsForRig(rig.id);
+  const current = (seat: ConversationSeat, source: Pick<Session, "id" | "resumeToken"> | null): CurrentSeatSessionFollow =>
+    (seat.restorePolicy ?? "resume_if_possible") === "resume_if_possible"
+      ? followCurrentSeatSession(db, sessions, rig.id, seat.id, source?.id ?? null, seat.runtime, source?.resumeToken) : { kind: "snapshot" };
+  return {
+    follow: (seat, source) => source || stoppedWithRig(db, seat.id) || interruptedStartSession(db, seat.id)
+      ? current(seat, source) : { kind: "snapshot" },
+    interrupted: (nodeId) => interruptedStartSession(db, nodeId) !== null,
+    resumeCommand: (seat) => current(seat, null).kind === "resume" ? resumeSeatCommand(seat.logicalId, rig.name) : undefined,
+  };
+}
+
+/** `explicitUp`: the caller restores with `preserveStoppedInitial` (assessSnapshotCurrentOccupants). */
+export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigWithRelations, snapshot: Snapshot, explicitUp = false): boolean {
+  return assessSnapshotCurrentOccupants(db, rig, snapshot, explicitUp).matches;
+}
+
+/** What to do when neither a snapshot nor current state can restore the whole rig: resume each seat whose latest conversation
+ *  is known, and only without one start fresh. A launch reads a snapshot, so a rig with none takes one first. */
+export function noRestoreSourceAdvice(db: Database.Database, rig: RigWithRelations, hasSnapshot: boolean): string {
+  const conversations = explicitUpConversations(db, rig.rig);
+  const commands = rig.nodes.flatMap(node => conversations.resumeCommand(node) ?? []);
+  if (commands.length === 0) return "Start fresh with: rig up <spec-path>";
+  return `${hasSnapshot ? "Resume" : `Take a snapshot with: rig snapshot ${rig.rig.id}, then resume`} each seat's latest conversation with: ${commands.join("; ")}`;
+}
+
+export function stoppedSnapshotReason(logicalId: string, rigName: string, resumeCommand?: string): string {
+  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped.${resumeCommand ? ` To resume its latest conversation, run: ${resumeCommand}.` : ""} To explicitly start this seat in a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
 }
 
 /**

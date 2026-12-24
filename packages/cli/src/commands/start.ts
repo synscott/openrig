@@ -712,7 +712,7 @@ ever run). Left-out rigs don't change the exit code.
           }
 
           const resStatus = res.data["status"] as string;
-          const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noStartupContext?: true }>) ?? [];
+          const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noStartupContext?: true; resumeCommand?: string }>) ?? [];
           const rigResult = res.data["rigResult"] as string | undefined;
           const restoreWarnings = (res.data["warnings"] as string[] | undefined) ?? [];
           const notApplied = (freshByRig.get(rigId) ?? []).filter(id => !nodes.some(node => node.logicalId === id && node.status === "fresh-primed"));
@@ -737,6 +737,7 @@ ever run). Left-out rigs don't change the exit code.
           // started fresh (the launch refuses without it), so it isn't offered; its reason, printed above, says what to do.
           const awaiting = nodes.filter((n) => n.status === "awaiting-decision" && !n.noStartupContext);
           if (awaiting.length > 0) {
+            if (!opts.json) for (const n of awaiting) if (n.resumeCommand) console.log(`    ${n.logicalId}: to resume its latest conversation: ${n.resumeCommand}`);
             const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) || Boolean(depsOverride?.promptYesNo);
             if (interactive) {
               const ask = depsOverride?.promptYesNo ?? defaultPromptYesNo;

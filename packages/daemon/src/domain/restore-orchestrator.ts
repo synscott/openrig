@@ -8,7 +8,7 @@ import { captureKernelRestoreWitness, probeInterruptedKernelRestore, seatWasRele
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
-import { assessSnapshotCurrentOccupants, followCurrentSeatSession, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
+import { assessSnapshotCurrentOccupants, explicitUpConversations, followCurrentSeatSession, interruptedStartSession, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
@@ -1455,13 +1455,18 @@ export class RestoreOrchestrator {
   }
 
   private clearStaleState(nodeId: string, rigId: string, opts: { keepBinding?: boolean } = {}): void {
-    if (!opts.keepBinding) this.sessionRegistry.clearBinding(nodeId);
-    const sessions = this.sessionRegistry.getSessionsForRig(rigId);
-    for (const sess of sessions) {
-      if (sess.nodeId === nodeId && sess.status !== "superseded" && sess.status !== "exited") {
-        this.sessionRegistry.markSuperseded(sess.id);
+    this.eventBus.withNotifyEnvelope(register => {
+      if (!opts.keepBinding) this.sessionRegistry.clearBinding(nodeId);
+      let newestCleared: string | null = null;
+      for (const sess of this.sessionRegistry.getSessionsForRig(rigId)) {
+        if (sess.nodeId === nodeId && sess.status !== "superseded" && sess.status !== "exited") {
+          this.sessionRegistry.markSuperseded(sess.id);
+          newestCleared = sess.id;
+        }
       }
-    }
+      // If this process ends before the launch registers its session, only this says the superseded row is still current.
+      if (newestCleared) register(this.eventBus.persistWithinTransaction({ type: "restore.seat_cleared", rigId, nodeId, sessionId: newestCleared }));
+    });
   }
 
   private restoreNodeState(nodeId: string, priorState: { binding: import("./types.js").Binding | null; sessions: PriorSession[] }): void {
@@ -1682,7 +1687,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; keepModel?: string; onKeptModel?: (kept: KeptModel) => void; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat }; codexGuidance?: CodexGuidanceObservation },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; keepModel?: string; onKeptModel?: (kept: KeptModel) => void; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; preserveStoppedInitial?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat }; codexGuidance?: CodexGuidanceObservation },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -1734,9 +1739,20 @@ export class RestoreOrchestrator {
     if (selectedHistory && selectedRows.length !== 1) {
       return { nodeId, logicalId: node.logicalId, status: "failed", error: "The selected history is no longer in this snapshot.", notStarted: true };
     }
-    const occupantResolution = selectedHistory
+    const freshRequested = opts?.freshLogicalIds?.includes(node.logicalId) ?? false;
+    const declaredRestorePolicy = liveNode?.restorePolicy ?? node.restorePolicy;
+    // An explicit up of the whole rig, for a seat it doesn't start fresh or replace: apply decides as its plan does.
+    const upConversations = opts?.preserveStoppedInitial && !selectedHistory && !freshRequested && liveNode?.id === nodeId
+      && !opts.automaticReplacements?.some(target => target.nodeId === nodeId)
+      ? explicitUpConversations(this.db, { ...data.rig, id: rigId, name: this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name }) : undefined;
+    const upSeat = { id: nodeId, logicalId: node.logicalId, runtime: liveNode?.runtime ?? node.runtime, restorePolicy: declaredRestorePolicy };
+    const savedOccupant = selectedHistory
       ? { kind: "resolved" as const, session: selectedRows[0]! }
       : resolveActiveSnapshotSession(data, nodeId);
+    // A capture taken after an interrupted relaunch can't name the occupant; the seat's own record still can.
+    const occupantResolution = savedOccupant.kind === "ambiguous" && !freshRequested && liveNode?.id === nodeId
+      && (upConversations || opts?.followCurrentSession) && interruptedStartSession(this.db, nodeId)
+      ? { kind: "none" as const } : savedOccupant;
     if (occupantResolution.kind === "ambiguous") {
       return {
         nodeId,
@@ -1746,8 +1762,6 @@ export class RestoreOrchestrator {
       };
     }
 
-    const freshRequested = opts?.freshLogicalIds?.includes(node.logicalId) ?? false;
-    const declaredRestorePolicy = liveNode?.restorePolicy ?? node.restorePolicy;
     // R2 (#2829 review): a stale snapshot must never silently replace the seat's current
     // conversation. If the snapshot's occupant is not the agent's latest session, park for a
     // decision (an explicit history selection or --fresh deliberately overrides this).
@@ -1768,19 +1782,20 @@ export class RestoreOrchestrator {
     // The seat's current session, when the snapshot's choice (its occupant, else its carried source) predates it.
     let currentSession: Session | undefined;
     // A carried source that names another agent is a contradictory record: its own decision below stands.
-    if (opts?.followCurrentSession && !selectedHistory && !freshRequested && liveNode?.id === nodeId
+    if ((opts?.followCurrentSession || upConversations) && !selectedHistory && !freshRequested && liveNode?.id === nodeId
       && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible" && !(snapshotCarry && snapshotCarry.nodeId !== nodeId)) {
       const snapshotSource = occupantResolution.kind === "resolved" ? occupantResolution.session
         : snapshotCarry?.nodeId === nodeId ? snapshotCarry : null;
-      const follow = followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
-        snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken);
+      const follow = upConversations?.follow(upSeat, snapshotSource)
+        ?? followCurrentSeatSession(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
+          snapshotSource?.id ?? null, liveNode.runtime ?? node.runtime, snapshotSource?.resumeToken);
       if (follow.kind === "decide") {
         return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
           error: follow.error(node.logicalId, this.freshSeatCommand(rigId, data, node.logicalId)), ...notStarted };
       }
       if (follow.kind === "resume") {
         currentSession = follow.session;
-        warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
+        if (snapshotSource || !upConversations) warnings?.push(`${node.logicalId}: the selected snapshot predates this seat's current conversation (session ${follow.session.id}), so this launch resumes that conversation, not the snapshot's.`);
       }
     }
     const carried = currentSession ?? snapshotCarry;
@@ -1828,7 +1843,9 @@ export class RestoreOrchestrator {
     }
     const resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
     if (occupantResolution.kind === "none" && preserveStoppedCurrent && !freshRequested && !carried) {
-      return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: stoppedSnapshotReason(node.logicalId, data.rig.name) };
+      const resumeCommand = upConversations?.resumeCommand(upSeat);
+      return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: stoppedSnapshotReason(node.logicalId, data.rig.name, resumeCommand),
+        ...(resumeCommand ? { resumeCommand } : {}) };
     }
     const runtimeError = restoreRuntimeCompatibilityError(liveNode ? liveNode.runtime : node.runtime,
       data.nodeStartupContext?.[nodeId]?.runtime);
@@ -1843,7 +1860,10 @@ export class RestoreOrchestrator {
       ? data.periodicResumeSourcesByNode?.[nodeId] ?? absentSeatResumeHistory(data.sessions, nodeId, declaredRestorePolicy)
       : null;
     if (priorWithToken) {
-      return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: absentSeatResumeHistoryError(node.logicalId, priorWithToken.resumeType, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name) };
+      const resumeCommand = upConversations?.resumeCommand(upSeat);
+      return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
+        error: absentSeatResumeHistoryError(node.logicalId, priorWithToken.resumeType, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name, resumeCommand),
+        ...(resumeCommand ? { resumeCommand } : {}) };
     }
 
     // Consult live continuity state BEFORE clearing stale state, keyed on the live seat and its pod: a pod recreated
