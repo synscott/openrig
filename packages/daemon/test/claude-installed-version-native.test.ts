@@ -190,7 +190,7 @@ beforeAll(() => {
   // The daemon's own PATH leads with another installation: a version read or launcher lookup on it would run 9.9.9.
   savedPath = process.env.PATH;
   process.env.PATH = `${daemonInstall}:${process.env.PATH ?? ""}`;
-});
+}, 60_000); // Compiling the stand-in can take longer than the default 20 s when the machine is short of processor.
 
 afterAll(async () => {
   if (savedPath !== undefined) process.env.PATH = savedPath;

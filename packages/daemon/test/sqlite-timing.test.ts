@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { cpuMs } from "./helpers/cpu-time.js";
 import { createDb } from "../src/db/connection.js";
 import Database from "better-sqlite3";
 import { firstKeyword, pragmaName, statementTag, withSqliteTiming } from "../src/db/sqlite-timing.js";
@@ -299,10 +300,10 @@ describe("SQLite timing spans", () => {
   });
 
   it("scans comment-heavy SQL in linear time", () => {
-    const started = performance.now();
+    const started = cpuMs();
     expect(firstKeyword("/*x*/".repeat(5000) + "(")).toBe("other");
     expect(firstKeyword("/*x*/".repeat(5000) + "select")).toBe("select");
     expect(pragmaName("/*x*/".repeat(5000) + "(")).toBe("other");
-    expect(performance.now() - started).toBeLessThan(100);
+    expect(cpuMs() - started).toBeLessThan(100);
   });
 });

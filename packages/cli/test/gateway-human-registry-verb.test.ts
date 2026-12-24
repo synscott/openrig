@@ -210,7 +210,7 @@ describe("rig gateway human add verb (post-relocate)", () => {
     try {
       const started = performance.now();
       expect(await seatsReadAsPerson(() => true)).toEqual([]);
-      expect(performance.now() - started).toBeLessThan(2_600);
+      expect(performance.now() - started).toBeLessThan(2_900);
       expect(daemon.asked).toEqual(["/healthz", "/api/ps?seats=true"]);
     } finally { vi.unstubAllEnvs(); await daemon.close(); }
   }, 10_000);

@@ -185,5 +185,5 @@ describe("SessionTransport stage timing", () => {
       if (oldNoKernel === undefined) delete process.env.OPENRIG_NO_KERNEL;
       else process.env.OPENRIG_NO_KERNEL = oldNoKernel;
     }
-  }, 10_000);
+  });
 });
