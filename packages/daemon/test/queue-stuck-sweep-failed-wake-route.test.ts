@@ -34,12 +34,14 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
       isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null, ...overrides });
   }
   /** A row for `destination` whose wake failed. */
-  async function failedWake(destination: string, source = "sender@lane"): Promise<QueueItem> {
+  async function failedWake(destination: string, source = "sender@lane", result = "failed:target_needs_input"): Promise<QueueItem> {
     const row = await queue.create({ sourceSession: source, destinationSession: destination, body: "Decide the scope", nudge: false });
     db.prepare("UPDATE queue_items SET last_nudge_attempt = ?, last_nudge_result = ? WHERE qitem_id = ?")
-      .run(new Date().toISOString(), "failed:target_needs_input", row.qitemId);
+      .run(new Date().toISOString(), result, row.qitemId);
     return row;
   }
+  /** What SessionTransport records when the seat's input box holds a draft. */
+  const DRAFT = "failed:Refused: 'root@front' is at an interactive prompt (prompt_draft): its input box holds a draft and this retry waits until it's gone";
   const findingsFor = (row: QueueItem): QueueItem[] => queue.list({ limit: 500 })
     .filter((item) => (item.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG) && (item.tags ?? []).includes(`stuck-sweep:undelivered-wake:${row.qitemId}`))
     .map((item) => queue.getById(item.qitemId)!);
@@ -55,6 +57,44 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
     // Past the listening grace with no further read, the failed wake is a finding again.
     await sweep({ now: new Date(now.getTime() + 3 * 60_000) });
     expect(findingsFor(row)).toHaveLength(1);
+  });
+
+  it("a wake refused for a draft is no finding while it's still being offered; after the unclaimed age, the finding names the draft", async () => {
+    seat("front", "door.root", "root@front");
+    const row = await failedWake("root@front", undefined, DRAFT);
+    const start = Date.parse(row.tsCreated);
+    for (const minutes of [0, 30, 59]) await sweep({ now: new Date(start + minutes * 60_000) });
+    expect(findingsFor(row)).toHaveLength(0);
+    await sweep({ now: new Date(start + 61 * 60_000) });
+    const [finding] = findingsFor(row);
+    expect(finding!.body).toContain("waits for a draft in root@front's input box");
+    expect(finding!.body).not.toContain("nothing retried it");
+    // The next pass after the work is done closes the finding.
+    queue.claim({ qitemId: row.qitemId, destinationSession: "root@front" });
+    queue.update({ qitemId: row.qitemId, actorSession: "root@front", state: "done", closureReason: "no-follow-on" });
+    await sweep({ now: new Date(start + 66 * 60_000) });
+    expect(queue.getById(finding!.qitemId)!.state).toBe("done");
+  });
+
+  it("the age runs from when the row became actionable again, not from its creation", async () => {
+    seat("front", "door.root", "root@front");
+    const row = await failedWake("root@front", undefined, DRAFT);
+    const hoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(hoursAgo, row.qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(hoursAgo, row.qitemId);
+    queue.update({ qitemId: row.qitemId, actorSession: "root@front", state: "blocked", blockedOn: "external:window" });
+    queue.update({ qitemId: row.qitemId, actorSession: "root@front", state: "pending" });
+    db.prepare("UPDATE queue_items SET claimed_at = NULL, last_nudge_result = ? WHERE qitem_id = ?").run(DRAFT, row.qitemId);
+    await sweep();
+    expect(findingsFor(row)).toHaveLength(0);
+  });
+
+  it("a draft refusal at a seat that has stopped is a finding at once: nothing offers it again", async () => {
+    seat("front", "door.root", "root@front");
+    const row = await failedWake("root@front", undefined, DRAFT);
+    await sweep({ sessionConfirmedMissing: (session: string) => session === "root@front" });
+    expect(findingsFor(row)).toHaveLength(1);
+    expect(findingsFor(row)[0]!.body).not.toContain("waits for a draft");
   });
 
   it("a listening seat's failed-wake row still gets the age finding once it's unclaimed past the threshold", async () => {
