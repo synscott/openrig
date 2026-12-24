@@ -11,6 +11,7 @@ export { daemonMayAnswer } from "./daemon-reachability.js";
 import { observeStartReservation, type DaemonStartLock, type ReservationMark } from "./daemon-start-lock.js";
 import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
+import { clearHold, holdMessage, placeHold, readHold, type DaemonHold } from "./daemon-hold.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
 // instance is initialized, so a command that only talks to the daemon never loads it.
@@ -144,6 +145,8 @@ export interface DaemonStatus {
    *  lockstep): "stopped" requires POSITIVE evidence (connection refused); a probe TIMEOUT or
    *  other non-refusal failure is "unverified" — never a down assertion. */
   state: "running" | "stopped" | "stale" | "unverified";
+  /** Set with "stopped" or "stale" when this home's daemon was stopped for maintenance (daemon-hold.ts). */
+  hold?: DaemonHold;
   /** Home-resolution honesty: set when the resolved home lacks daemon state but a live sibling
    *  home (or a HOME-MOVED marker) exists — callers name BOTH paths, never assert down. */
   siblingHint?: { resolvedHome: string; siblingHome: string; /** an explicit HOME-MOVED marker, not just a live adjacent home */ moved?: true };
@@ -241,7 +244,7 @@ export function daemonNotRunningError(): DaemonNotRunningError {
  *  stopped/stale = the plain not-running truth. Pure so every surface shares it. */
 export function statusGuardMessage(status: DaemonStatus): DaemonNotRunningError {
   if (status.state === "stopped" || status.state === "stale") {
-    return daemonNotRunningError();
+    return status.hold ? { ...daemonNotRunningError(), ...holdMessage(status.hold) } : daemonNotRunningError();
   }
   const causeCode = status.probeErrorCode ? { causeCode: status.probeErrorCode } : {};
   if (isBlockedConnectionCode(status.probeErrorCode)) {
@@ -353,6 +356,8 @@ export interface StartOptions {
   allowDbConflict?: boolean;
   /** #3637: how long this start waits for its child's readiness (daemon.start_readiness_wait_seconds); 180 s when unset. */
   readinessWaitSeconds?: number;
+  /** This start may end a maintenance hold. Without it, one refuses the start: every automatic start is without it. */
+  endsHold?: boolean;
 }
 
 export interface LifecycleDeps {
@@ -956,12 +961,24 @@ async function awaitOwnedReadiness(input: {
 
 export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
   if (!deps.acquireStartLock) throw new Error("Daemon startup requires a local launch reservation");
+  const hold = readHold(deps);
+  if (hold && !opts.endsHold) {
+    const { fact, action } = holdMessage(hold);
+    throw new Error(`${fact} It wasn't started. ${action}`);
+  }
+  const started = await startReservedDaemon(opts, deps);
+  // Only now: a start that failed leaves the maintenance as it was.
+  clearHold(deps);
+  return started;
+}
+
+async function startReservedDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
   // A start that ended pending left its child running and its reservation naming it: finish that start first.
   const finish = await finishPendingStart(opts, deps);
   if (typeof finish === "object") return finish;
   let lock: DaemonStartLock;
   try {
-    lock = deps.acquireStartLock();
+    lock = deps.acquireStartLock!();
   } catch (error) {
     // Its reservation still refuses this start; say why this start didn't finish it.
     if (finish && error instanceof Error) throw new Error(`${error.message} ${finish}`, { cause: error });
@@ -1753,6 +1770,21 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   return "stopped";
 }
 
+/** Stops the daemon and leaves a hold, so that no `rig up` starts it again before the maintenance is done. The hold comes
+ *  first, so there is no moment without it, and goes again when the stop leaves a daemon running. */
+export async function stopDaemonForMaintenance(deps: LifecycleDeps, by: string | undefined): Promise<"stopped" | "no-target"> {
+  placeHold(deps, by);
+  try {
+    return await stopDaemon(deps);
+  } catch (error) {
+    const state = readState(deps);
+    const exited = state !== null && !deps.isProcessAlive(state.pid);
+    if (!exited) clearHold(deps);
+    throw new Error(`${error instanceof Error ? error.message : String(error)} ${exited
+      ? "The maintenance hold stays: no rig up starts the daemon." : "No maintenance hold is left."}`, { cause: error });
+  }
+}
+
 /** RULING 1ae863d2 — positive-down evidence classifier (lockstep with the daemon's
  *  crash-cart-detect semantics): ONLY a connection refusal is strong down evidence;
  *  a timeout / abort / anything else never proves the daemon dead. */
@@ -1826,6 +1858,20 @@ export async function getDaemonStatus(
   deps: LifecycleDeps,
   options: GetDaemonStatusOptions = {},
 ): Promise<DaemonStatus> {
+  const status = await probeDaemonStatus(deps, options);
+  if ((status.state !== "stopped" && status.state !== "stale") || addressesAnotherMachine()) return status;
+  const hold = readHold(deps);
+  return hold ? { ...status, hold } : status;
+}
+
+/** Whether OPENRIG_URL points off this machine: this home's hold then says nothing about that daemon. */
+function addressesAnotherMachine(): boolean {
+  const url = readOpenRigUrl();
+  if (!url) return false;
+  try { return !/^(localhost|\[::1\]|127\.\d+\.\d+\.\d+)$/i.test(new URL(url).hostname); } catch { return true; }
+}
+
+async function probeDaemonStatus(deps: LifecycleDeps, options: GetDaemonStatusOptions): Promise<DaemonStatus> {
   // If OPENRIG_URL is set, probe that URL rather than targeting daemon.json. Commands reach
   // it through getDaemonUrl's http://host:port rebuild, so only a plain http origin uses
   // the normalized form; any other URL is probed as written, exactly as before.
