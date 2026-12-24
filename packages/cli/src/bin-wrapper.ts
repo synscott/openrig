@@ -204,9 +204,6 @@ export async function run(argv = process.argv, io: RunProgramIo = {}): Promise<v
 }
 
 if (isDirectRun()) {
-  // Whatever read the output has gone (`rig … | head`). The command still finishes and keeps its own exit code; one that
-  // prints until it is stopped ends itself (stdout-pipe.ts).
-  process.stdout.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") throw error; });
   maybeReexecWithSiblingNode(process.argv);
   await run(process.argv);
 }

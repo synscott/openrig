@@ -1,7 +1,6 @@
 import type { DaemonClient } from "../client.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
-import { endWhenStdoutCloses } from "../stdout-pipe.js";
 
 /**
  * OPR.0.4.6.WF3 FR-1 — the shared follow engine behind `rig workflow
@@ -192,7 +191,6 @@ export async function followInstance(
   instanceId: string,
   opts: FollowOptions,
 ): Promise<number> {
-  if (!opts.io) endWhenStdoutCloses();
   const io = opts.io ?? realFollowIo(daemonFetch(client.baseUrl));
   const maxReconnects = opts.maxReconnects ?? 3;
   const pollIntervalMs = opts.pollIntervalMs ?? 3000;
