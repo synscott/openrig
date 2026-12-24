@@ -8,7 +8,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 const databases: ReturnType<typeof createFullTestDb>[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
-type Body = { snapshotKind?: string; error?: string; nodes: Array<{ logicalId: string; status: string; error?: string; resumeCommand?: string; intendedAction?: string; reason?: string }> };
+type Body = { snapshotKind?: string; error?: string; warnings?: string[]; nodes: Array<{ logicalId: string; status: string; error?: string; resumeCommand?: string; intendedAction?: string; reason?: string }> };
 
 /** A rig with three running Claude seats, each in its own conversation. `fresh` names seats last started fresh. */
 function fixture(opts: { seats?: string[]; fresh?: string[]; tokenless?: string[] } = {}) {
@@ -179,8 +179,9 @@ describe("rig up --existing with a fallen seat that was last started fresh", () 
 
 describe("a stop while a seat is being started", () => {
   /** dev.b's older conversation ended with a down; its latest one is lost, and the daemon stops during its relaunch. */
-  async function cutOff(kind?: "fresh") {
+  async function cutOff(kind?: "fresh", opts: { keepAlive?: boolean } = {}) {
     const f = fixture();
+    if (opts.keepAlive) f.db.prepare("UPDATE nodes SET keep_alive = 1 WHERE id = ?").run(f.seats["dev.b"]!.node.id);
     await f.down();
     f.run("dev.a", conversationOf(0));
     f.run("dev.b", NEWER, kind);
@@ -222,6 +223,26 @@ describe("a stop while a seat is being started", () => {
     expect(f.resumed()).toEqual([NEWER]);
   });
 
+  it.each([
+    ["after a rig down", undefined, true], ["after a rig down, last started fresh", "fresh", true], ["from an older snapshot", undefined, false],
+  ] as const)("holds a seat a person stopped after the cut-off relaunch, %s", async (_case, kind, down) => {
+    const f = await cutOff(kind, { keepAlive: true });
+    // Stopping the last running seat too, instead of the rig, leaves the snapshot from before the relaunch the newest.
+    for (const id of down ? ["dev.b"] : ["dev.b", "dev.a"]) {
+      const stopped = await f.post(`/api/seat/stop/${encodeURIComponent(f.seats[id]!.name)}`, { reason: "keep it stopped" });
+      expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+    }
+    if (down) expect((await f.post("/api/down", { rigId: f.rig.id, force: true })).status).toBe(200);
+    f.sent.length = 0;
+    const plan = f.seatOf(await f.post("/api/up", { sourceRef: f.rig.name, plan: true }), "dev.b");
+    const held = f.seatOf(await f.post("/api/up", { sourceRef: f.rig.name }), "dev.b");
+    expect(held).toMatchObject({ status: "awaiting-decision", resumeCommand: RESUME_B, error: plan.reason });
+    expect(f.resumed()).toEqual([conversationOf(0), conversationOf(2)]);
+    f.sent.length = 0;
+    await f.post(`/api/rigs/${f.rig.id}/nodes/launch-subset`, { seats: ["dev.b"] });
+    expect(f.resumed()).toEqual([NEWER]);
+  });
+
   it("a relaunch that failed and was undone leaves no trace of a cut-off start", async () => {
     const f = fixture();
     f.lose("dev.a", "dev.b", "dev.c");
@@ -256,11 +277,32 @@ describe("a conversation id that changed after the snapshot", () => {
     expect(f.seatOf(plan, "dev.a").intendedAction).toBe("resume-original");
   });
 
-  it("keeps the snapshot's id when nothing accounts for the changed one", async () => {
-    const f = fixture({ seats: ["dev.a"] });
+  it.each([undefined, "fresh"] as const)("keeps the snapshot's id when nothing accounts for the changed one, and says so (%s)", async (kind) => {
+    const f = fixture({ seats: ["dev.a"], ...(kind ? { fresh: ["dev.a"] } : {}) });
     await f.down();
     f.db.prepare("UPDATE sessions SET resume_token = ?, resume_provenance = 'scrape', resume_rotated_from = NULL WHERE id = ?").run(NEWER, f.rows["dev.a"]!.id);
-    await f.up();
+    const plan = await f.up("cli", true);
+    const result = await f.up();
     expect(f.resumed()).toEqual([conversationOf(0)]);
+    for (const { body } of [plan, result]) {
+      const warning = body.warnings?.find(text => text.startsWith("dev.a: this seat's record"));
+      expect(warning).toContain(f.rows["dev.a"]!.id);
+      expect(warning).toContain("rig seat set-resume-token");
+      expect(warning).toContain("rig launch 'latest' 'dev.a'");
+      expect(warning).not.toContain(NEWER);
+    }
+  });
+
+  it("warns of a fresh Codex seat's /clear that nothing recorded as a rotation", async () => {
+    const f = fixture({ seats: ["dev.a"], fresh: ["dev.a"] });
+    f.db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(f.seats["dev.a"]!.node.id);
+    f.db.prepare("UPDATE node_startup_context SET runtime = 'codex'").run();
+    f.db.prepare("UPDATE sessions SET resume_type = 'codex_id' WHERE id = ?").run(f.rows["dev.a"]!.id);
+    f.snapshotCapture.captureSnapshot(f.rig.id, "auto-periodic");
+    f.sessionRegistry.updateResumeToken(f.rows["dev.a"]!.id, "codex_id", NEWER, "hook");
+    await f.stop("dev.a");
+    const plan = await f.up("cli", true);
+    expect(f.seatOf(plan, "dev.a").intendedAction).toBe("resume-original");
+    expect(plan.body.warnings?.join(" ")).toContain("holds another conversation id than the snapshot");
   });
 });
