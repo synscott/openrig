@@ -7,7 +7,8 @@
 # 137 with a "MEMORY CAP HIT" line when the cap killed one of its processes: that is a leak to find, not a test to rerun.
 # When the command ends, or this script gets HUP, INT or TERM, whatever still runs in the scope is stopped too.
 # Without systemd user scopes it warns and caps each Node process's heap instead (NODE_OPTIONS=--max-old-space-size),
-# which does not bound the total. With --require-hard-cap before <max>, it refuses instead (exit 2).
+# which does not bound the total, and stops nothing the command leaves running. With --require-hard-cap before <max>, it
+# refuses instead (exit 2).
 # While a gate runs it doesn't start the command (exit 3), or only warns when that names a few test files
 # (scripts/beside-gate.mjs). OPENRIG_BESIDE_GATE=1 starts it anyway.
 # OPENRIG_RUN_CAPPED_CPUS=<cores> also holds the command to that many CPU cores (scripts/slow-suites.sh).
@@ -81,7 +82,7 @@ fi
 
 if [ -n "$require_hard_cap" ]; then
   echo "run-capped: REFUSING to run without the hard $max memory cap: no systemd user scope here ($why)." >&2
-  echo "run-capped: a leak could take the machine down. To run a gate anyway: OPENRIG_GATE_ALLOW_SOFT_CAP=1" >&2
+  echo "run-capped: a leak could take the machine down." >&2
   exit 2
 fi
 

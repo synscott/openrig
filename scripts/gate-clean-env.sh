@@ -6,16 +6,14 @@
 # The gate runs under a hard memory cap, swap included (scripts/run-capped.sh; $OPENRIG_GATE_MEMORY_MAX, default
 # 16G; a gate peaked at 6.9 GB on 2026-12-10, beside a fleet using about 13 GB of the 31 GB guest): a leaking vitest
 # worker grew to 29 GB that day and took WSL down. A run the cap killed ends with
-# "run-capped: MEMORY CAP HIT" and exit 137. Where that cap can't be set, the gate doesn't start (exit 2);
-# OPENRIG_GATE_ALLOW_SOFT_CAP=1 runs it anyway, with only each Node process's heap capped.
+# "run-capped: MEMORY CAP HIT" and exit 137. Where that cap can't be set (no systemd user scopes), the gate doesn't start
+# (exit 2): nothing would end the daemons its tests detach, either.
 # Its temporary files live in memory (a new folder under $OPENRIG_GATE_TMP_ROOT, default /dev/shm) and count against the
 # cap. Hundreds of tests each build a database there, and every migration waits for a disk sync: queue-transfer-staging
 # alone took 41 s on disk and 8.5 s in memory (2026-12-22), and in a gate such tests ran into their 20 s limit.
 verdict="${OPENRIG_GATE_VERDICT:-.autopilot/gate-lane-verdict.json}"
 memory_max="${OPENRIG_GATE_MEMORY_MAX:-16G}"
 tmp_root="${OPENRIG_GATE_TMP_ROOT:-/dev/shm}"
-require=--require-hard-cap
-[ "${OPENRIG_GATE_ALLOW_SOFT_CAP:-}" = 1 ] && require=
 for name in $(env | sed -n 's/^\(OPENRIG_[A-Za-z0-9_]*\|RIGGED_[A-Za-z0-9_]*\|TMUX[A-Za-z0-9_]*\|CLAUDE_CODE_[A-Za-z0-9_]*\)=.*/\1/p'); do
   unset "$name"
 done
@@ -54,7 +52,7 @@ export TMPDIR="$tmp"
 # about 6 cores stayed free for the fleet (2026-12-22). A caller's own VITEST_MAX_WORKERS wins.
 export VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-10}"
 # In the background, because a trap waits for a foreground command to end. fd 3 gives it this script's input.
-{ "$(dirname "$0")/run-capped.sh" $require "$memory_max" node "$(dirname "$0")/gate-slow-tests.mjs" npm run gate <&3 3<&- & } 3<&0
+{ "$(dirname "$0")/run-capped.sh" --require-hard-cap "$memory_max" node "$(dirname "$0")/gate-slow-tests.mjs" npm run gate <&3 3<&- & } 3<&0
 capped=$!
 wait "$capped"
 code=$?
