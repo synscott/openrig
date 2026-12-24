@@ -38,6 +38,7 @@ case "$1 $2" in
   "stream emit") sleep 0.2; echo "rig $*" >> "${log}"; echo '{}';;
   "queue whoami") ${sleep("STUB_WHOAMI_MS")}; echo '{"role":{"state":"no-record","files":[]},"currentWorkBasis":"none"}';;
   "config --json") echo '{}';;
+  "context work-install") ${sleep("STUB_INSTALL_MS")}; echo '{"position":{"workspaceRoot":"/x","projectId":null},"pieces":[]}';;
   "context get") ${sleep("STUB_CONTEXT_MS")}; echo "CONFIGURED REFOCUS CONTENT";;
   *) echo '{}';;
 esac
@@ -160,7 +161,19 @@ describe.concurrent("refocus: the time budget", () => {
     expect(stateOf(f, "s1")["pendingOn"]).toBeUndefined();
   }, 30_000);
 
-  it("ends that first refocus inside 13.5 s, and gives the retry on the next prompt only the usual 2 s cap", async ({ expect, onTestFinished }) => {
+  it("still gives the project install its usual 2 s when a stuck whoami and a content ref take up that longer budget", async ({ expect, onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    await hook(f, "PostCompact", "s1");
+    const r = await hook(f, "UserPromptSubmit", "s1", { STUB_WHOAMI_MS: "30000", STUB_TRACE_MS: "300", STUB_INSTALL_MS: "1200", STUB_CONTEXT_MS: "300",
+      OPENRIG_REFOCUS_CONTENT_REF: "refocus/team.md", OPENRIG_REFOCUS_WORK_NODE: "" });
+    expect(r.killed).toBe(false);
+    expect(context(r)).toContain("Role file: unknown (queue whoami failed");
+    expect(context(r)).toContain("no project is selected");
+    expect(context(r)).toContain("TRACE OK: work and topology");
+    expect(context(r)).toContain("CONFIGURED REFOCUS CONTENT");
+  }, 30_000);
+
+  it("ends that first refocus near 13.5 s, and gives the retry on the next prompt only the usual 2 s cap", async ({ expect, onTestFinished }) => {
     const f = fixture(onTestFinished);
     await hook(f, "PostCompact", "s1");
     const slow = { STUB_WHOAMI_MS: "30000", STUB_TRACE_MS: "30000", OPENRIG_REFOCUS_WORK_NODE: "" };
