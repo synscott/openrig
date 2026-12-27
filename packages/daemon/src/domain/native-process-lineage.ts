@@ -443,7 +443,9 @@ const CLAUDE_EXACT_VALUE_FLAGS = new Map<string, "one" | "optional" | "many">([
     "--system-prompt-snapshot", "--advisor", "--append-system-prompt-file"].map(flag => [flag, "one"] as const),
   ...["-d", "--debug", "--prompt-suggestions", "--remote-control", "-w", "--worktree"].map(flag => [flag, "optional"] as const),
   ...["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools",
-    "--file", "--mcp-config", "--tools"].map(flag => [flag, "many"] as const),
+    "--file", "--mcp-config", "--tools",
+    // Not in --help. Its values name channels (server:<name>), never a conversation.
+    "--dangerously-load-development-channels"].map(flag => [flag, "many"] as const),
 ]);
 // Background dispatch (--bg/--background) can copy a running resume into a new ID; it is not identity-neutral.
 const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([

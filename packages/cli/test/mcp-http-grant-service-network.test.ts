@@ -723,6 +723,30 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     }
   });
 
+  it("a daemon answer that isn't JSON is refused, and neither the log nor the caller gets any of it", async () => {
+    twoNetworks();
+    answers.set(M.key, memberAnswer(`helper@${RIG}`, "con_helper"));
+    const served = await listen();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const [broken, reason] of [
+        [(url: URL) => url.pathname === "/api/network/bindings", "the network bindings read answered with a body that isn't JSON"],
+        [(url: URL) => url.pathname === "/api/whoami" && url.searchParams.has("nodeId"), "answered with a body that isn't JSON"],
+      ] as const) {
+        logged.mockClear();
+        beforeDaemon = (request) => broken(new URL(request.url)) ? new Response("sentinel") : undefined;
+        const refused = await initialize(served.url, M.key);
+        const log = logged.mock.calls.flat().join("\n");
+        expect(refused).toMatchObject({ status: 503, body: { error: "grant_authority_unavailable" } });
+        expect(JSON.stringify(refused)).not.toContain("sentinel");
+        expect(log).toContain(reason);
+        expect(log).not.toContain("sentinel");
+      }
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   it("a member is offered the work tools and the room's question tools, with or without a person, and only reads while the service narrows it to reads", async () => {
     twoNetworks();
     const served = await listen();

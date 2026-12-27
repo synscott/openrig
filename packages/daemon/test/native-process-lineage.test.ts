@@ -984,6 +984,8 @@ describe("Claude continuation options with exact argv", () => {
     ["--add-dir", "/fixture/one", "/fixture/two", "--allowed-tools", "Read", "Edit(/fixture/**)", "--disallowed-tools=WebSearch", "--tools", "Read", "Edit", "--settings", "/fixture/team settings.json", "--resume", token],
     ["--debug", "api", "--prompt-suggestions", "--worktree", "team-one", "-n", "Reviewer", "--input-format=stream-json", "--output-format", "stream-json", "--fallback-model", "sonnet", "--resume", token],
     ["--debug-file", "/fixture/log", "--agents", '{"reviewer":{"prompt":"Review"}}', "--plugin-url", "https://example.test/plugin", "--permission-prompts", "stdio", "--max-budget-usd", "5", "--betas", "example-beta", "--file", "file_1:notes.txt", "--resume", token],
+    ["--append-system-prompt-file", "/fixture/prompt.txt", "--mcp-config", "/fixture/mcp.json", "--dangerously-load-development-channels", "server:example", "--dangerously-skip-permissions", "--settings", '{"permissions":{"allow":["Read(//fixture/one two/**)"]}}', "--model", "example-model", "--resume", token, "--name", "member@rig"],
+    ["--dangerously-load-development-channels", "server:one", "server:two", "--resume", token],
   ];
   it.each(launches.map((args, n) => ({ args, n })))("reads the resumed identity through installed-help option shapes ($n)", async ({ args }) => {
     const actual = input(args);
@@ -1009,6 +1011,7 @@ describe("Claude continuation options with exact argv", () => {
   it.each([
     ["--resume", token, "--plugin-dir"],
     ["--resume", token, "--mcp-config"],
+    ["--resume", token, "--dangerously-load-development-channels"],
     ["--resume", token, "--future-option", "value"],
     ["--append-system-prompt", `--resume ${token}`],
   ])("does not infer an identity from missing, unknown, or opaque arguments: %j", async (...args) => {
